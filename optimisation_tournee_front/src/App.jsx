@@ -3,6 +3,8 @@ import axios from 'axios'
 import './App.css'
 import CoveragePlanner from './CoveragePlanner'
 import SalesCoveragePlanner from './SalesCoveragePlanner'
+import DashboardSalesValidatedToursPanel from './DashboardSalesValidatedToursPanel'
+import CoverageValidatedToursPanel from './CoverageValidatedToursPanel'
 import V2ValidationLab from './V2ValidationLab'
 import {
   getPastSalesPlanMessage
@@ -122,6 +124,9 @@ function App() {
   const [validationFeedback, setValidationFeedback] = useState(null)
   const [validationLoading, setValidationLoading] = useState(false)
   const [isValidationModalOpen, setIsValidationModalOpen] = useState(false)
+  const [dashboardVenteView, setDashboardVenteView] = useState('plan')
+  const [dashboardRecouvrementView, setDashboardRecouvrementView] = useState('plan')
+  const [dashboardVenteFocusTourCode, setDashboardVenteFocusTourCode] = useState(null)
   const [manualOrderLocked, setManualOrderLocked] = useState(false)
   const joursSemaine = useMemo(
     () => ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'],
@@ -453,16 +458,35 @@ function App() {
   })
 
   const buildValidationStops = () => {
-    const rowsByClient = new Map(
-      tourneesAffichees.map((row, index) => [getClientSelectionKey(row), { ...row, __index: index }])
+    // Deux index (par client_id et par code client) : une correspondance par
+    // getClientSelectionKey() seule ratait les predictions (CA/qte/score) quand le stop de
+    // l'itineraire ne portait que l'un des deux identifiants.
+    const rowsByClientId = new Map()
+    const rowsByClientCode = new Map()
+    tourneesAffichees.forEach((row, index) => {
+      const enrichedRow = { ...row, __index: index }
+      const idKey = String(row?.client_id ?? '').trim()
+      const codeKey = String(row?.nbr_client ?? '').trim()
+      if (idKey) rowsByClientId.set(idKey, enrichedRow)
+      if (codeKey) rowsByClientCode.set(codeKey, enrichedRow)
+    })
+    const findRow = (clientId, clientCode) => (
+      (clientId && rowsByClientId.get(clientId)) ||
+      (clientCode && rowsByClientCode.get(clientCode)) ||
+      null
     )
+    const predictedCaOf = (row) => {
+      if (row?.chiffre_brut != null) return row.chiffre_brut
+      const parsed = parseFloat(row?.chiffre)
+      return Number.isFinite(parsed) ? parsed : null
+    }
 
     const routeStops = routePlan.orderedStops.length
       ? routePlan.orderedStops
           .map((stop, index) => {
             const clientId = String(stop.client_id || stop.id || '').trim()
             const clientCode = String(stop.client_code || '').trim()
-            const row = rowsByClient.get(clientId || clientCode)
+            const row = findRow(clientId, clientCode)
             if ((!clientId && !clientCode) && !row) return null
 
             return {
@@ -472,7 +496,14 @@ function App() {
               adresse: row?.adresse || stop.adresse || '',
               latitude: row?.latitude ?? stop.latitude ?? null,
               longitude: row?.longitude ?? stop.longitude ?? null,
-              rang: index + 1
+              rang: index + 1,
+              predicted_ca: predictedCaOf(row),
+              predicted_qte: row?.qte_reco ?? null,
+              prob_achat: row?.prob_achat ?? null,
+              score_ia: row?.score_ia ?? null,
+              predicted_products: row?.produits ?? [],
+              recovery_total_balance: row?.encours_credit ?? null,
+              recovery_expected_collection_today: row?.collecte_prevue_ponderee ?? row?.collecte_prevue ?? null
             }
           })
           .filter(Boolean)
@@ -483,7 +514,14 @@ function App() {
           adresse: row.adresse || '',
           latitude: row.latitude ?? null,
           longitude: row.longitude ?? null,
-          rang: index + 1
+          rang: index + 1,
+          predicted_ca: predictedCaOf(row),
+          predicted_qte: row.qte_reco ?? null,
+          prob_achat: row.prob_achat ?? null,
+          score_ia: row.score_ia ?? null,
+          predicted_products: row.produits ?? [],
+          recovery_total_balance: row.encours_credit ?? null,
+          recovery_expected_collection_today: row.collecte_prevue_ponderee ?? row.collecte_prevue ?? null
         }))
 
     return routeStops.filter(stop => stop.client_id || stop.client_code)
@@ -653,7 +691,14 @@ function App() {
 
       const successMessage = response.data?.message || 'La tournee finale a ete enregistree.'
       setValidationFeedback({ type: 'success', message: successMessage })
-      window.alert(successMessage)
+      if (modeTournee === 'vente' && response.data?.tournee_code) {
+        setDashboardVenteFocusTourCode(response.data.tournee_code)
+        window.alert(`${successMessage}\n\nOuvre "Consulter les tournees validees" pour suivre l'execution et saisir le resultat reel de chaque client.`)
+      } else if (modeTournee === 'recouvrement' && response.data?.tournee_code) {
+        window.alert(`${successMessage}\n\nOuvre "Consulter les tournees validees" pour suivre l'execution et saisir le resultat reel de chaque client.`)
+      } else {
+        window.alert(successMessage)
+      }
     } catch (saveError) {
       const errorMessage = saveError?.response?.data?.error || saveError?.message || "Impossible d'enregistrer la tournee finale."
       setValidationFeedback({ type: 'error', message: errorMessage })
@@ -699,6 +744,40 @@ function App() {
       </div>
 
       <div style={{ display: activeModule === 'dashboard' ? 'block' : 'none' }}>
+      {filtres.mode_tournee === 'vente' || filtres.mode_tournee === 'recouvrement' ? (
+        <div style={{ display: 'flex', gap: '12px', marginBottom: '16px' }}>
+          <button
+            type="button"
+            onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('plan') : setDashboardRecouvrementView('plan'))}
+            style={{
+              padding: '9px 16px', borderRadius: '999px', fontWeight: '700', cursor: 'pointer',
+              border: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'none' : '1px solid #cbd5e1',
+              backgroundColor: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? '#1a2b4c' : 'white',
+              color: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'white' : '#334155'
+            }}
+          >
+            Plan
+          </button>
+          <button
+            type="button"
+            onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('consultation') : setDashboardRecouvrementView('consultation'))}
+            style={{
+              padding: '9px 16px', borderRadius: '999px', fontWeight: '700', cursor: 'pointer',
+              border: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'none' : '1px solid #cbd5e1',
+              backgroundColor: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? '#1a2b4c' : 'white',
+              color: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'white' : '#334155'
+            }}
+          >
+            Consulter les tournees validees
+          </button>
+        </div>
+      ) : null}
+      <div style={{
+        display: (
+          (filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation') ||
+          (filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation')
+        ) ? 'none' : 'block'
+      }}>
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '30px' }}>
         <div>
           <h1 style={{ margin: 0, color: '#1a2b4c', fontSize: '28px' }}>Dashboard Optimisation - IA Nomadis</h1>
@@ -1422,6 +1501,18 @@ function App() {
           </div>
         </div>
       )}
+      </div>
+
+      {filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation' ? (
+        <DashboardSalesValidatedToursPanel
+          commerciaux={options.commerciaux}
+          initialTourneeCode={dashboardVenteFocusTourCode}
+        />
+      ) : null}
+
+      {filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation' ? (
+        <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+      ) : null}
       </div>
     </div>
   )

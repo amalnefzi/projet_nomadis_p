@@ -3,7 +3,6 @@ import axios from 'axios'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap.jsx'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
-import SalesVisitFeedbackPanel from './SalesVisitFeedbackPanel.jsx'
 import { formatDistanceMeters, formatDurationSeconds, buildGoogleMapsUrl } from './tourRouteUtils.js'
 import {
   buildValidatedToursSearchParams,
@@ -12,6 +11,14 @@ import {
   buildValidatedTourRows,
   normalizeValidatedTourSummaries
 } from './salesValidatedTours.js'
+import { buildSalesVisitFeedbackPayload } from './salesCoverageDetails.js'
+import {
+  addBasketDraftLine,
+  buildActualProductsPayload,
+  buildInitialBasketDraft,
+  removeBasketDraftLine,
+  updateBasketDraftLine
+} from './productBasketDraft'
 
 const REQUEST_TIMEOUT_MS = 20000
 
@@ -25,8 +32,91 @@ const PURCHASE_OUTCOME_LABELS = {
   unknown: 'Non comparable'
 }
 
-function formatOptionalNumber(value) {
-  return value == null ? 'Non disponible' : Number(value).toLocaleString(undefined, { maximumFractionDigits: 2 })
+const EXECUTION_STATUS_OPTIONS = [
+  { value: 'visited', label: 'Visite effectuee' },
+  { value: 'not_visited', label: 'Non visite' }
+]
+
+// Meme grille visuelle que DashboardSalesValidatedToursPanel.jsx : les deux consultations
+// (Dashboard actuel / Plan de tournees ventes) doivent presenter la meme experience,
+// meme si les moteurs de prediction restent separes.
+const S = {
+  card: { background: '#ffffff', border: '1px solid #d7e0ea', borderRadius: 16, padding: 20, display: 'grid', gap: 16 },
+  title: { margin: 0, fontSize: 18, fontWeight: 700, color: '#16324f' },
+  help: { margin: 0, fontSize: 13, color: '#5f7389' },
+  filtersGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 },
+  field: { display: 'grid', gap: 4, fontSize: 13, color: '#516579' },
+  input: { padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 },
+  primaryBtn: { border: 'none', borderRadius: 10, padding: '9px 14px', background: '#0d6efd', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13 },
+  ghostBtn: { border: '1px solid #cbd5e1', borderRadius: 10, padding: '8px 12px', background: '#fff', color: '#334155', fontWeight: 600, cursor: 'pointer', fontSize: 13 },
+  dangerBtn: { border: '1px solid #fecaca', borderRadius: 8, padding: '6px 10px', background: '#fef2f2', color: '#b91c1c', fontWeight: 600, cursor: 'pointer', fontSize: 12 },
+  disabledBtn: { background: '#94a3b8', cursor: 'not-allowed' },
+  layout: { display: 'grid', gridTemplateColumns: 'minmax(220px, 280px) 1fr', gap: 16, alignItems: 'start' },
+  sidebar: { display: 'grid', gap: 10, maxHeight: 620, overflowY: 'auto' },
+  sideItem: (selected) => ({
+    textAlign: 'left', border: `1px solid ${selected ? '#0d6efd' : '#d7e0ea'}`,
+    background: selected ? '#eef4ff' : '#fff', borderRadius: 12, padding: 12, cursor: 'pointer', display: 'grid', gap: 4
+  }),
+  badge: (tone = 'muted') => ({
+    display: 'inline-block', fontSize: 12, fontWeight: 600, borderRadius: 999, padding: '3px 10px',
+    background: tone === 'ok' ? '#dcfce7' : tone === 'warn' ? '#fef9c3' : tone === 'info' ? '#dbeafe' : '#eef2f7',
+    color: tone === 'ok' ? '#166534' : tone === 'warn' ? '#854d0e' : tone === 'info' ? '#1e40af' : '#475569'
+  }),
+  panel: { border: '1px solid #d7e0ea', borderRadius: 14, padding: 16, display: 'grid', gap: 12, background: '#f8fafc' },
+  tableWrap: { overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: 12 },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
+  th: { textAlign: 'left', padding: '10px 12px', background: '#f1f5f9', color: '#334155', fontWeight: 700, whiteSpace: 'nowrap', borderBottom: '1px solid #e2e8f0' },
+  td: { padding: '10px 12px', borderBottom: '1px solid #eef2f7', verticalAlign: 'top' },
+  muted: { fontSize: 12, color: '#64748b' },
+  note: { fontSize: 13, color: '#516579' },
+  errorNote: { fontSize: 13, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, padding: 10 },
+  okNote: { fontSize: 13, color: '#047857', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 10, padding: 10 },
+  editorGrid: { display: 'grid', gap: 6, minWidth: 220 },
+  metricsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 },
+  metric: { border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 12px', background: '#fff', display: 'grid', gap: 4 },
+  basketEditor: { display: 'grid', gap: 6, border: '1px dashed #cbd5e1', borderRadius: 8, padding: 8 },
+  basketLineRow: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' },
+  basketLineLabel: { fontSize: 13, color: '#334155', minWidth: 90 }
+}
+
+function fmtAmount(value) {
+  return value == null ? '—' : `${Number(value).toLocaleString('fr-FR', { maximumFractionDigits: 3 })} TND`
+}
+
+function fmtNumber(value) {
+  return value == null ? 'Non disponible' : `${Number(value).toLocaleString('fr-FR', { maximumFractionDigits: 2 })}`
+}
+
+function statusTone(status) {
+  if (status === 'completed') return 'ok'
+  if (status === 'in_progress') return 'info'
+  return 'warn'
+}
+
+function newDraft() {
+  return {
+    executionStatus: '', purchaseMade: '', actualCa: '', actualQuantity: '',
+    noPurchaseReason: '', nonVisitReason: '', note: '', basketLines: null
+  }
+}
+
+function validateOutcomeDraft(draft = {}) {
+  const errors = []
+  if (!draft.executionStatus) {
+    errors.push('Selectionne un statut de visite.')
+    return { valid: false, errors }
+  }
+  if (draft.executionStatus === 'visited') {
+    if (draft.purchaseMade !== 'true' && draft.purchaseMade !== 'false') {
+      errors.push('Precise si un achat a ete realise.')
+    } else if (draft.purchaseMade === 'true') {
+      const amount = Number(draft.actualCa)
+      if (draft.actualCa === '' || !Number.isFinite(amount) || amount < 0) {
+        errors.push('Le CA reel doit etre un montant positif ou nul.')
+      }
+    }
+  }
+  return { valid: errors.length === 0, errors }
 }
 
 export default function SalesValidatedToursPanel({ commerciaux = [] }) {
@@ -35,26 +125,42 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
   const [tours, setTours] = useState([])
   const [selectedTourneeCode, setSelectedTourneeCode] = useState(null)
   const [detailState, setDetailState] = useState({ loading: false, error: null, tour: null })
-  const [completionState, setCompletionState] = useState({ loading: false, error: null, message: null })
+  const [drafts, setDrafts] = useState({})
+  const [actionState, setActionState] = useState({ busy: false, error: null, message: null })
   const [comparisonState, setComparisonState] = useState({ loading: false, error: null, data: null })
 
   const handleFilterChange = useCallback((field, value) => {
     setFilters(current => ({ ...current, [field]: value }))
   }, [])
 
+  const openTour = useCallback(async (tourneeCode) => {
+    setSelectedTourneeCode(tourneeCode)
+    setDetailState({ loading: true, error: null, tour: null })
+    setActionState({ busy: false, error: null, message: null })
+    setComparisonState({ loading: false, error: null, data: null })
+    try {
+      const response = await axios.get(
+        `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(tourneeCode)}`,
+        { timeout: REQUEST_TIMEOUT_MS }
+      )
+      setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
+      setDrafts({})
+    } catch (error) {
+      setDetailState({
+        loading: false,
+        tour: null,
+        error: error?.response?.data?.message || error?.message || 'Impossible de charger le detail de cette tournee.'
+      })
+    }
+  }, [])
+
   const runSearch = useCallback(async () => {
     setSearchState({ loading: true, error: null, hasSearched: true })
-    setSelectedTourneeCode(null)
-    setDetailState({ loading: false, error: null, tour: null })
-    setCompletionState({ loading: false, error: null, message: null })
-    setComparisonState({ loading: false, error: null, data: null })
-
     try {
       const response = await axios.get(`${API_URL}/api/tournees/next-best-visits/validated-tours`, {
         timeout: REQUEST_TIMEOUT_MS,
         params: buildValidatedToursSearchParams(filters)
       })
-
       setTours(normalizeValidatedTourSummaries(response.data?.tours, commerciaux))
       setSearchState({ loading: false, error: null, hasSearched: true })
     } catch (error) {
@@ -69,51 +175,46 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
 
   useEffect(() => {
     runSearch()
-    // Chargement initial de la liste des tournees validees, puis uniquement sur clic "Rechercher".
+    // Chargement initial, puis uniquement sur clic "Rechercher".
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 
-  const openTour = useCallback(async (tourneeCode) => {
-    setSelectedTourneeCode(tourneeCode)
-    setDetailState({ loading: true, error: null, tour: null })
-    setCompletionState({ loading: false, error: null, message: null })
-    setComparisonState({ loading: false, error: null, data: null })
-
-    try {
-      const response = await axios.get(
-        `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(tourneeCode)}`,
-        { timeout: REQUEST_TIMEOUT_MS }
-      )
-      setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
-    } catch (error) {
-      setDetailState({
-        loading: false,
-        tour: null,
-        error: error?.response?.data?.message || error?.message || 'Impossible de charger le detail de cette tournee.'
-      })
-    }
-  }, [])
+  const header = useMemo(
+    () => (detailState.tour ? buildValidatedTourHeaderModel(detailState.tour, commerciaux) : null),
+    [detailState.tour, commerciaux]
+  )
+  const rows = useMemo(
+    () => (detailState.tour ? buildValidatedTourRows(detailState.tour) : []),
+    [detailState.tour]
+  )
+  const routeStops = useMemo(() => buildValidatedTourRouteStops(rows), [rows])
+  const routePlan = useOptimizedTourRoute({
+    selected: Boolean(detailState.tour) && routeStops.length > 0,
+    commercialCode: header?.commercialCode || '',
+    date: header?.date || '',
+    stops: routeStops,
+    origin: null,
+    preserveOrder: true
+  })
+  const routeUrl = buildGoogleMapsUrl(routePlan.origin, routePlan.orderedStops)
 
   const completeTour = useCallback(async () => {
     if (!selectedTourneeCode) return
-    if (typeof window !== 'undefined' && typeof window.confirm === 'function') {
-      if (!window.confirm('Terminer cette tournee ? Cette action cloture son execution.')) {
-        return
-      }
+    if (!window.confirm('Terminer cette tournee ? Cette action cloture son execution.')) {
+      return
     }
-
-    setCompletionState({ loading: true, error: null, message: null })
+    setActionState({ busy: true, error: null, message: null })
     try {
       const response = await axios.post(
         `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete`,
         {},
         { timeout: REQUEST_TIMEOUT_MS }
       )
-      setCompletionState({ loading: false, error: null, message: response.data?.message || 'Tournee terminee.' })
+      setActionState({ busy: false, error: null, message: response.data?.message || 'Tournee terminee.' })
       await openTour(selectedTourneeCode)
     } catch (error) {
-      setCompletionState({
-        loading: false,
+      setActionState({
+        busy: false,
         message: null,
         error: error?.response?.data?.message || error?.message || 'Impossible de terminer cette tournee.'
       })
@@ -138,318 +239,410 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     }
   }, [selectedTourneeCode])
 
-  const header = useMemo(
-    () => (detailState.tour ? buildValidatedTourHeaderModel(detailState.tour, commerciaux) : null),
-    [detailState.tour, commerciaux]
-  )
-  const rows = useMemo(
-    () => (detailState.tour ? buildValidatedTourRows(detailState.tour) : []),
-    [detailState.tour]
-  )
-  const routeStops = useMemo(() => buildValidatedTourRouteStops(rows), [rows])
-  const routePlan = useOptimizedTourRoute({
-    selected: Boolean(detailState.tour) && routeStops.length > 0,
-    commercialCode: header?.commercialCode || '',
-    date: header?.date || '',
-    stops: routeStops,
-    origin: null,
-    preserveOrder: true
-  })
-  const routeUrl = buildGoogleMapsUrl(routePlan.origin, routePlan.orderedStops)
+  const setDraft = useCallback((plannedVisitId, patch) => {
+    setDrafts(current => ({
+      ...current,
+      [plannedVisitId]: { ...newDraft(), ...(current[plannedVisitId] || {}), ...patch }
+    }))
+  }, [])
+
+  const handlePurchaseMadeChange = useCallback((row, value) => {
+    const current = drafts[row.plannedVisitId] || newDraft()
+    const basketLines = value === 'true' && !current.basketLines
+      ? buildInitialBasketDraft(row.predictionSnapshot?.recommended_products)
+      : current.basketLines
+    setDraft(row.plannedVisitId, { purchaseMade: value, basketLines })
+  }, [drafts, setDraft])
+
+  const handleBasketLineChange = useCallback((plannedVisitId, lineKey, patch) => {
+    setDrafts(current => {
+      const draft = current[plannedVisitId] || newDraft()
+      return { ...current, [plannedVisitId]: { ...draft, basketLines: updateBasketDraftLine(draft.basketLines || [], lineKey, patch) } }
+    })
+  }, [])
+
+  const handleAddBasketLine = useCallback((plannedVisitId) => {
+    setDrafts(current => {
+      const draft = current[plannedVisitId] || newDraft()
+      return { ...current, [plannedVisitId]: { ...draft, basketLines: addBasketDraftLine(draft.basketLines || []) } }
+    })
+  }, [])
+
+  const handleRemoveBasketLine = useCallback((plannedVisitId, lineKey) => {
+    setDrafts(current => {
+      const draft = current[plannedVisitId] || newDraft()
+      return { ...current, [plannedVisitId]: { ...draft, basketLines: removeBasketDraftLine(draft.basketLines || [], lineKey) } }
+    })
+  }, [])
+
+  const handleSubmitOutcome = useCallback(async (row) => {
+    const draft = drafts[row.plannedVisitId] || newDraft()
+    const validation = validateOutcomeDraft(draft)
+    if (!validation.valid) {
+      setActionState({ busy: false, error: validation.errors.join(' '), message: null })
+      return
+    }
+    const draftWithBasket = { ...draft, actualProducts: buildActualProductsPayload(draft.basketLines || []) }
+    const payload = buildSalesVisitFeedbackPayload(row, draftWithBasket)
+
+    setActionState({ busy: true, error: null, message: null })
+    try {
+      await axios.put(
+        `${API_URL}/api/tournees/next-best-visits/visit-feedback/${encodeURIComponent(row.plannedVisitId)}`,
+        payload,
+        { timeout: REQUEST_TIMEOUT_MS }
+      )
+      setActionState({ busy: false, error: null, message: `Resultat enregistre pour ${row.clientCode}.` })
+      await openTour(selectedTourneeCode)
+    } catch (error) {
+      setActionState({
+        busy: false,
+        message: null,
+        error: error?.response?.data?.message || error?.message || 'Impossible d enregistrer le resultat de visite.'
+      })
+    }
+  }, [drafts, openTour, selectedTourneeCode])
 
   return (
-    <section className="sales-coverage-card">
-      <h2>Tournees validees</h2>
-      <p>
-        Retrouve ici les tournees deja validees pour un commercial itinerant : clients, itineraire et
-        saisie du resultat reel de chaque visite.
-      </p>
-
-      <div className="sales-coverage-form-grid">
-        <div className="sales-coverage-field">
-          <label htmlFor="validated-tours-date">Date</label>
-          <input
-            id="validated-tours-date"
-            type="date"
-            value={filters.date}
-            onChange={event => handleFilterChange('date', event.target.value)}
-          />
-        </div>
-
-        <div className="sales-coverage-field">
-          <label htmlFor="validated-tours-commercial">Commercial</label>
-          <select
-            id="validated-tours-commercial"
-            value={filters.commercialCode}
-            onChange={event => handleFilterChange('commercialCode', event.target.value)}
-          >
-            <option value="">-- Tous --</option>
-            {commerciaux.map(option => (
-              <option key={option.value} value={option.value}>{option.label}</option>
-            ))}
-          </select>
-        </div>
-
-        <div className="sales-coverage-field">
-          <label htmlFor="validated-tours-code">Code de tournee</label>
-          <input
-            id="validated-tours-code"
-            type="text"
-            placeholder="Optionnel"
-            value={filters.tourneeCode}
-            onChange={event => handleFilterChange('tourneeCode', event.target.value)}
-          />
-        </div>
+    <section style={S.card}>
+      <div style={{ display: 'grid', gap: 4 }}>
+        <h2 style={S.title}>Tournees ventes — consultation & resultat reel</h2>
+        <p style={S.help}>
+          Retrouve ici les tournees deja validees pour un commercial itinerant : clients, itineraire et
+          saisie du resultat reel de chaque visite.
+        </p>
       </div>
 
-      <div className="sales-coverage-form-actions">
-        <button
-          type="button"
-          className="sales-coverage-submit"
-          onClick={runSearch}
-          disabled={searchState.loading}
-        >
-          {searchState.loading ? 'Recherche en cours...' : 'Rechercher les tournees validees'}
+      <div style={S.filtersGrid}>
+        <label style={S.field}>
+          <span>Date</span>
+          <input style={S.input} type="date" value={filters.date} onChange={e => handleFilterChange('date', e.target.value)} />
+        </label>
+        <label style={S.field}>
+          <span>Commercial</span>
+          <select style={S.input} value={filters.commercialCode} onChange={e => handleFilterChange('commercialCode', e.target.value)}>
+            <option value="">-- Tous --</option>
+            {commerciaux.map(option => (
+              <option key={option.value} value={option.value}>{option.label || option.value}</option>
+            ))}
+          </select>
+        </label>
+        <label style={S.field}>
+          <span>Code de tournee</span>
+          <input style={S.input} type="text" placeholder="Optionnel" value={filters.tourneeCode} onChange={e => handleFilterChange('tourneeCode', e.target.value)} />
+        </label>
+      </div>
+
+      <div>
+        <button type="button" style={{ ...S.primaryBtn, ...(searchState.loading ? S.disabledBtn : {}) }} onClick={runSearch} disabled={searchState.loading}>
+          {searchState.loading ? 'Recherche en cours...' : 'Rechercher'}
         </button>
       </div>
 
-      {searchState.error ? (
-        <div className="sales-status-banner sales-status-banner-error">{searchState.error}</div>
-      ) : null}
-
+      {searchState.error ? <div style={S.errorNote}>{searchState.error}</div> : null}
       {searchState.hasSearched && !searchState.loading && !searchState.error && tours.length === 0 ? (
-        <div className="sales-status-banner sales-status-banner-info">
-          Aucune tournee validee ne correspond a cette recherche.
-        </div>
+        <div style={S.note}>Aucune tournee vente validee ne correspond a cette recherche.</div>
       ) : null}
 
       {tours.length > 0 ? (
-        <div className="sales-coverage-result-layout">
-          <div className="sales-coverage-sidebar">
+        <div style={S.layout}>
+          <div style={S.sidebar}>
             {tours.map(tour => (
-              <button
-                key={tour.tourneeCode}
-                type="button"
-                className={selectedTourneeCode === tour.tourneeCode ? 'sales-coverage-block sales-coverage-block-selected' : 'sales-coverage-block'}
-                onClick={() => openTour(tour.tourneeCode)}
-              >
-                <div className="sales-coverage-block-title">
-                  <strong>{tour.date}</strong>
-                  <span>{tour.commercialLabel}</span>
+              <button key={tour.tourneeCode} type="button" style={S.sideItem(selectedTourneeCode === tour.tourneeCode)} onClick={() => openTour(tour.tourneeCode)}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
+                  <strong style={{ color: '#16324f' }}>{tour.date || 'Date inconnue'}</strong>
+                  <span style={S.badge(statusTone(tour.status))}>{tour.statusLabel}</span>
                 </div>
-                <div className="sales-coverage-block-meta">{tour.clientsCount} client(s) - {tour.statusLabel}</div>
-                <div className="sales-coverage-block-value">{tour.tourneeCode}</div>
+                <span style={{ fontSize: 13, color: '#475569' }}>{tour.commercialLabel}</span>
+                <span style={S.muted}>{tour.clientsCount} client(s) · {tour.tourneeCode}</span>
               </button>
             ))}
           </div>
 
-          <div className="sales-side-panels">
-            {detailState.loading ? (
-              <div className="sales-status-banner sales-status-banner-info">Chargement de la tournee...</div>
-            ) : null}
-            {detailState.error ? (
-              <div className="sales-status-banner sales-status-banner-error">{detailState.error}</div>
-            ) : null}
+          <div style={{ display: 'grid', gap: 16 }}>
+            {detailState.loading ? <div style={S.note}>Chargement de la tournee...</div> : null}
+            {detailState.error ? <div style={S.errorNote}>{detailState.error}</div> : null}
 
             {header ? (
-              <div className="sales-route-panel">
-                <div className="sales-panel-title">Tournee validee</div>
-                <div className="sales-summary-badges">
-                  <span className="sales-inline-badge">Date : {header.date}</span>
-                  <span className="sales-inline-badge">Commercial : {header.commercialLabel}</span>
-                  <span className="sales-inline-badge">{header.clientsCount} client(s)</span>
-                  <span className="sales-inline-badge">Code tournee : {header.tourneeCode}</span>
-                  <span className="sales-inline-badge">Route : {header.routeCode}</span>
-                  <span className="sales-inline-badge">Depot : {header.depotCode}</span>
-                  <span className="sales-inline-badge">Statut : {header.statusLabel}</span>
+              <>
+                <div style={S.panel}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
+                    <strong style={{ color: '#16324f', fontSize: 15 }}>Tournee {header.tourneeCode}</strong>
+                    <span style={S.badge('info')}>{header.date}</span>
+                    <span style={S.badge('info')}>{header.commercialLabel}</span>
+                    <span style={S.badge()}>{header.clientsCount} client(s)</span>
+                    <span style={S.badge(statusTone(header.status))}>Statut : {header.statusLabel}</span>
+                  </div>
+
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    <button
+                      type="button"
+                      style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete) ? S.disabledBtn : {}) }}
+                      onClick={completeTour}
+                      disabled={actionState.busy || !header.canComplete}
+                    >
+                      {actionState.busy ? 'Cloture en cours...' : header.isCompleted ? 'Tournee terminee' : 'Terminer la tournee (validation finale)'}
+                    </button>
+                  </div>
+
+                  {actionState.error ? <div style={S.errorNote}>{actionState.error}</div> : null}
+                  {actionState.message ? <div style={S.okNote}>{actionState.message}</div> : null}
                 </div>
 
-                {completionState.message ? (
-                  <div className="sales-route-note">{completionState.message}</div>
-                ) : null}
-                {completionState.error ? (
-                  <div className="sales-route-note sales-validation-error">{completionState.error}</div>
-                ) : null}
-
-                <div className="sales-feedback-actions">
-                  <button
-                    type="button"
-                    className="sales-coverage-submit"
-                    onClick={completeTour}
-                    disabled={!header.canComplete || completionState.loading}
-                  >
-                    {completionState.loading
-                      ? 'Cloture en cours...'
-                      : header.isCompleted
-                        ? 'Tournee terminee'
-                        : 'Terminer la tournee'}
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            {header ? (
-              <div className="sales-coverage-table-shell">
-                <table className="sales-coverage-table">
-                  <thead>
-                    <tr>
-                      <th>ORDRE</th>
-                      <th>CLIENT</th>
-                      <th>ADRESSE</th>
-                      <th>CA PREVU</th>
-                      <th>QTE PREVUE</th>
-                      <th>PROBABILITE D ACHAT</th>
-                      <th>STATUT DE VISITE</th>
-                      <th>ACHAT REEL</th>
-                      <th>CA REEL</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.length ? rows.map(row => (
-                      <tr key={row.key}>
-                        <td>{row.rang}</td>
-                        <td>
-                          <div className="sales-client-ident">
-                            <strong>{row.clientName}</strong>
-                            <span>{row.clientCode}</span>
-                            {!row.gpsAvailable ? (
-                              <span className="sales-inline-badge sales-inline-badge-warn">GPS indisponible</span>
-                            ) : null}
-                          </div>
-                        </td>
-                        <td>{row.address}</td>
-                        <td>{formatOptionalNumber(row.predictedCaIfBuy ?? row.predictedCa)}</td>
-                        <td>{formatOptionalNumber(row.predictedQuantityIfBuy ?? row.recommendedQuantity)}</td>
-                        <td>{row.purchaseProbability == null ? 'Non disponible' : `${formatOptionalNumber(row.purchaseProbability)} %`}</td>
-                        <td>{row.executionStatusLabel}</td>
-                        <td>{row.purchaseMade == null ? 'Non disponible' : (row.purchaseMade ? 'Oui' : 'Non')}</td>
-                        <td>{row.actualCa == null ? 'Non disponible' : row.actualCa}</td>
-                      </tr>
-                    )) : (
+                <div style={S.tableWrap}>
+                  <table style={S.table}>
+                    <thead>
                       <tr>
-                        <td colSpan={9} className="sales-empty-table-cell">Aucun client sur cette tournee.</td>
+                        <th style={S.th}>Ordre</th>
+                        <th style={S.th}>Client</th>
+                        <th style={S.th}>CA prevu</th>
+                        <th style={S.th}>Qte prevue</th>
+                        <th style={S.th}>Proba. achat</th>
+                        <th style={S.th}>Statut visite</th>
+                        <th style={S.th}>Achat reel</th>
+                        <th style={S.th}>CA reel</th>
+                        {!header.isCompleted ? <th style={S.th}>Saisie du resultat</th> : null}
                       </tr>
-                    )}
-                  </tbody>
-                </table>
-              </div>
-            ) : null}
-
-            {header ? (
-              <SalesVisitFeedbackPanel
-                rows={rows}
-                validationState={{
-                  validated: true,
-                  tourneeCode: header.tourneeCode,
-                  reloadNonce: 0
-                }}
-              />
-            ) : null}
-
-            {header ? (
-              <div className="sales-route-panel">
-                <div className="sales-panel-title">Comparaison prevision / reel</div>
-                <p className="sales-route-note">
-                  Compare la prediction enregistree a la validation avec le resultat reellement saisi sur le terrain.
-                </p>
-
-                <div className="sales-feedback-actions">
-                  <button
-                    type="button"
-                    className="sales-coverage-submit"
-                    onClick={loadComparison}
-                    disabled={comparisonState.loading}
-                  >
-                    {comparisonState.loading ? 'Calcul en cours...' : 'Comparer previsions et resultats reels'}
-                  </button>
+                    </thead>
+                    <tbody>
+                      {rows.map(row => {
+                        const draft = drafts[row.plannedVisitId] || newDraft()
+                        return (
+                          <tr key={row.key}>
+                            <td style={S.td}>{row.rang}</td>
+                            <td style={S.td}>
+                              <strong>{row.clientName}</strong>
+                              <div style={S.muted}>{row.clientCode}</div>
+                              <div style={S.muted}>{row.address}</div>
+                              {!row.gpsAvailable ? <div style={S.badge('warn')}>GPS indisponible</div> : null}
+                            </td>
+                            <td style={S.td}>{fmtAmount(row.predictedCaIfBuy ?? row.predictedCa)}</td>
+                            <td style={S.td}>{fmtNumber(row.predictedQuantityIfBuy ?? row.recommendedQuantity)}</td>
+                            <td style={S.td}>{row.purchaseProbability == null ? 'Non disponible' : `${fmtNumber(row.purchaseProbability)} %`}</td>
+                            <td style={S.td}>
+                              <strong>
+                                {row.executionStatus === 'visited' ? 'Visite effectuee' : row.executionStatus === 'not_visited' ? 'Non visite' : 'En attente'}
+                              </strong>
+                            </td>
+                            <td style={S.td}>{row.purchaseMade == null ? '—' : (row.purchaseMade ? 'Oui' : 'Non')}</td>
+                            <td style={S.td}>{fmtAmount(row.actualCa)}</td>
+                            {!header.isCompleted ? (
+                              <td style={S.td}>
+                                <div style={S.editorGrid}>
+                                  <select style={S.input} value={draft.executionStatus} onChange={e => setDraft(row.plannedVisitId, { executionStatus: e.target.value })}>
+                                    <option value="">-- Resultat de la visite --</option>
+                                    {EXECUTION_STATUS_OPTIONS.map(opt => (
+                                      <option key={opt.value} value={opt.value}>{opt.label}</option>
+                                    ))}
+                                  </select>
+                                  {draft.executionStatus === 'visited' ? (
+                                    <select style={S.input} value={draft.purchaseMade} onChange={e => handlePurchaseMadeChange(row, e.target.value)}>
+                                      <option value="">Achat realise ?</option>
+                                      <option value="true">Oui</option>
+                                      <option value="false">Non</option>
+                                    </select>
+                                  ) : null}
+                                  {draft.executionStatus === 'visited' && draft.purchaseMade === 'true' ? (
+                                    <>
+                                      <input
+                                        style={S.input}
+                                        type="number"
+                                        min="0"
+                                        step="0.001"
+                                        placeholder="CA reel (TND)"
+                                        value={draft.actualCa}
+                                        onChange={e => setDraft(row.plannedVisitId, { actualCa: e.target.value })}
+                                      />
+                                      <input
+                                        style={S.input}
+                                        type="number"
+                                        min="0"
+                                        step="0.001"
+                                        placeholder="Quantite reelle"
+                                        value={draft.actualQuantity}
+                                        onChange={e => setDraft(row.plannedVisitId, { actualQuantity: e.target.value })}
+                                      />
+                                      <div style={S.basketEditor}>
+                                        <div style={S.muted}>Panier reellement achete (par produit)</div>
+                                        {(draft.basketLines || []).map(line => (
+                                          <div key={line.key} style={S.basketLineRow}>
+                                            {line.isCustom ? (
+                                              <input
+                                                style={S.input}
+                                                type="text"
+                                                placeholder="Produit"
+                                                value={line.productLabel}
+                                                onChange={e => handleBasketLineChange(row.plannedVisitId, line.key, { productLabel: e.target.value })}
+                                              />
+                                            ) : (
+                                              <span style={S.basketLineLabel}>
+                                                {line.productLabel}
+                                                {line.predictedQuantity != null ? <span style={S.muted}> (prevu {line.predictedQuantity})</span> : null}
+                                              </span>
+                                            )}
+                                            <input
+                                              style={{ ...S.input, width: 90 }}
+                                              type="number"
+                                              min="0"
+                                              step="0.001"
+                                              placeholder="Qte reelle"
+                                              value={line.actualQuantity}
+                                              onChange={e => handleBasketLineChange(row.plannedVisitId, line.key, { actualQuantity: e.target.value })}
+                                            />
+                                            <button type="button" style={S.dangerBtn} onClick={() => handleRemoveBasketLine(row.plannedVisitId, line.key)}>
+                                              Retirer
+                                            </button>
+                                          </div>
+                                        ))}
+                                        <button type="button" style={S.ghostBtn} onClick={() => handleAddBasketLine(row.plannedVisitId)}>
+                                          + Ajouter un produit
+                                        </button>
+                                      </div>
+                                    </>
+                                  ) : null}
+                                  {draft.executionStatus === 'visited' && draft.purchaseMade === 'false' ? (
+                                    <input
+                                      style={S.input}
+                                      type="text"
+                                      placeholder="Motif sans achat (optionnel)"
+                                      value={draft.noPurchaseReason}
+                                      onChange={e => setDraft(row.plannedVisitId, { noPurchaseReason: e.target.value })}
+                                    />
+                                  ) : null}
+                                  {draft.executionStatus === 'not_visited' ? (
+                                    <input
+                                      style={S.input}
+                                      type="text"
+                                      placeholder="Motif de non visite (optionnel)"
+                                      value={draft.nonVisitReason}
+                                      onChange={e => setDraft(row.plannedVisitId, { nonVisitReason: e.target.value })}
+                                    />
+                                  ) : null}
+                                  <input
+                                    style={S.input}
+                                    type="text"
+                                    placeholder="Note (optionnel)"
+                                    value={draft.note}
+                                    onChange={e => setDraft(row.plannedVisitId, { note: e.target.value })}
+                                  />
+                                  <button
+                                    type="button"
+                                    style={{ ...S.primaryBtn, ...((actionState.busy || !draft.executionStatus) ? S.disabledBtn : {}) }}
+                                    onClick={() => handleSubmitOutcome(row)}
+                                    disabled={actionState.busy || !draft.executionStatus}
+                                  >
+                                    Enregistrer
+                                  </button>
+                                </div>
+                              </td>
+                            ) : null}
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
                 </div>
 
-                {comparisonState.error ? (
-                  <div className="sales-route-note sales-validation-error">{comparisonState.error}</div>
-                ) : null}
-
-                {comparisonState.data ? (
-                  <>
-                    <div className="sales-summary-badges">
-                      {Object.entries(comparisonState.data.outcome_counts || {}).map(([key, count]) => (
-                        <span key={key} className="sales-inline-badge">
-                          {PURCHASE_OUTCOME_LABELS[key] || key} : {count}
-                        </span>
-                      ))}
-                    </div>
-                    <div className="sales-coverage-metrics-grid">
-                      <div className="sales-coverage-metric">
-                        <span>Ecart moyen CA (MAE)</span>
-                        <strong>{formatOptionalNumber(comparisonState.data.summary?.ca_expected?.mae)}</strong>
-                      </div>
-                      <div className="sales-coverage-metric">
-                        <span>Biais CA</span>
-                        <strong>{formatOptionalNumber(comparisonState.data.summary?.ca_expected?.bias)}</strong>
-                      </div>
-                      <div className="sales-coverage-metric">
-                        <span>Ecart moyen quantite (MAE)</span>
-                        <strong>{formatOptionalNumber(comparisonState.data.summary?.quantity?.mae)}</strong>
-                      </div>
-                      <div className="sales-coverage-metric">
-                        <span>Taux de conversion reel</span>
-                        <strong>
-                          {comparisonState.data.summary?.purchase?.conversion_rate == null
-                            ? 'Non disponible'
-                            : `${formatOptionalNumber(comparisonState.data.summary.purchase.conversion_rate * 100)} %`}
-                        </strong>
-                      </div>
-                    </div>
-                  </>
-                ) : null}
-              </div>
-            ) : null}
-
-            {header ? (
-              <div className="sales-route-panel">
-                <div className="sales-panel-title">Itineraire</div>
-                <div className="sales-route-summary">
-                  <span className="sales-route-pill">
-                    {routePlan.summary
-                      ? `${formatDistanceMeters(routePlan.summary.distance)} - ${formatDurationSeconds(routePlan.summary.duration)}`
-                      : 'Trace simplifie'}
-                  </span>
-                </div>
-
-                <TourRouteMap routePlan={routePlan} height={320} />
-
-                {routePlan.loading ? (
-                  <div className="sales-route-note">Calcul de l'itineraire OSRM en cours...</div>
-                ) : null}
-                {routePlan.error ? (
-                  <div className="sales-route-note">{routePlan.error}</div>
-                ) : null}
-                {rows.filter(row => row.gpsAvailable).length < 2 ? (
-                  <div className="sales-route-note">GPS insuffisant pour calculer l'itineraire.</div>
-                ) : null}
-
-                <div className="sales-route-columns">
-                  <div className="sales-scroll-box">
-                    {routePlan.orderedStops?.length ? (
-                      <ol>
-                        {routePlan.orderedStops.map(stop => (
-                          <li key={`${stop.client_id || stop.id}-${stop.step}`}>
-                            <strong>{stop.step}. {stop.nom}</strong>
-                            <span>{stop.adresse}</span>
-                          </li>
+                <div style={S.panel}>
+                  <strong style={{ color: '#16324f' }}>Comparaison prevision / reel</strong>
+                  <p style={S.note}>
+                    Compare le CA/quantite predits au moment de la validation avec le resultat
+                    reellement saisi sur le terrain. Alimente l&apos;apprentissage de l&apos;IA.
+                  </p>
+                  <div>
+                    <button type="button" style={{ ...S.primaryBtn, ...(comparisonState.loading ? S.disabledBtn : {}) }} onClick={loadComparison} disabled={comparisonState.loading}>
+                      {comparisonState.loading ? 'Calcul en cours...' : 'Comparer previsions et resultats reels'}
+                    </button>
+                  </div>
+                  {comparisonState.error ? <div style={S.errorNote}>{comparisonState.error}</div> : null}
+                  {comparisonState.data ? (
+                    <>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                        {Object.entries(comparisonState.data.outcome_counts || {}).map(([key, count]) => (
+                          <span key={key} style={S.badge()}>{PURCHASE_OUTCOME_LABELS[key] || key} : {count}</span>
                         ))}
-                      </ol>
-                    ) : (
-                      <div className="sales-route-empty">Aucun ordre de visite detaille n'est disponible.</div>
-                    )}
+                      </div>
+                      <div style={S.metricsGrid}>
+                        <div style={S.metric}>
+                          <span style={S.muted}>Ecart moyen CA (MAE)</span>
+                          <strong>{fmtAmount(comparisonState.data.summary?.ca_expected?.mae)}</strong>
+                        </div>
+                        <div style={S.metric}>
+                          <span style={S.muted}>Biais CA</span>
+                          <strong>{fmtAmount(comparisonState.data.summary?.ca_expected?.bias)}</strong>
+                        </div>
+                        <div style={S.metric}>
+                          <span style={S.muted}>Ecart moyen quantite (MAE)</span>
+                          <strong>{fmtNumber(comparisonState.data.summary?.quantity?.mae)}</strong>
+                        </div>
+                        <div style={S.metric}>
+                          <span style={S.muted}>Taux de conversion reel</span>
+                          <strong>
+                            {comparisonState.data.summary?.purchase?.conversion_rate == null
+                              ? 'Non disponible'
+                              : `${fmtNumber(comparisonState.data.summary.purchase.conversion_rate * 100)} %`}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {comparisonState.data.basket_comparison?.comparable_visits > 0 ? (
+                        <div style={{ display: 'grid', gap: 8 }}>
+                          <strong style={{ fontSize: 13, color: '#16324f' }}>Panier predit vs reel (par produit)</strong>
+                          <div style={S.metricsGrid}>
+                            <div style={S.metric}>
+                              <span style={S.muted}>Panier correctement predit</span>
+                              <strong>
+                                {comparisonState.data.basket_comparison.basket_match_rate == null
+                                  ? 'Non disponible'
+                                  : `${fmtNumber(comparisonState.data.basket_comparison.basket_match_rate * 100)} %`}
+                              </strong>
+                              <span style={S.muted}>{comparisonState.data.basket_comparison.comparable_visits} visite(s) comparable(s)</span>
+                            </div>
+                          </div>
+                          {comparisonState.data.basket_comparison.top_missed_products?.length ? (
+                            <div>
+                              <span style={S.muted}>Produits prevus le plus souvent non achetes : </span>
+                              {comparisonState.data.basket_comparison.top_missed_products.map(p => (
+                                <span key={p.product_label} style={S.badge('warn')}>{p.product_label} ({p.count})</span>
+                              ))}
+                            </div>
+                          ) : null}
+                          {comparisonState.data.basket_comparison.top_unexpected_products?.length ? (
+                            <div>
+                              <span style={S.muted}>Produits achetes non prevus : </span>
+                              {comparisonState.data.basket_comparison.top_unexpected_products.map(p => (
+                                <span key={p.product_label} style={S.badge('info')}>{p.product_label} ({p.count})</span>
+                              ))}
+                            </div>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  ) : null}
+                </div>
+
+                <div style={S.panel}>
+                  <strong style={{ color: '#16324f' }}>Itineraire de la tournee</strong>
+                  <div>
+                    <span style={S.badge('info')}>
+                      {routePlan.summary
+                        ? `${formatDistanceMeters(routePlan.summary.distance)} - ${formatDurationSeconds(routePlan.summary.duration)}`
+                        : 'Trace simplifie'}
+                    </span>
+                  </div>
+                  <TourRouteMap routePlan={routePlan} height={320} />
+                  {routePlan.loading ? <div style={S.note}>Calcul de l&apos;itineraire en cours...</div> : null}
+                  {routePlan.error ? <div style={S.note}>{routePlan.error}</div> : null}
+                  {rows.filter(r => r.gpsAvailable).length < 2 ? (
+                    <div style={S.note}>GPS insuffisant pour tracer l&apos;itineraire complet.</div>
+                  ) : null}
+                  <div>
+                    <a href={routeUrl} target="_blank" rel="noreferrer" style={{ ...S.ghostBtn, textDecoration: 'none', display: 'inline-block' }}>
+                      Ouvrir la navigation
+                    </a>
                   </div>
                 </div>
-
-                <div className="sales-route-actions">
-                  <a href={routeUrl} target="_blank" rel="noreferrer" className="sales-route-link">
-                    Ouvrir la navigation
-                  </a>
-                </div>
-              </div>
+              </>
             ) : null}
           </div>
         </div>

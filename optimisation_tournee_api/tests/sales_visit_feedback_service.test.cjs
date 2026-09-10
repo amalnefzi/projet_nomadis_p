@@ -65,6 +65,7 @@ function createFeedbackQueryAsyncMock() {
           purchase_made,
           actual_ca,
           actual_quantity,
+          actual_products_json,
           visit_date_actual,
           note,
           non_visit_reason,
@@ -85,6 +86,7 @@ function createFeedbackQueryAsyncMock() {
           purchase_made,
           actual_ca,
           actual_quantity,
+          actual_products_json,
           visit_date_actual,
           note,
           non_visit_reason,
@@ -97,7 +99,7 @@ function createFeedbackQueryAsyncMock() {
       }
 
       if (normalizedSql.includes('UPDATE sales_v2_visit_feedback')) {
-        const plannedVisitId = String(params[8] || '')
+        const plannedVisitId = String(params[9] || '')
         const row = rows.find(entry => entry.planned_visit_id === plannedVisitId)
         if (!row) {
           return { affectedRows: 0 }
@@ -106,10 +108,11 @@ function createFeedbackQueryAsyncMock() {
         row.purchase_made = params[1]
         row.actual_ca = params[2]
         row.actual_quantity = params[3]
-        row.visit_date_actual = params[4]
-        row.note = params[5]
-        row.non_visit_reason = params[6]
-        row.no_purchase_reason = params[7]
+        row.actual_products_json = params[4]
+        row.visit_date_actual = params[5]
+        row.note = params[6]
+        row.non_visit_reason = params[7]
+        row.no_purchase_reason = params[8]
         row.updated_at = '2026-08-10 09:05:00'
         return { affectedRows: 1 }
       }

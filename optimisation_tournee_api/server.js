@@ -120,6 +120,18 @@ const {
   markValidatedTourInProgress,
   replaceOrCreateValidatedTourHeader
 } = require('./sales_v2_tour_lifecycle_service')
+const {
+  ensureDashboardSalesLifecycleTables,
+  loadDashboardSalesTourLifecycle,
+  ensureDashboardSalesTourLifecycleRow,
+  seedDashboardSalesVisitOutcomes,
+  loadDashboardSalesVisitOutcomes,
+  loadDashboardSalesVisitOutcomeRow,
+  startDashboardSalesTour,
+  completeDashboardSalesTour,
+  recordDashboardSalesVisitOutcome,
+  buildDashboardSalesTourComparison
+} = require('./dashboard_sales_tour_lifecycle_service')
 require('dotenv').config()
 
 const app = express()
@@ -1194,6 +1206,9 @@ async function ensureCoverageSupportTables() {
     `)
 
     await ensureTableColumn('sales_v2_visit_feedback', 'tournee_code', 'VARCHAR(191) DEFAULT NULL')
+    // Panier reel par produit (compare au panier predit deja present dans
+    // prediction_snapshot_json.recommended_products) : voir sales_basket_ground_truth_service.js.
+    await ensureTableColumn('sales_v2_visit_feedback', 'actual_products_json', 'TEXT DEFAULT NULL')
     await ensureTableIndex(
       'sales_v2_visit_feedback',
       'idx_sales_v2_visit_feedback_tournee_status',
@@ -7317,6 +7332,10 @@ const RECOVERY_VALIDATED_TOUR_CATEGORIE = 'recovery_ia'
 const RECOVERY_VALIDATED_TOUR_TYPE_CLIENT = 'recovery_plan'
 const RECOVERY_VALIDATED_TOUR_CODE_PREFIX = 'recouvrement'
 
+// Tournees vente validees depuis le "Dashboard actuel" (mode_tournee=vente,
+// /api/tournees/plan/validate) : meme table `tournees`, distinguees par ce `frequence`.
+const DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE = 'plan_route_vente'
+
 function isRecoveryCoveragePlanningMode(rawValue) {
   return String(rawValue || '').trim().toLowerCase() === 'recovery_coverage'
 }
@@ -7785,6 +7804,196 @@ async function fetchValidatedRecoveryTourDetail(tourneeCode, queryExecutor = que
     completed_at: lifecycleRow?.completedAt ?? null,
     completed_with_missing_outcomes: Boolean(lifecycleRow?.completedWithMissingOutcomes),
     outcomes_recorded_count: stops.filter(stop => stop.visit_outcome !== OUTCOME_NOT_RECORDED).length,
+    clients_pending_outcome: clientsPendingOutcome,
+    can_complete: lifecycleStatus !== 'COMPLETED' && clientsPendingOutcome.length === 0,
+    stops
+  }
+}
+
+// Liste des tournees vente validees depuis le "Dashboard actuel" (consultation ulterieure).
+async function fetchDashboardSalesValidatedTours(filters = {}, queryExecutor = queryAsync) {
+  const whereClauses = ['t.deleted_at IS NULL', 't.frequence = ?']
+  const params = [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE]
+
+  const normalizedDate = normalizeDateOnly(filters.date)
+  if (normalizedDate) {
+    whereClauses.push('t.date_debut = ?')
+    params.push(normalizedDate)
+  }
+  const normalizedCommercial = String(filters.commercialCode || '').trim()
+  if (normalizedCommercial) {
+    whereClauses.push('t.code_layer = ?')
+    params.push(normalizedCommercial)
+  }
+  const normalizedCode = String(filters.tourneeCode || '').trim()
+  if (normalizedCode) {
+    whereClauses.push('t.code LIKE ?')
+    params.push(`%${normalizedCode}%`)
+  }
+
+  const rows = await queryExecutor(
+    `
+      SELECT
+        t.code AS tournee_code,
+        MAX(t.code_layer) AS commercial_code,
+        MAX(t.routing_code) AS route_code,
+        MAX(t.depot_code) AS depot_code,
+        MAX(t.libelle) AS libelle,
+        MIN(t.date_debut) AS planned_date,
+        MAX(t.code_jour) AS day_label,
+        COUNT(*) AS clients_count,
+        MAX(t.id) AS last_row_id
+      FROM tournees t
+      WHERE ${whereClauses.join(' AND ')}
+      GROUP BY t.code
+      ORDER BY planned_date DESC, commercial_code ASC, last_row_id DESC
+      LIMIT 200
+    `,
+    params
+  )
+
+  const summaries = (Array.isArray(rows) ? rows : []).map(row => ({
+    tournee_code: String(row.tournee_code || '').trim(),
+    date: normalizeDateOnly(row.planned_date),
+    commercial_code: row.commercial_code == null ? null : String(row.commercial_code).trim(),
+    route_code: row.route_code == null ? null : String(row.route_code).trim(),
+    depot_code: row.depot_code == null ? null : String(row.depot_code).trim(),
+    day_label: row.day_label == null ? null : String(row.day_label).trim(),
+    libelle: row.libelle == null ? null : String(row.libelle).trim(),
+    clients_count: Number(row.clients_count || 0),
+    status: 'PLANNED'
+  }))
+
+  for (const summary of summaries) {
+    try {
+      const lifecycle = await loadDashboardSalesTourLifecycle(queryExecutor, summary.tournee_code)
+      if (lifecycle?.status) summary.status = lifecycle.status
+    } catch (error) {
+      // Table de cycle de vie pas encore creee : on reste sur PLANNED.
+    }
+  }
+
+  return summaries
+}
+
+// Detail d'une tournee vente validee : clients dans l'ordre de visite valide (`rang`), avec
+// les predictions figees a la validation et le resultat reel saisi sur le terrain.
+async function fetchDashboardSalesValidatedTourDetail(tourneeCode, queryExecutor = queryAsync) {
+  const normalizedCode = String(tourneeCode || '').trim()
+  if (!normalizedCode) {
+    const error = new Error('Le code de tournee est requis.')
+    error.statusCode = 400
+    throw error
+  }
+
+  const stopRows = await queryExecutor(
+    `
+      SELECT
+        client_code,
+        client_id,
+        client AS client_name,
+        adresse,
+        latitude,
+        longitude,
+        rang,
+        date_debut AS tour_date,
+        code_layer AS commercial_code,
+        routing_code AS route_code,
+        depot_code,
+        libelle,
+        code_jour AS day_label
+      FROM tournees
+      WHERE deleted_at IS NULL
+        AND frequence = ?
+        AND code = ?
+      ORDER BY rang ASC, client_code ASC
+    `,
+    [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+  )
+
+  const rows = Array.isArray(stopRows) ? stopRows : []
+  if (rows.length === 0) {
+    const error = new Error(`Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`)
+    error.statusCode = 404
+    throw error
+  }
+
+  let outcomeByClientCode = new Map()
+  let lifecycleRow = null
+  let lifecycleStatus = 'PLANNED'
+  try {
+    await ensureDashboardSalesLifecycleTables(queryExecutor)
+    lifecycleRow = await loadDashboardSalesTourLifecycle(queryExecutor, normalizedCode)
+    if (!lifecycleRow) {
+      // Tournee validee avant l'introduction de ce suivi (aucun cycle de vie/predictions
+      // figees a l'epoque) : on comble retroactivement en PLANNED pour que la consultation,
+      // la saisie de resultat et le cycle de vie restent utilisables sur les anciennes tournees.
+      const first = rows[0] || {}
+      await ensureDashboardSalesTourLifecycleRow(queryExecutor, {
+        tourneeCode: normalizedCode,
+        commercialCode: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+        plannedDate: normalizeDateOnly(first.tour_date)
+      })
+      await seedDashboardSalesVisitOutcomes(queryExecutor, {
+        tourneeCode: normalizedCode,
+        commercialCode: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+        plannedDate: normalizeDateOnly(first.tour_date),
+        stops: rows
+      })
+      lifecycleRow = await loadDashboardSalesTourLifecycle(queryExecutor, normalizedCode)
+    }
+    if (lifecycleRow?.status) lifecycleStatus = lifecycleRow.status
+    const outcomeRows = await loadDashboardSalesVisitOutcomes(queryExecutor, normalizedCode)
+    outcomeByClientCode = new Map(outcomeRows.map(row => [row.client_code, row]))
+  } catch (error) {
+    // Tables de cycle de vie pas encore creees : consultation en lecture seule figee.
+  }
+
+  const stops = rows.map((row, index) => {
+    const clientCode = String(row.client_code || '').trim()
+    const outcome = outcomeByClientCode.get(clientCode) || null
+    return {
+      rang: Number(row.rang) || index + 1,
+      client_id: row.client_id == null ? null : String(row.client_id),
+      client_code: clientCode,
+      client_name: String(row.client_name || row.client_code || `Client ${index + 1}`).trim(),
+      adresse: row.adresse == null ? null : String(row.adresse),
+      latitude: row.latitude == null ? null : Number(row.latitude),
+      longitude: row.longitude == null ? null : Number(row.longitude),
+      predicted_ca: outcome?.predicted_ca ?? null,
+      predicted_qte: outcome?.predicted_qte ?? null,
+      prob_achat: outcome?.prob_achat ?? null,
+      score_ia: outcome?.score_ia ?? null,
+      execution_status: outcome?.execution_status ?? 'pending',
+      purchase_made: outcome?.purchase_made ?? null,
+      actual_ca: outcome?.actual_ca ?? null,
+      actual_quantity: outcome?.actual_quantity ?? null,
+      no_purchase_reason: outcome?.no_purchase_reason ?? null,
+      non_visit_reason: outcome?.non_visit_reason ?? null,
+      outcome_note: outcome?.note ?? null,
+      visit_date_actual: outcome?.visit_date_actual ?? null
+    }
+  })
+
+  const clientsPendingOutcome = stops
+    .filter(stop => stop.execution_status === 'pending')
+    .map(stop => stop.client_code)
+
+  const first = rows[0]
+  return {
+    tournee_code: normalizedCode,
+    date: normalizeDateOnly(first.tour_date),
+    day_label: first.day_label == null ? null : String(first.day_label).trim(),
+    commercial_code: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+    route_code: first.route_code == null ? null : String(first.route_code).trim(),
+    depot_code: first.depot_code == null ? null : String(first.depot_code).trim(),
+    libelle: first.libelle == null ? null : String(first.libelle).trim(),
+    clients_count: stops.length,
+    lifecycle_status: lifecycleStatus,
+    started_at: lifecycleRow?.startedAt ?? null,
+    completed_at: lifecycleRow?.completedAt ?? null,
+    completed_with_missing_outcomes: Boolean(lifecycleRow?.completedWithMissingOutcomes),
+    outcomes_recorded_count: stops.filter(stop => stop.execution_status !== 'pending').length,
     clients_pending_outcome: clientsPendingOutcome,
     can_complete: lifecycleStatus !== 'COMPLETED' && clientsPendingOutcome.length === 0,
     stops
@@ -9288,20 +9497,278 @@ app.post('/api/tournees/plan/validate', async (req, res) => {
       depotCode,
       depotName,
       stops,
-      frequence: modeTournee === 'recouvrement' ? 'plan_route_recouvrement' : 'plan_route_vente',
-      categorieCode: modeTournee === 'recouvrement' ? 'plan_route_recouvrement' : 'plan_route_vente',
-      typeClient: modeTournee === 'recouvrement' ? 'route_plan_recouvrement' : 'route_plan_vente',
-      codePrefix: modeTournee === 'recouvrement' ? 'recouvrement' : 'vente',
+      frequence: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_FREQUENCE : 'plan_route_vente',
+      categorieCode: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_CATEGORIE : 'plan_route_vente',
+      typeClient: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_TYPE_CLIENT : 'route_plan_vente',
+      codePrefix: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_CODE_PREFIX : 'vente',
       predictionRunCode: payload.prediction_run_code,
       loadingProducts: modeTournee === 'recouvrement' ? null : loadingProducts,
       logPrefix: 'ROUTE_PLAN_VALIDATE'
     })
+
+    // Amorce le suivi terrain (consultation + resultat reel + comparaison IA) pour le
+    // "Dashboard actuel" vente.
+    if (modeTournee === 'vente' && result?.tournee_code) {
+      try {
+        const plannedDate = formatLocalDate(parseLocalDate(payload.date))
+        await ensureDashboardSalesLifecycleTables(queryAsync)
+        await ensureDashboardSalesTourLifecycleRow(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate
+        })
+        await seedDashboardSalesVisitOutcomes(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate,
+          stops: Array.isArray(stops) ? stops : []
+        })
+      } catch (seedError) {
+        console.warn('[ROUTE_PLAN_VALIDATE] Suivi dashboard vente non initialise:', seedError.message)
+      }
+    }
+
+    // Recouvrement : meme pool de tournees, meme cycle de vie et meme consultation que
+    // "Plan de Recouvrement" (CoveragePlanner / CoverageValidatedToursPanel). Une tournee
+    // de recouvrement pour un commercial+jour donne est unique, quelle que soit l'interface
+    // utilisee pour la valider (le meme tournee_code deterministe est reutilise).
+    if (modeTournee === 'recouvrement' && result?.tournee_code) {
+      try {
+        const plannedDate = formatLocalDate(parseLocalDate(payload.date))
+        await ensureRecoveryLifecycleTables(queryAsync)
+        await ensureRecoveryTourLifecycleRow(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate
+        })
+        await seedRecoveryVisitOutcomes(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate,
+          stops: Array.isArray(stops) ? stops : []
+        })
+        await persistValidatedRecoverySnapshot({
+          tourneeCode: result.tournee_code,
+          stops: Array.isArray(stops) ? stops : []
+        })
+      } catch (seedError) {
+        console.warn('[ROUTE_PLAN_VALIDATE] Suivi recouvrement non initialise:', seedError.message)
+      }
+    }
 
     return res.json(result)
   } catch (error) {
     const statusCode = error.statusCode || 500
     console.error('[ROUTE_PLAN_VALIDATE] Erreur validation plan de route:', error.message)
     return res.status(statusCode).json({ error: error.message || "Impossible d'enregistrer la tournee finale." })
+  }
+})
+
+// Consultation des tournees vente validees depuis le "Dashboard actuel" (apres validation,
+// le commercial peut la retrouver, saisir le resultat reel par client, puis la cloturer).
+app.get('/api/tournees/dashboard-sales/validated-tours', async (req, res) => {
+  try {
+    const tours = await fetchDashboardSalesValidatedTours({
+      date: req.query?.date,
+      commercialCode: req.query?.commercial_code,
+      tourneeCode: req.query?.tournee_code
+    })
+    return res.json({ status: 'success', tours })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture tournees vente validees (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture des tournees vente validees.'
+    })
+  }
+})
+
+app.get('/api/tournees/dashboard-sales/validated-tours/:tourneeCode', async (req, res) => {
+  try {
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', tour })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture detail tournee vente validee (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture du detail de la tournee vente validee.'
+    })
+  }
+})
+
+function dashboardSalesLifecycleErrorResponse(res, error, fallbackMessage) {
+  const statusCode = error.statusCode || 500
+  console.error('[DASHBOARD_SALES_LIFECYCLE]', error.message)
+  return res.status(statusCode).json({
+    status: 'error',
+    message: error.message || fallbackMessage
+  })
+}
+
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/start', async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const lifecycle = await startDashboardSalesTour(queryAsync, req.params?.tourneeCode, commercialCode)
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', lifecycle, tour })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, 'Impossible de demarrer la tournee vente.')
+  }
+})
+
+app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const result = await recordDashboardSalesVisitOutcome(queryAsync, {
+      tourneeCode: req.params?.tourneeCode,
+      clientCode: req.params?.clientCode,
+      commercialCode: String(body.commercial_code || '').trim() || null,
+      execution_status: body.execution_status,
+      purchase_made: body.purchase_made,
+      actual_ca: body.actual_ca,
+      actual_quantity: body.actual_quantity,
+      no_purchase_reason: body.no_purchase_reason,
+      non_visit_reason: body.non_visit_reason,
+      note: body.note,
+      visit_date_actual: body.visit_date_actual
+    })
+
+    // Meilleur effort : si un feedback IA existe pour ce client/cette tournee, la saisie
+    // terrain (plus fiable que le rapprochement ERP automatique) met a jour l'achat reel.
+    try {
+      if (result.outcome?.execution_status === 'visited' && result.outcome.purchase_made !== null) {
+        await queryAsync(
+          `UPDATE ia_prediction_feedback
+           SET actual_purchase_flag = ?, actual_sale_amount = ?, actual_sale_qty = ?, actual_checked_at = CURRENT_TIMESTAMP
+           WHERE final_tournee_code = ? AND client_code = ?`,
+          [
+            result.outcome.purchase_made ? 1 : 0,
+            result.outcome.actual_ca,
+            result.outcome.actual_quantity,
+            req.params?.tourneeCode,
+            req.params?.clientCode
+          ]
+        )
+      }
+    } catch (feedbackError) {
+      console.warn('[DASHBOARD_SALES_LIFECYCLE] Mise a jour ia_prediction_feedback ignoree:', feedbackError.message)
+    }
+
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', outcome: result.outcome, lifecycle: result.lifecycle, tour })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, "Impossible d'enregistrer le resultat de visite.")
+  }
+})
+
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await completeDashboardSalesTour(queryAsync, req.params?.tourneeCode, { force, commercialCode })
+
+    // Rattrapage best-effort : reconcilie automatiquement contre les ventes ERP les clients
+    // non saisis manuellement (le feedback existe si prediction_run_code etait renseigne).
+    try {
+      const tourForReconcile = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+      if (tourForReconcile?.date) {
+        await reconcilePredictionFeedbackActualSales({
+          feedbackDate: tourForReconcile.date,
+          onlyPending: true,
+          logPrefix: 'DASHBOARD_SALES_COMPLETE_RECONCILE'
+        })
+      }
+    } catch (reconcileError) {
+      console.warn('[DASHBOARD_SALES_LIFECYCLE] Reconciliation ventes ignoree:', reconcileError.message)
+    }
+
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({
+      status: 'success',
+      lifecycle: result.lifecycle,
+      pending_clients: result.pendingClients,
+      tour
+    })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, 'Impossible de terminer la tournee vente.')
+  }
+})
+
+app.get('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/comparison', async (req, res) => {
+  try {
+    const normalizedCode = String(req.params?.tourneeCode || '').trim()
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    const outcomes = await loadDashboardSalesVisitOutcomes(queryAsync, normalizedCode)
+    if (!outcomes.length) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`
+      })
+    }
+    const comparison = buildDashboardSalesTourComparison(outcomes)
+    return res.json({ status: 'success', tournee_code: normalizedCode, ...comparison })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur comparaison prevision/reel dashboard vente:', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant le calcul de la comparaison prevision/reel.'
+    })
+  }
+})
+
+// Supprime (soft-delete) une tournee vente TERMINEE de la liste de consultation. Ne touche
+// jamais une tournee encore Planifiee/En cours (retrait volontaire uniquement, jamais un
+// nettoyage silencieux d'un plan actif).
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', async (req, res) => {
+  try {
+    const normalizedCode = String(req.params?.tourneeCode || '').trim()
+    if (!normalizedCode) {
+      return res.status(400).json({ status: 'error', message: 'Le code de tournee est requis.' })
+    }
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    const lifecycle = await loadDashboardSalesTourLifecycle(queryAsync, normalizedCode)
+    // Absence de ligne de cycle de vie = tournee validee avant ce suivi (donc jamais
+    // "terminee" au sens de ce cycle) : on bloque par defaut, jamais uniquement quand un
+    // statut explicite PLANNED/IN_PROGRESS est trouve.
+    if (!lifecycle || lifecycle.status !== 'COMPLETED') {
+      return res.status(409).json({
+        status: 'error',
+        message: `La tournee ${normalizedCode} n'est pas terminee : seule une tournee terminee peut etre supprimee de la liste.`
+      })
+    }
+
+    const result = await queryAsync(
+      `UPDATE tournees SET deleted_at = CURRENT_TIMESTAMP
+       WHERE deleted_at IS NULL AND frequence = ? AND code = ?`,
+      [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+    )
+    if (!result?.affectedRows) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`
+      })
+    }
+
+    return res.json({ status: 'success', message: `Tournee ${normalizedCode} supprimee de la liste.` })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur suppression tournee vente validee (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la suppression de la tournee.'
+    })
   }
 })
 

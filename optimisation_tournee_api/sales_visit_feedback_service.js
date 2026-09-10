@@ -1,5 +1,10 @@
 const crypto = require('node:crypto')
 const { HIGH_PROBABILITY_THRESHOLD_PERCENT } = require('./next_best_visit_engine')
+const {
+  normalizeProductBasket,
+  compareProductBaskets,
+  summarizeProductBasketComparisons
+} = require('./sales_basket_ground_truth_service')
 
 const ALLOWED_EXECUTION_STATUSES = new Set(['pending', 'visited', 'not_visited'])
 const ALLOWED_MONITORING_SEGMENTS = new Set([
@@ -161,6 +166,16 @@ function parsePredictionSnapshot(value) {
   }
 }
 
+function parseActualProductsJson(value) {
+  if (!value) return []
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) : value
+    return normalizeProductBasket(Array.isArray(parsed) ? parsed : [])
+  } catch {
+    return []
+  }
+}
+
 function mapFeedbackRow(row = {}) {
   return {
     planned_visit_id: normalizeNullableText(row.planned_visit_id),
@@ -174,6 +189,7 @@ function mapFeedbackRow(row = {}) {
     purchase_made: row.purchase_made == null ? null : Boolean(Number(row.purchase_made)),
     actual_ca: row.actual_ca == null ? null : Number(row.actual_ca),
     actual_quantity: row.actual_quantity == null ? null : Number(row.actual_quantity),
+    actual_products: parseActualProductsJson(row.actual_products_json),
     visit_date_actual: row.visit_date_actual == null ? null : String(row.visit_date_actual),
     note: normalizeNullableText(row.note),
     non_visit_reason: normalizeNullableText(row.non_visit_reason),
@@ -227,6 +243,7 @@ function normalizeFeedbackUpsertInput(raw = {}, plannedVisitIdFromParams = null)
     purchase_made: normalizeNullableBoolean(raw?.purchase_made, 'purchase_made'),
     actual_ca: normalizeNullableDecimal(raw?.actual_ca, 'actual_ca'),
     actual_quantity: normalizeNullableDecimal(raw?.actual_quantity, 'actual_quantity'),
+    actual_products: normalizeProductBasket(raw?.actual_products),
     visit_date_actual: normalizeDateTime(raw?.visit_date_actual),
     note: normalizeNullableText(raw?.note),
     non_visit_reason: normalizeNullableText(raw?.non_visit_reason),
@@ -248,8 +265,13 @@ function normalizeFeedbackUpsertInput(raw = {}, plannedVisitIdFromParams = null)
     record.purchase_made = null
     record.actual_ca = null
     record.actual_quantity = null
+    record.actual_products = []
     record.visit_date_actual = null
     record.no_purchase_reason = null
+  }
+
+  if (record.execution_status === 'visited' && record.purchase_made !== true) {
+    record.actual_products = []
   }
 
   if (record.execution_status === 'visited' && record.purchase_made !== false) {
@@ -381,11 +403,13 @@ function buildSalesVisitMonitoringDetail(record = {}) {
       quantity_if_buy: predictedQuantityIfBuy,
       priority: toNullableNumber(snapshot?.priority),
       portfolio_status: normalizeNullableText(snapshot?.portfolio_status),
-      prediction_source: normalizeNullableText(snapshot?.basket_prediction_source)
+      prediction_source: normalizeNullableText(snapshot?.basket_prediction_source),
+      products: normalizeProductBasket(snapshot?.recommended_products)
     },
     actual: {
       actual_ca: actualCa,
-      actual_quantity: actualQuantity
+      actual_quantity: actualQuantity,
+      products: normalizeProductBasket(record?.actual_products)
     },
     comparison: {
       expected_ca_error: expectedCaError,
@@ -457,6 +481,10 @@ function buildValidatedTourComparison(records = []) {
     .map(buildSalesVisitMonitoringDetail)
     .map(classifySalesVisitOutcome)
 
+  const basketComparisons = rows
+    .filter(detail => detail.execution_status === 'visited')
+    .map(detail => compareProductBaskets(detail.predicted.products, detail.actual.products))
+
   return {
     rows,
     outcome_counts: summarizeSalesVisitOutcomes(rows),
@@ -482,7 +510,8 @@ function buildValidatedTourComparison(records = []) {
         )
         return accumulator
       }, createSummaryAccumulator())
-    )
+    ),
+    basket_comparison: summarizeProductBasketComparisons(basketComparisons)
   }
 }
 
@@ -725,6 +754,7 @@ async function fetchSalesVisitFeedbackMonitoringRecords(queryAsync, rawFilters =
         purchase_made,
         actual_ca,
         actual_quantity,
+        actual_products_json,
         visit_date_actual,
         note,
         non_visit_reason,
@@ -789,6 +819,7 @@ async function fetchSalesVisitFeedbackRecords(queryAsync, {
         purchase_made,
         actual_ca,
         actual_quantity,
+        actual_products_json,
         visit_date_actual,
         note,
         non_visit_reason,
@@ -821,6 +852,7 @@ async function loadSalesVisitFeedbackRecordsByTourneeCode(queryAsync, tourneeCod
         purchase_made,
         actual_ca,
         actual_quantity,
+        actual_products_json,
         visit_date_actual,
         note,
         non_visit_reason,
@@ -853,6 +885,7 @@ async function loadSalesVisitFeedbackRecordById(queryAsync, plannedVisitId) {
         purchase_made,
         actual_ca,
         actual_quantity,
+        actual_products_json,
         visit_date_actual,
         note,
         non_visit_reason,
@@ -884,6 +917,7 @@ async function upsertSalesVisitFeedback(queryAsync, rawInput = {}, plannedVisitI
 
   const predictionSnapshot = existing?.prediction_snapshot ?? record.prediction_snapshot ?? null
   const predictionSnapshotJson = predictionSnapshot == null ? null : JSON.stringify(predictionSnapshot)
+  const actualProductsJson = record.actual_products.length ? JSON.stringify(record.actual_products) : null
 
   if (existing) {
     await queryAsync(
@@ -894,6 +928,7 @@ async function upsertSalesVisitFeedback(queryAsync, rawInput = {}, plannedVisitI
           purchase_made = ?,
           actual_ca = ?,
           actual_quantity = ?,
+          actual_products_json = ?,
           visit_date_actual = ?,
           note = ?,
           non_visit_reason = ?,
@@ -906,6 +941,7 @@ async function upsertSalesVisitFeedback(queryAsync, rawInput = {}, plannedVisitI
         record.purchase_made == null ? null : (record.purchase_made ? 1 : 0),
         record.actual_ca,
         record.actual_quantity,
+        actualProductsJson,
         record.visit_date_actual,
         record.note,
         record.non_visit_reason,
@@ -928,12 +964,13 @@ async function upsertSalesVisitFeedback(queryAsync, rawInput = {}, plannedVisitI
           purchase_made,
           actual_ca,
           actual_quantity,
+          actual_products_json,
           visit_date_actual,
           note,
           non_visit_reason,
           no_purchase_reason,
           prediction_snapshot_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 `,
       [
         record.planned_visit_id,
@@ -947,6 +984,7 @@ async function upsertSalesVisitFeedback(queryAsync, rawInput = {}, plannedVisitI
         record.purchase_made == null ? null : (record.purchase_made ? 1 : 0),
         record.actual_ca,
         record.actual_quantity,
+        actualProductsJson,
         record.visit_date_actual,
         record.note,
         record.non_visit_reason,
