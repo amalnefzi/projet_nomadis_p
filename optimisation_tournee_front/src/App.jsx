@@ -391,8 +391,16 @@ function App() {
     preserveOrder: manualOrderLocked
   })
 
+  // Recouvrement : total pondere par la probabilite de paiement (collecte_prevue_ponderee),
+  // pas le plafond "si le client paie". Vente : CA predit (chiffre_brut).
   const chiffreTotal = tourneesAffichees.reduce(
-    (acc, curr) => acc + Number(curr.collecte_prevue ?? curr.chiffre_brut ?? parseFloat(curr.chiffre) ?? 0),
+    (acc, curr) => acc + Number(
+      curr.collecte_prevue_ponderee ?? curr.chiffre_brut ?? curr.collecte_prevue ?? parseFloat(curr.chiffre) ?? 0
+    ),
+    0
+  )
+  const collectePlafondTotal = tourneesAffichees.reduce(
+    (acc, curr) => acc + Number(curr.collecte_prevue ?? curr.chiffre_brut ?? 0),
     0
   )
   const quantiteTotalCamion = chargeTotale.agro + chargeTotale.chips + chargeTotale.bureautique
@@ -836,9 +844,14 @@ function App() {
           </div>
           <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #198754', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
             <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? "Montant prevu a recuperer aujourd'hui" : 'Vente Predite (IA)'}
+              {isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'Vente Predite (IA)'}
             </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#198754' }}>{chiffreTotal.toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#198754' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+            {isRecouvrementMode && (
+              <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#6c757d' }}>
+                Plafond si tous paient : {Math.round(collectePlafondTotal).toLocaleString()} TND
+              </p>
+            )}
           </div>
           <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #dc3545', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
             <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
@@ -1359,7 +1372,7 @@ function App() {
                 </div>
                 <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#eef5ff', border: '1px solid #bfd7ff' }}>
                   <div style={{ fontSize: '11px', color: '#175cd3', fontWeight: '800', textTransform: 'uppercase' }}>
-                    {isRecouvrementMode ? 'Montant prevu' : 'CA predit'}
+                    {isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'CA predit'}
                   </div>
                   <div style={{ marginTop: '6px', fontSize: '18px', color: '#175cd3', fontWeight: '800' }}>
                     {chiffreTotal.toLocaleString(undefined, { maximumFractionDigits: 1 })} TND

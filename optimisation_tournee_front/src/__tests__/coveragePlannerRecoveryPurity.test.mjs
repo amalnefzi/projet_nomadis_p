@@ -176,26 +176,68 @@ test('recovery details keep recouvrement fields visible', () => {
       {
         client_id: '1',
         client_code: 'CL-1',
-        recovery_due_amount: 120,
+        recovery_total_credit_balance: 300,
+        recovery_due_credit_balance: 120,
         recovery_days_past_due: 20,
-        recovery_expected_collection_amount: 75,
+        recovery_usual_payment_amount: 150,
+        recovery_expected_collection_today: 75,
+        recovery_expected_collection_confidence: 'medium',
+        recovery_expected_collection_reason: 'usual_payment_amount_with_catch_up',
+        recovery_remaining_balance_after_expected_payment: 225,
+        recovery_payment_cadence_available: true,
+        recovery_payment_cadence_days: 14,
         recovery_payment_behavior_score: 0.4
       }
     ]
   })[0]
 
-  assert.equal(tableSource.includes('Recouvrement'), true)
-  assert.equal(tableSource.includes('Collecte prevue'), true)
-  assert.equal(tableSource.includes('Paiement'), true)
-  assert.match(sidebar.collectionLabel, /Collecte connue/)
+  // Champs financiers separes affiches dans le tableau.
+  assert.equal(tableSource.includes('Credit total'), true)
+  assert.equal(tableSource.includes('Credit echu'), true)
+  assert.equal(tableSource.includes('Paiement habituel'), true)
+  assert.equal(/Montant prevu aujourd(&apos;|')hui\s+—\s+estimation/.test(tableSource), true)
+  assert.equal(tableSource.includes('Reste apres paiement estime'), true)
+  assert.equal(tableSource.includes('Niveau de confiance'), true)
+  assert.equal(tableSource.includes('Estimation, pas un paiement garanti'), true)
+  assert.equal(tableSource.includes('Cadence non disponible'), true)
+  assert.match(sidebar.collectionLabel, /Collecte estimee \(si paiement\)/)
   assert.match(sidebar.completenessLabel, /Donnees recouvrement partielles/)
   assert.notEqual(header.expectedCollectionLabel, 'Non disponible')
   assert.notEqual(header.overdueBalanceLabel, 'Non disponible')
   assert.equal(header.recoveryPartial, true)
+  assert.equal(row.totalBalance, 300)
   assert.equal(row.dueAmount, 120)
   assert.equal(row.overdueDays, 20)
-  assert.equal(row.expectedCollectionAmount, 75)
+  assert.equal(row.usualPaymentAmount, 150)
+  // Montant prevu != dette, avec confiance et raison.
+  assert.equal(row.expectedCollectionToday, 75)
+  assert.notEqual(row.expectedCollectionToday, row.dueAmount)
+  assert.equal(row.expectedCollectionConfidence, 'medium')
+  assert.equal(row.expectedCollectionReason, 'usual_payment_amount_with_catch_up')
+  assert.equal(row.remainingBalanceAfterExpectedPayment, 225)
   assert.equal(row.paymentBehaviorScore, 0.4)
+})
+
+test('recovery client row returns Non estimable when payment history is insufficient', () => {
+  const row = buildCoverageClientRows({
+    clients: [
+      {
+        client_id: '2',
+        client_code: 'CL-2',
+        recovery_due_credit_balance: 2896.2,
+        recovery_total_credit_balance: 2896.2,
+        recovery_expected_collection_today: null,
+        recovery_expected_collection_confidence: 'not_estimable',
+        recovery_expected_collection_reason: 'insufficient_payment_history',
+        recovery_payment_cadence_available: false
+      }
+    ]
+  })[0]
+
+  assert.equal(row.expectedCollectionToday, null)
+  assert.equal(row.expectedCollectionConfidence, 'not_estimable')
+  assert.equal(row.expectedCollectionReason, 'insufficient_payment_history')
+  assert.equal(row.paymentCadenceAvailable, false)
 })
 
 test('Sales V2 keeps its commercial CA controls and payload', () => {

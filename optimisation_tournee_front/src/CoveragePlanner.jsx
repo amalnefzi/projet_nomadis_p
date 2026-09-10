@@ -13,6 +13,7 @@ import {
   todayIsoDate
 } from './coveragePlannerUtils'
 import CoverageTourClientTable from './CoverageTourClientTable'
+import CoverageValidatedToursPanel from './CoverageValidatedToursPanel'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
 import {
@@ -379,9 +380,21 @@ function extractPlanView(responseData) {
       estimated_duration_minutes: normalizeNullableNumber(block?.estimated_duration_minutes),
       clients: (Array.isArray(block?.clients) ? block.clients : []).map(client => ({
         ...client,
-        recovery_total_balance: normalizeNullableNumber(client?.recovery_total_balance),
-        recovery_due_amount: normalizeNullableNumber(client?.recovery_due_amount),
-        recovery_expected_collection_amount: normalizeNullableNumber(client?.recovery_expected_collection_amount),
+        recovery_total_balance: normalizeNullableNumber(client?.recovery_total_credit_balance ?? client?.recovery_total_balance),
+        recovery_due_amount: normalizeNullableNumber(client?.recovery_due_credit_balance ?? client?.recovery_due_amount),
+        recovery_usual_payment_amount: normalizeNullableNumber(client?.recovery_usual_payment_amount),
+        // Montant PREVU aujourd'hui : estimation (null = non estimable), distincte de la dette.
+        recovery_expected_collection_today: normalizeNullableNumber(
+          client?.recovery_expected_collection_today ?? client?.recovery_expected_collection_amount
+        ),
+        recovery_expected_collection_confidence: String(client?.recovery_expected_collection_confidence || 'not_estimable'),
+        recovery_expected_collection_reason: String(client?.recovery_expected_collection_reason || 'insufficient_payment_history'),
+        recovery_remaining_balance_after_expected_payment: normalizeNullableNumber(client?.recovery_remaining_balance_after_expected_payment),
+        recovery_payment_cadence_available: Boolean(client?.recovery_payment_cadence_available),
+        recovery_payment_cadence_days: normalizeNullableNumber(client?.recovery_payment_cadence_days),
+        recovery_invoice_due_date: client?.recovery_invoice_due_date || null,
+        recovery_cadence_expected_payment_date: client?.recovery_cadence_expected_payment_date || null,
+        recovery_expected_next_payment_date_source: client?.recovery_expected_next_payment_date_source || null,
         recovery_priority_score: normalizeNullableNumber(client?.recovery_priority_score),
         recovery_payment_behavior_score: normalizeNullableNumber(client?.recovery_payment_behavior_score),
         recovery_data_known: Boolean(client?.recovery_data_known ?? client?.recovery_priority_score != null)
@@ -438,6 +451,9 @@ function extractPlanView(responseData) {
     requestContext: responseData?.request_context || {},
     collectionTargetKpis: buildCollectionTargetGlobalKpis(responseData),
     analysis: responseData?.analysis || null,
+    planIntegrity: responseData?.plan_integrity || null,
+    resultStatus: String(responseData?.result_status || responseData?.plan_integrity?.result_status || '').toUpperCase() || null,
+    planValidatable: responseData?.plan_validatable ?? responseData?.plan_integrity?.validatable ?? null,
     predictionRunCode: String(responseData?.prediction_run_code || '').trim() || null,
     blocks
   }
@@ -769,6 +785,7 @@ export default function CoveragePlanner() {
   })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [showValidatedTours, setShowValidatedTours] = useState(false)
   const [analysisView, setAnalysisView] = useState(null)
   const [planView, setPlanView] = useState(null)
   const [selectedBlockId, setSelectedBlockId] = useState(null)
@@ -831,12 +848,25 @@ export default function CoveragePlanner() {
   const selectedBlockValidationState = validationStateByBlockKey[selectedBlockValidationKey] || DEFAULT_COVERAGE_VALIDATION_STATE
   const selectedBlockHasClients = Number(selectedBlock?.clients_count || selectedBlock?.clients?.length || 0) > 0
   const selectedBlockValidated = selectedBlockValidationState.phase === 'success'
-  const validationButtonDisabled = selectedBlockValidationState.phase === 'validating' || selectedBlockValidated
+  const planIntegrity = planView?.planIntegrity || null
+  const planResultStatus = planView?.resultStatus || planIntegrity?.result_status || null
+  const planIsInfeasible = planResultStatus === 'INFEASIBLE' || planView?.planValidatable === false
+  // Un minimum relaxe (PARTIAL) est une INFORMATION, pas un blocage : le plan reste
+  // executable. Seul un plan reellement infaisable (INFEASIBLE) empeche de valider le plan.
+  // Aucun acquittement min/max n'est demande.
+  const validationBlockedByIntegrity = planIsInfeasible
+  const validationButtonDisabled = selectedBlockValidationState.phase === 'validating' ||
+    selectedBlockValidated ||
+    validationBlockedByIntegrity
+  // "Valider le plan" enregistre l'itineraire pour execution. Ce N'EST PAS un encaissement :
+  // aucun paiement n'est enregistre a cette etape (cf. cycle de vie de la tournee).
   const validationButtonLabel = selectedBlockValidationState.phase === 'validating'
     ? 'Validation en cours...'
     : selectedBlockValidated
-      ? 'Tournee validee'
-      : 'Valider la tournee'
+      ? 'Plan valide'
+      : planIsInfeasible
+        ? 'Plan non validable'
+        : 'Valider le plan'
 
   useEffect(() => {
     mountedRef.current = true
@@ -958,14 +988,23 @@ export default function CoveragePlanner() {
       return
     }
 
+    if (validationBlockedByIntegrity) {
+      return
+    }
+
     const payload = buildCoverageBlockValidationPayload(
       selectedBlock,
       selectedBlockRoutePlan,
       {
         depotOrigin: planView?.depotOrigin || null,
-        predictionRunCode: planView?.predictionRunCode || null
+        predictionRunCode: planView?.predictionRunCode || null,
+        planIntegrity
       }
     )
+    // Ce planificateur est dedie au recouvrement : la tournee validee est rangee dans le
+    // referentiel recouvrement (frequence recouvrement_ia) cote backend.
+    payload.planning_mode = 'recovery_coverage'
+    payload.plan_infeasible = planIsInfeasible
     const requestScopeKey = selectedBlockValidationKey
     const requestId = Number(validationRequestIdsRef.current[requestScopeKey] || 0) + 1
 
@@ -1006,7 +1045,7 @@ export default function CoveragePlanner() {
         ...current,
         [requestScopeKey]: {
           phase: 'success',
-          message: response.data?.message || 'Tournee validee.',
+          message: response.data?.message || "Plan valide. La tournee est en statut PLANNED, consultable et prete a demarrer. Aucun paiement enregistre.",
           error: null,
           tourneeCode: String(response.data?.tournee_code || '').trim() || null
         }
@@ -1491,7 +1530,11 @@ export default function CoveragePlanner() {
 
                   <div className="coverage-detail-metrics">
                     <div className="coverage-detail-metric">
-                      <div className="coverage-detail-metric-label">Collecte prevue</div>
+                      <div className="coverage-detail-metric-label">Credit total</div>
+                      <div className="coverage-detail-metric-value">{selectedBlockHeader.totalCreditBalanceLabel}</div>
+                    </div>
+                    <div className="coverage-detail-metric">
+                      <div className="coverage-detail-metric-label">Montant a encaisser aujourd&apos;hui</div>
                       <div className="coverage-detail-metric-value">{selectedBlockHeader.expectedCollectionLabel}</div>
                     </div>
                     <div className="coverage-detail-metric">
@@ -1545,6 +1588,10 @@ export default function CoveragePlanner() {
                           <div style={{ marginTop: 4, fontSize: 13, color: '#5f7389' }}>
                             Enregistre ce bloc dans la base sans quitter la navigation courante.
                           </div>
+                          <div style={{ marginTop: 6, fontSize: 13, color: '#16324f', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                            <span><strong>Credit total du bloc :</strong> {selectedBlockHeader.totalCreditBalanceLabel}</span>
+                            <span><strong>A encaisser aujourd&apos;hui :</strong> {selectedBlockHeader.expectedCollectionLabel}</span>
+                          </div>
                         </div>
                         <button
                           type="button"
@@ -1563,6 +1610,30 @@ export default function CoveragePlanner() {
                           {validationButtonLabel}
                         </button>
                       </div>
+
+                      <div style={{ fontSize: 12, color: '#516579' }}>
+                        Valider le plan enregistre l&apos;itineraire pour execution. Aucun paiement n&apos;est
+                        enregistre a cette etape : le statut de paiement ne change que sur un resultat de
+                        visite reel saisi pendant la tournee.
+                      </div>
+
+                      {planIsInfeasible ? (
+                        <div
+                          style={{
+                            border: '1px solid #fecaca',
+                            background: '#fef2f2',
+                            color: '#b91c1c',
+                            borderRadius: 12,
+                            padding: 12,
+                            fontSize: 13
+                          }}
+                        >
+                          <strong>Plan non validable (INFEASIBLE)</strong>
+                          {(planIntegrity?.blocking_reasons || []).map(reason => (
+                            <div key={reason.code} style={{ marginTop: 4 }}>{reason.message}</div>
+                          ))}
+                        </div>
+                      ) : null}
 
                       {selectedBlockValidationState.tourneeCode ? (
                         <div style={{ fontSize: 13, color: '#516579' }}>
@@ -1701,6 +1772,36 @@ export default function CoveragePlanner() {
           </div>
         </section>
       ) : null}
+
+      <section
+        style={{
+          background: '#ffffff',
+          border: '1px solid #d7e0ea',
+          borderRadius: 20,
+          padding: 24
+        }}
+      >
+        <button
+          type="button"
+          onClick={() => setShowValidatedTours(current => !current)}
+          style={{
+            background: 'none',
+            border: 'none',
+            padding: 0,
+            cursor: 'pointer',
+            fontSize: 18,
+            fontWeight: 700,
+            color: '#16324f'
+          }}
+        >
+          {showValidatedTours ? '▾' : '▸'} Consulter une tournee de recouvrement validee
+        </button>
+        {showValidatedTours ? (
+          <div style={{ marginTop: 16 }}>
+            <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+          </div>
+        ) : null}
+      </section>
     </div>
   )
 }

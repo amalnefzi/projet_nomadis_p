@@ -132,16 +132,28 @@ test('maps known recovery profile fields for coverage payloads', () => {
     client_id: '1425',
     credit: {
       total_balance: 1200.456,
+      total_credit_balance: 1200.456,
       due_amount: 800.2,
+      due_credit_balance: 800.2,
       days_past_due: 17
     },
     payment_behavior: {
+      usual_payment_amount: 150,
+      invoice_due_date: '2026-08-15',
+      cadence_expected_payment_date: '2026-08-18',
       expected_next_payment_date: '2026-08-15',
+      expected_next_payment_date_source: 'invoice_due_date',
       days_since_expected_payment: 4,
+      payment_cadence_days: 7.5,
+      payment_cadence_available: true,
+      missed_payment_cycles: 0.53,
       payment_behavior_score: 78.38
     },
     recovery: {
-      expected_collection_amount: 250.55,
+      expected_collection_today: 187.55,
+      expected_collection_confidence: 'medium',
+      expected_collection_reason: 'usual_payment_amount_with_catch_up',
+      remaining_balance_after_expected_payment: 1012.91,
       collection_priority_score: 91.4
     },
     sources: {
@@ -152,16 +164,34 @@ test('maps known recovery profile fields for coverage payloads', () => {
 
   assert.deepEqual(mapped, {
     recovery_total_balance: 1200.5,
+    recovery_total_credit_balance: 1200.5,
     recovery_due_amount: 800.2,
+    recovery_due_credit_balance: 800.2,
     recovery_days_past_due: 17,
+    recovery_usual_payment_amount: 150,
+    recovery_payment_cadence_available: true,
+    recovery_payment_cadence_days: 7.5,
+    recovery_invoice_due_date: '2026-08-15',
+    recovery_cadence_expected_payment_date: '2026-08-18',
     recovery_expected_next_payment_date: '2026-08-15',
+    recovery_expected_next_payment_date_source: 'invoice_due_date',
     recovery_days_since_expected_payment: 4,
+    recovery_missed_payment_cycles: 0.5,
     recovery_payment_behavior_score: 78.4,
-    recovery_expected_collection_amount: 250.6,
+    recovery_expected_collection_today: 187.6,
+    recovery_expected_collection_confidence: 'medium',
+    recovery_expected_collection_reason: 'usual_payment_amount_with_catch_up',
+    recovery_remaining_balance_after_expected_payment: 1012.9,
+    recovery_expected_collection_amount: 187.6,
     recovery_priority_score: 91.4,
     recovery_has_impaye: false,
     recovery_data_known: true,
-    recovery_source: 'credit:entetecommercials.client_code_exact|payments:paiements.client_code_exact'
+    recovery_source: 'credit:entetecommercials.client_code_exact|payments:paiements.client_code_exact',
+    recovery_previous_outcome: null,
+    recovery_previous_visit_date: null,
+    recovery_previous_next_follow_up_date: null,
+    recovery_previous_return_reason: null,
+    recovery_outcome_adjusted_amount: null
   })
 })
 
@@ -170,16 +200,34 @@ test('keeps recovery nulls distinct from zero when profile data is unavailable',
 
   assert.deepEqual(mapped, {
     recovery_total_balance: null,
+    recovery_total_credit_balance: null,
     recovery_due_amount: null,
+    recovery_due_credit_balance: null,
     recovery_days_past_due: null,
+    recovery_usual_payment_amount: null,
+    recovery_payment_cadence_available: false,
+    recovery_payment_cadence_days: null,
+    recovery_invoice_due_date: null,
+    recovery_cadence_expected_payment_date: null,
     recovery_expected_next_payment_date: null,
+    recovery_expected_next_payment_date_source: null,
     recovery_days_since_expected_payment: null,
+    recovery_missed_payment_cycles: null,
     recovery_payment_behavior_score: null,
+    recovery_expected_collection_today: null,
+    recovery_expected_collection_confidence: 'not_estimable',
+    recovery_expected_collection_reason: 'insufficient_payment_history',
+    recovery_remaining_balance_after_expected_payment: null,
     recovery_expected_collection_amount: null,
     recovery_priority_score: null,
     recovery_has_impaye: false,
     recovery_data_known: false,
-    recovery_source: null
+    recovery_source: null,
+    recovery_previous_outcome: null,
+    recovery_previous_visit_date: null,
+    recovery_previous_next_follow_up_date: null,
+    recovery_previous_return_reason: null,
+    recovery_outcome_adjusted_amount: null
   })
 })
 
@@ -1219,4 +1267,119 @@ test('recovery_coverage reads target_collection_amount from the coverage query b
   assert.equal(rawInput.target_collection_amount, '250.75')
   assert.equal(planningContext.targetCollectionAmount, 250.75)
   assert.equal(planningContext.optimizerPayload.target_collection_amount, 250.75)
+})
+
+test('recovery_coverage rejects min_clients greater than max_clients before optimization', async () => {
+  const planningContext = await __testables.buildCoveragePlanningContext({
+    planning_mode: 'recovery_coverage',
+    planning_start_date: '2026-08-03',
+    planning_days: 2,
+    working_days: [1, 2],
+    min_clients: 10,
+    max_clients: 1
+  })
+
+  assert.equal(planningContext.invalidResponse?.status, 'invalid_parameters')
+  assert.match(planningContext.invalidResponse?.message || '', /min_clients \(10\) ne peut pas etre superieur a max_clients \(1\)/)
+})
+
+test('recovery_coverage keeps max_clients as a hard per-block cap (strict daily max mode)', async () => {
+  const planningContext = await __testables.buildCoveragePlanningContext(
+    {
+      planning_mode: 'recovery_coverage',
+      planning_start_date: '2026-08-03',
+      planning_days: 2,
+      working_days: [1, 2],
+      max_clients: 3
+    },
+    createRecoveryPlanningDependencies({
+      clients: [
+        createCoverageClient({ client_id: '1', client_code: '00152' }),
+        createCoverageClient({ client_id: '2', client_code: '152' })
+      ],
+      recoveryProfiles: [
+        createRecoveryProfile({ client_id: '1', client_code: '00152', due_amount: 120, total_balance: 120 }),
+        createRecoveryProfile({ client_id: '2', client_code: '152', total_balance: 200, expected_next_payment_date: '2026-08-04' })
+      ]
+    })
+  )
+
+  assert.equal(planningContext.dailyMaxMode, 'strict')
+  assert.equal(planningContext.requestedUserMaxVisits, 3)
+})
+
+test('recovery_coverage response carries plan_integrity with recomputed collection total and validatable flag', async () => {
+  const planningContext = await __testables.buildCoveragePlanningContext(
+    {
+      planning_mode: 'recovery_coverage',
+      planning_start_date: '2026-08-03',
+      planning_days: 2,
+      working_days: [1, 2]
+    },
+    createRecoveryPlanningDependencies({
+      clients: [
+        createCoverageClient({ client_id: '1', client_code: '00152' }),
+        createCoverageClient({ client_id: '2', client_code: '152' })
+      ],
+      recoveryProfiles: [
+        createRecoveryProfile({ client_id: '1', client_code: '00152', due_amount: 120, total_balance: 120 }),
+        createRecoveryProfile({ client_id: '2', client_code: '152', total_balance: 200, expected_next_payment_date: '2026-08-04' })
+      ]
+    })
+  )
+
+  const result = await __testables.generateCoveragePlanResponse(
+    { planning_mode: 'recovery_coverage' },
+    {
+      buildCoveragePlanningContext: async () => planningContext,
+      fetchOrToolsCoveragePlan: async () => ({
+        data: {
+          status: 'success',
+          reason: null,
+          summary: {
+            planning_start_date: '2026-08-03',
+            planning_end_date: '2026-08-04',
+            clients_to_cover: 2,
+            unique_clients_covered: 2,
+            missing_clients_count: 0,
+            duplicate_clients_count: 0,
+            total_visits: 2,
+            total_slots: 2,
+            used_slots: 2,
+            unused_slots: 0,
+            total_capacity: 2,
+            required_average_per_slot: 1,
+            required_minimum_max_per_slot: 1,
+            total_predicted_ca: 0,
+            total_ca_shortfall: 0,
+            expected_collection_total: 999999,
+            solver_status: 'OPTIMAL'
+          },
+          blocks: [
+            {
+              slot_id: '2026-08-03::C01',
+              date: '2026-08-03',
+              commercial_code: 'C01',
+              clients_count: 2,
+              expected_collection_total: 40,
+              clients: [
+                { client_id: '1', client_code: '00152', recovery_expected_collection_amount: 120 },
+                { client_id: '2', client_code: '152', recovery_expected_collection_amount: 80 }
+              ]
+            }
+          ],
+          diagnostics: {},
+          analysis: { status: 'feasible' }
+        }
+      })
+    }
+  )
+
+  assert.equal(result.statusCode, 200)
+  assert.ok(result.payload.plan_integrity)
+  assert.equal(result.payload.plan_integrity.global_expected_collection_total, 200)
+  assert.equal(result.payload.summary.expected_collection_total, 200)
+  assert.equal(result.payload.plan_integrity.blocks[0].expected_collection_matches, false)
+  assert.equal(result.payload.plan_validatable, true)
+  assert.equal(result.payload.result_status, 'OK')
 })

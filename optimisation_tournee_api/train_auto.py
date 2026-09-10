@@ -5,7 +5,8 @@ import json
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.metrics import accuracy_score
+from sklearn.calibration import CalibratedClassifierCV
+from sklearn.metrics import accuracy_score, brier_score_loss
 from sqlalchemy import create_engine, text
 from xgboost import XGBClassifier, XGBRegressor
 from nomadis_feature_store import (
@@ -166,7 +167,7 @@ print(
     f"[INFO] ACHAT train imbalance -> positives: {achat_positive_count} | "
     f"negatives: {achat_negative_count}"
 )
-model_achat = XGBClassifier(
+model_achat_base = XGBClassifier(
     n_estimators=300,
     learning_rate=0.05,
     max_depth=5,
@@ -179,7 +180,38 @@ model_achat = XGBClassifier(
     verbosity=0,
     scale_pos_weight=achat_negative_count / achat_positive_count
 )
-model_achat.fit(X_train, y_achat_train, sample_weight=achat_train_weights)
+
+# Calibration des probabilites : un "45%" doit vouloir dire "achete 45 fois sur 100".
+# On garde la queue temporelle du train (deja triee par date) comme jeu de calibration,
+# on entraine le modele brut sur le reste, puis on ajuste par regression isotone.
+_cal_split = max(1, int(len(train_df) * 0.85))
+_fit_slice = train_df.iloc[:_cal_split]
+_cal_slice = train_df.iloc[_cal_split:]
+_X_fit = _fit_slice[saved_columns].loc[:, ~_fit_slice[saved_columns].columns.duplicated()].copy()
+_y_fit = _fit_slice['achat_target'].astype(int)
+_X_cal = _cal_slice[saved_columns].loc[:, ~_cal_slice[saved_columns].columns.duplicated()].copy()
+_y_cal = _cal_slice['achat_target'].astype(int)
+_can_calibrate = len(_cal_slice) >= 50 and _y_cal.nunique() == 2 and _y_fit.nunique() == 2
+
+purchase_calibration = {"applied": False, "reason": "calibration_slice_too_small_or_single_class"}
+if _can_calibrate:
+    model_achat_base.fit(_X_fit, _y_fit, sample_weight=build_recency_weights(_fit_slice['date']))
+    _raw_cal_prob = model_achat_base.predict_proba(_X_cal)[:, 1]
+    model_achat = CalibratedClassifierCV(model_achat_base, method='isotonic', cv='prefit')
+    model_achat.fit(_X_cal, _y_cal)
+    _cal_prob = model_achat.predict_proba(_X_cal)[:, 1]
+    purchase_calibration = {
+        "applied": True,
+        "method": "isotonic",
+        "calibration_rows": int(len(_cal_slice)),
+        "brier_before": round(float(brier_score_loss(_y_cal, _raw_cal_prob)), 4),
+        "brier_after": round(float(brier_score_loss(_y_cal, _cal_prob)), 4),
+    }
+else:
+    model_achat_base.fit(X_train, y_achat_train, sample_weight=achat_train_weights)
+    model_achat = model_achat_base
+
+print(f"[INFO] Calibration probabilite d'achat: {purchase_calibration}")
 
 print("Entrainement du modele XGBoost CA...")
 model_ca = XGBRegressor(**common_params)
@@ -238,13 +270,29 @@ expected_ca_baseline_metrics = compute_regression_metrics(test_df['vente_nette']
 expected_qte_model_metrics = compute_regression_metrics(test_df['qte_totale'], expected_qte_model_all)
 expected_qte_baseline_metrics = compute_regression_metrics(test_df['qte_totale'], expected_qte_baseline_all)
 
-ca_strategy = choose_strategy(ca_model_metrics, ca_baseline_metrics)
-qte_strategy = choose_strategy(qte_model_metrics, qte_baseline_metrics)
-price_strategy = choose_strategy(price_model_metrics, price_baseline_metrics)
+# Constante de repli = moyenne d'entrainement de la cible : sert quand model ET baseline
+# sont pires que la moyenne (R2 < 0). Un predicteur pire que "toujours la moyenne" ne
+# doit jamais etre servi.
+ca_constant = float(np.mean(y_ca_train)) if len(y_ca_train) else 0.0
+qte_constant = float(np.mean(y_qte_train)) if len(y_qte_train) else 0.0
+price_constant = float(np.mean(y_price_train)) if len(y_price_train) else 0.0
 
-selected_ca_if_buy_all = pred_ca_all if ca_strategy['selected'] == 'model' else test_baselines['ca_if_buy']
-selected_qte_if_buy_all = pred_qte_all if qte_strategy['selected'] == 'model' else test_baselines['qte_if_buy']
-selected_price_if_buy_all = pred_price_all if price_strategy['selected'] == 'model' else test_baselines['price_if_buy']
+ca_strategy = choose_strategy(ca_model_metrics, ca_baseline_metrics, constant_value=ca_constant)
+qte_strategy = choose_strategy(qte_model_metrics, qte_baseline_metrics, constant_value=qte_constant)
+price_strategy = choose_strategy(price_model_metrics, price_baseline_metrics, constant_value=price_constant)
+
+
+def _select_all(strategy, model_pred, baseline_pred, constant_value):
+    if strategy['selected'] == 'model':
+        return model_pred
+    if strategy['selected'] == 'constant':
+        return np.full(np.shape(model_pred), float(strategy.get('constant_value', constant_value)))
+    return baseline_pred
+
+
+selected_ca_if_buy_all = _select_all(ca_strategy, pred_ca_all, test_baselines['ca_if_buy'], ca_constant)
+selected_qte_if_buy_all = _select_all(qte_strategy, pred_qte_all, test_baselines['qte_if_buy'], qte_constant)
+selected_price_if_buy_all = _select_all(price_strategy, pred_price_all, test_baselines['price_if_buy'], price_constant)
 
 expected_ca_selected_all = pred_achat * selected_ca_if_buy_all
 expected_qte_selected_all = blend_expected_quantity(
@@ -263,7 +311,11 @@ strategy_payload = {
     "generated_at": pd.Timestamp.utcnow().isoformat() + "Z",
     "selection_metric": ca_strategy["selection_metric"],
     "purchase": {
-        "metrics": purchase_metrics,
+        "metrics": {
+            **purchase_metrics,
+            "brier": round(float(brier_score_loss(y_achat_test, pred_achat)), 4) if len(np.unique(y_achat_test)) == 2 else None,
+        },
+        "calibration": purchase_calibration,
     },
     "targets": {
         "ca_if_buy": {

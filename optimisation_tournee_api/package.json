@@ -17,7 +17,10 @@
     "coverage-history-cache:stats": "node scripts/coverage_cache_cli.cjs history stats",
     "coverage-history-cache:clear": "node scripts/coverage_cache_cli.cjs history clear",
     "coverage-purchase-cache:stats": "node scripts/coverage_cache_cli.cjs purchase stats",
-    "coverage-purchase-cache:clear": "node scripts/coverage_cache_cli.cjs purchase clear"
+    "coverage-purchase-cache:clear": "node scripts/coverage_cache_cli.cjs purchase clear",
+    "recovery:reconcile-debt": "node scripts/recovery_debt_reconciliation.cjs",
+    "recovery:backtest-estimate": "node scripts/recovery_estimate_backtest.cjs",
+    "sales:backtest-predictions": "node scripts/sales_prediction_backtest.cjs"
   },
   "keywords": [],
   "author": "",

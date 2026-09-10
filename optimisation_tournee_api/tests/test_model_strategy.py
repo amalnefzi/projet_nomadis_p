@@ -20,6 +20,8 @@ from nomadis_model_strategy import (  # noqa: E402
     choose_strategy,
     compute_regression_metrics,
     load_strategy,
+    resolve_target_choice,
+    resolve_target_constant,
 )
 
 
@@ -55,6 +57,31 @@ class ModelStrategyTest(unittest.TestCase):
 
         self.assertEqual(selection["selected"], "baseline_history")
         self.assertEqual(selection["selection_metric"], "mae")
+
+    def test_strategy_falls_back_to_constant_when_both_are_worse_than_the_mean(self):
+        # modele R2 -1.4, baseline R2 -4.3 : les deux sont pires qu'un simple constant.
+        selection = choose_strategy(
+            {"r2": -1.42, "mae": 19.9, "mape": 71.3},
+            {"r2": -4.33, "mae": 27.0, "mape": 90.6},
+            constant_value=42.5,
+        )
+        self.assertEqual(selection["selected"], "constant")
+        self.assertEqual(selection["constant_value"], 42.5)
+        self.assertEqual(selection["rejected_choice"], "model")
+
+    def test_strategy_keeps_model_when_r2_is_non_negative(self):
+        selection = choose_strategy(
+            {"r2": 0.12, "mae": 8.0, "mape": 40.0},
+            {"r2": 0.05, "mae": 9.0, "mape": 45.0},
+            constant_value=42.5,
+        )
+        self.assertEqual(selection["selected"], "model")
+
+    def test_resolve_target_choice_and_constant_accept_constant(self):
+        strategy = {"targets": {"qte_if_buy": {"selected": "constant", "constant_value": 7.25}}}
+        self.assertEqual(resolve_target_choice(strategy, "qte_if_buy"), "constant")
+        self.assertEqual(resolve_target_constant(strategy, "qte_if_buy"), 7.25)
+        self.assertEqual(resolve_target_constant(strategy, "missing", default=1.0), 1.0)
 
     def test_load_strategy_reads_persisted_target_choices(self):
         payload = {

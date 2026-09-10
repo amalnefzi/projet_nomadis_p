@@ -36,6 +36,7 @@ from nomadis_model_strategy import (
     extract_precision_score,
     load_strategy,
     resolve_target_choice,
+    resolve_target_constant,
 )
 
 try:
@@ -1108,21 +1109,18 @@ def build_scored_prediction_candidates(data):
     qte_choice = resolve_target_choice(model_strategy, 'qte_if_buy')
     price_choice = resolve_target_choice(model_strategy, 'price_if_buy')
 
-    pred_ca_if_buy = (
-        pred_ca_if_buy_model
-        if ca_choice == 'model'
-        else historical_baselines['ca_if_buy']
-    )
-    pred_qte_if_buy = (
-        pred_qte_if_buy_model
-        if qte_choice == 'model'
-        else historical_baselines['qte_if_buy']
-    )
-    pred_price_if_buy = (
-        pred_price_if_buy_model
-        if price_choice == 'model'
-        else historical_baselines['price_if_buy']
-    )
+    def _resolve_prediction(choice, target_name, model_pred, baseline_pred):
+        if choice == 'model':
+            return model_pred
+        if choice == 'constant':
+            # model ET baseline etaient pires que la moyenne : on sert la constante.
+            constant_value = resolve_target_constant(model_strategy, target_name, default=float(np.mean(baseline_pred)) if len(baseline_pred) else 0.0)
+            return np.full(np.shape(model_pred), constant_value)
+        return baseline_pred
+
+    pred_ca_if_buy = _resolve_prediction(ca_choice, 'ca_if_buy', pred_ca_if_buy_model, historical_baselines['ca_if_buy'])
+    pred_qte_if_buy = _resolve_prediction(qte_choice, 'qte_if_buy', pred_qte_if_buy_model, historical_baselines['qte_if_buy'])
+    pred_price_if_buy = _resolve_prediction(price_choice, 'price_if_buy', pred_price_if_buy_model, historical_baselines['price_if_buy'])
 
     clients_du_jour['Prob_modele'] = np.round(achat_prob * 100, 1)
     clients_du_jour['Pred_ca_if_buy'] = pred_ca_if_buy

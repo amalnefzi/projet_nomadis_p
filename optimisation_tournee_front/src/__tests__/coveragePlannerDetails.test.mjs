@@ -30,7 +30,7 @@ test('null values stay unavailable and partial collection is labeled as partial'
     recovery_completeness: false
   })
 
-  assert.equal(summary.collectionLabel, 'Collecte connue : Non disponible')
+  assert.equal(summary.collectionLabel, 'Collecte estimee (si paiement) : Non disponible')
   assert.match(summary.completenessLabel, /Donnees recouvrement partielles/)
   assert.match(summary.completenessLabel, /9\/25/)
 })
