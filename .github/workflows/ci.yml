@@ -94,17 +94,17 @@ jobs:
           # profiles (api_ia.py) and there is no live MySQL on this runner, so
           # anything that tries to connect eats a connection-timeout before
           # falling back / erroring.
-          for i in $(seq 1 60); do
+          for i in $(seq 1 90); do
             api_ok=0
             ai_ok=0
             curl -sf http://localhost:5000/health > /dev/null && api_ok=1
             curl -sf http://localhost:5001/health > /dev/null && ai_ok=1
             if [ "$api_ok" = "1" ] && [ "$ai_ok" = "1" ]; then
-              echo "Both services are up after $((i * 3))s."
+              echo "Both services are up after $((i * 5))s."
               exit 0
             fi
             echo "poll $i: api=$api_ok ai=$ai_ok"
-            sleep 3
+            sleep 5
           done
           echo "Services did not become healthy in time. Container status + logs:"
           docker compose ps

@@ -15,7 +15,7 @@
     "healthcheck": "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||5000)+'/health').then(r=>{if(!r.ok)process.exit(1);return r.json()}).then(j=>console.log(j)).catch(()=>process.exit(1))\"",
     "test": "npm run test:python && npm run test:node",
     "test:node": "cross-env SERVER_TOOLS_MODE=1 NODE_ENV=test DISABLE_AUTH_FOR_TESTS=1 node scripts/run_node_tests.cjs",
-    "test:node:ci": "cross-env SERVER_TOOLS_MODE=1 NODE_ENV=test DISABLE_AUTH_FOR_TESTS=1 node scripts/run_node_tests.cjs --ci",
+    "test:node:ci": "cross-env SERVER_TOOLS_MODE=1 NODE_ENV=test DISABLE_AUTH_FOR_TESTS=1 COVERAGE_PURCHASE_CACHE_ENABLED=true COVERAGE_HISTORY_DISK_CACHE_ENABLED=true node scripts/run_node_tests.cjs --ci",
     "test:python": "pytest tests --deselect tests/test_nomadis_feature_engineering.py::NomadisFeatureEngineeringParityTest::test_canonical_builder_matches_historical_csv_sample",
     "test:coverage-capacity": "node --test tests/coverage_capacity_policy.test.cjs",
     "test:coverage-optimizer": "pytest tests/test_coverage_optimizer.py",
