@@ -1,0 +1,14 @@
+/* Palette Clediss Solutions (reprise de la page de connexion) — variables CSS globales
+   pour eviter que chaque composant redefinisse ses propres couleurs hex brutes. */
+:root {
+  --clediss-navy-deep: #0b0c1c;
+  --clediss-navy: #12142b;
+  --clediss-purple: #7c3aed;
+  --clediss-magenta: #d6249f;
+  --clediss-orange: #f59e0b;
+  --clediss-gradient: linear-gradient(135deg, var(--clediss-purple) 0%, var(--clediss-magenta) 60%, var(--clediss-orange) 130%);
+  --clediss-gradient-flat: linear-gradient(90deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange));
+  --clediss-text-dark: #1e1b2e;
+  --clediss-text-muted: #6c757d;
+  --clediss-border: #cbd5e1;
+}

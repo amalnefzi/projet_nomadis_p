@@ -48,8 +48,19 @@ test('normalizeValidatedTourSummaries resolves commercial labels and status labe
     depotCode: 'DEP1',
     clientsCount: 3,
     status: 'in_progress',
-    statusLabel: "En cours d'execution"
+    statusLabel: "En cours d'execution",
+    sourceEngine: null,
+    sourceEngineLabel: null
   }])
+})
+
+test('normalizeValidatedTourSummary conserve source_engine et canonise le statut PLANNED', () => {
+  const [summary] = normalizeValidatedTourSummaries([
+    { tournee_code: 'vente-D-1', date: '2026-09-10', commercial_code: 'C01', status: 'PLANNED', source_engine: 'dashboard' }
+  ], COMMERCIAUX)
+  assert.equal(summary.status, 'validated')
+  assert.equal(summary.sourceEngine, 'dashboard')
+  assert.equal(summary.sourceEngineLabel, 'Dashboard vente')
 })
 
 test('formatValidatedTourStatus translates every lifecycle status and falls back to validated', () => {

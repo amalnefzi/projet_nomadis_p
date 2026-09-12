@@ -3549,10 +3549,16 @@ def test_br_perf_debug_exposes_detailed_meta_without_changing_business_result(mo
         planning_mode="sales_coverage"
     )
 
+    # Observability is DEBUG OR TIMINGS (is_perf_observability_enabled): both must be pinned,
+    # otherwise a COVERAGE_PERF_TIMINGS=true left in .env (loaded into os.environ by an earlier
+    # test file's `import api_ia`) leaks into this test and keeps meta.performance around even
+    # with DEBUG off — order-dependent flake reproduced 2026-09-11 running the full test suite.
     monkeypatch.setenv("COVERAGE_PERF_DEBUG", "true")
+    monkeypatch.setenv("COVERAGE_PERF_TIMINGS", "false")
     result_with_debug = solve_coverage_plan(payload)
 
     monkeypatch.setenv("COVERAGE_PERF_DEBUG", "false")
+    monkeypatch.setenv("COVERAGE_PERF_TIMINGS", "false")
     result_without_debug = solve_coverage_plan(payload)
 
     debug_meta = result_with_debug.get("meta") or {}

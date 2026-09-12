@@ -1182,7 +1182,7 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
         self.assertIn("Chips", result["predictions"]["00152"]["details"])
         self.assertIn("Biscuits", result["predictions"]["152"]["details"])
 
-    def test_dashboard_output_excludes_clients_without_positive_recommended_basket(self):
+    def test_dashboard_output_keeps_clients_without_positive_recommended_basket(self):
         filtered_clients = pd.DataFrame([
             {
                 "client_code": "00158",
@@ -1217,7 +1217,14 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
         finally:
             api_ia.model_affectation = original_model_affectation
 
-        self.assertEqual(result["predictions"], {})
+        # The client is kept (its predicted CA/proba are still valid info) even though the
+        # per-product basket couldn't be built for lack of any known product preference.
+        self.assertEqual(set(result["predictions"].keys()), {"00158"})
+        prediction = result["predictions"]["00158"]
+        self.assertEqual(prediction["qte"], 0)
+        self.assertEqual(prediction["details"], {})
+        self.assertEqual(prediction["basket_allocation_status"], "no_product_preferences")
+        self.assertEqual(prediction["chiffre"], 5.59)
 
     def test_dashboard_output_global_rounding_avoids_fractional_all_zero_collapse(self):
         filtered_clients = pd.DataFrame([
@@ -1330,8 +1337,17 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
         self.assertTrue(first_result["predictions"])
         self.assertEqual(allocated_total, expected_total)
         self.assertLessEqual(allocated_total, expected_total)
-        self.assertEqual(set(first_result["predictions"].keys()), {"00204"})
+        # All 4 clients are kept (predicted CA/proba stays valid info) even though the global
+        # rounding only has budget to allocate a whole unit to the top one.
+        self.assertEqual(
+            set(first_result["predictions"].keys()),
+            {"00204", "00205", "00206", "00207"}
+        )
         self.assertEqual(first_result["predictions"]["00204"]["qte"], 1)
+        for client_code in ("00205", "00206", "00207"):
+            prediction = first_result["predictions"][client_code]
+            self.assertEqual(prediction["qte"], 0)
+            self.assertEqual(prediction["basket_allocation_status"], "quantity_rounds_to_zero")
 
     def test_dashboard_output_global_rounding_tie_break_uses_canonical_client_id(self):
         filtered_clients = pd.DataFrame([
@@ -1439,7 +1455,14 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
             api_ia.model_affectation = original_model_affectation
 
         self.assertEqual(round(float(filtered_clients["Qte_predite"].sum())), 0)
-        self.assertEqual(result["predictions"], {})
+        # Both clients are kept (predicted CA/proba stays valid info) even though the global
+        # sum rounds to 0 units, so no per-product basket can be allocated to either.
+        self.assertEqual(set(result["predictions"].keys()), {"00301", "00302"})
+        for client_code in ("00301", "00302"):
+            prediction = result["predictions"][client_code]
+            self.assertEqual(prediction["qte"], 0)
+            self.assertEqual(prediction["details"], {})
+            self.assertEqual(prediction["basket_allocation_status"], "quantity_rounds_to_zero")
 
     def test_dashboard_output_global_rounding_preserves_existing_integer_quantities(self):
         filtered_clients = pd.DataFrame([

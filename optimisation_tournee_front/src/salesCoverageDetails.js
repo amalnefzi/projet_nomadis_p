@@ -1026,6 +1026,9 @@ export function buildSalesVisitFeedbackPayload(row = {}, draft = {}) {
       : null,
     actual_ca: executionStatus === 'visited' ? normalizeNullableNumber(draft?.actualCa) : null,
     actual_quantity: executionStatus === 'visited' ? normalizeNullableNumber(draft?.actualQuantity) : null,
+    actual_products: executionStatus === 'visited' && draft?.purchaseMade === 'true' && Array.isArray(draft?.actualProducts)
+      ? draft.actualProducts
+      : undefined,
     note: String(draft?.note || '').trim() || null,
     non_visit_reason: executionStatus === 'not_visited'
       ? (String(draft?.nonVisitReason || '').trim() || null)

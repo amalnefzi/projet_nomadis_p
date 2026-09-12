@@ -75,12 +75,12 @@ test("App garde l'ouverture du modal, le POST final et le disabled du bouton", (
     .split('const validateRoutePlan = async () => {')[1]
     .split('return (')[0]
 
-  assert.equal(source.includes('disabled={Boolean(validationDisabledReason)}'), true)
+  assert.equal(source.includes('disabled={Boolean(validationDisabledReason) || !auth.isManager}'), true)
   assert.equal(openValidationModalSection.includes('if (commercialValidationMessage) {'), true)
   assert.equal(openValidationModalSection.includes('setIsValidationModalOpen(true)'), true)
   assert.equal(validateRoutePlanSection.includes('if (commercialValidationMessage) {'), true)
   assert.ok(
     validateRoutePlanSection.indexOf('if (commercialValidationMessage) {') <
-      validateRoutePlanSection.indexOf('axios.post(`${API_URL}/api/tournees/plan/validate`, payload, {')
+      validateRoutePlanSection.indexOf('apiClient.post(`${API_URL}/api/tournees/plan/validate`, payload, {')
   )
 })

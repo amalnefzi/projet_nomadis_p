@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import './SalesCoveragePlanner.css'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
@@ -187,7 +187,7 @@ export default function SalesCoveragePlanner() {
 
     async function loadOptions() {
       try {
-        const response = await axios.get(`${API_URL}/api/tournees/options`, {
+        const response = await apiClient.get(`${API_URL}/api/tournees/options`, {
           timeout: OPTIONS_REQUEST_TIMEOUT_MS
         })
         if (cancelled) return
@@ -301,7 +301,7 @@ export default function SalesCoveragePlanner() {
 
     try {
       const response = await fetchSalesCoverageReadiness(
-        axios,
+        apiClient,
         API_URL,
         requestContextKey,
         OPTIONS_REQUEST_TIMEOUT_MS
@@ -391,7 +391,7 @@ export default function SalesCoveragePlanner() {
 
     try {
       const response = await retrySalesCoverageReadiness(
-        axios,
+        apiClient,
         API_URL,
         requestContextKey,
         OPTIONS_REQUEST_TIMEOUT_MS
@@ -452,7 +452,7 @@ export default function SalesCoveragePlanner() {
     const requestSequence = nextRequest.requestSequence
 
     try {
-      const response = await axios.post(`${API_URL}/api/tournees/next-best-visits`, submitGuard.payload, {
+      const response = await apiClient.post(`${API_URL}/api/tournees/next-best-visits`, submitGuard.payload, {
         timeout: PLAN_REQUEST_TIMEOUT_MS
       })
 
@@ -553,20 +553,18 @@ export default function SalesCoveragePlanner() {
 
   return (
     <div className="sales-coverage-shell">
-      <div className="sales-coverage-form-actions" style={{ marginBottom: '20px' }}>
+      <div className="nomadis-segmented" style={{ marginBottom: '20px' }}>
         <button
           type="button"
-          className="sales-coverage-submit"
+          className={viewMode === 'generate' ? 'active' : ''}
           onClick={() => setViewMode('generate')}
-          disabled={viewMode === 'generate'}
         >
           Generer un plan
         </button>
         <button
           type="button"
-          className="sales-coverage-retry-button"
+          className={viewMode === 'validated' ? 'active' : ''}
           onClick={() => setViewMode('validated')}
-          disabled={viewMode === 'validated'}
         >
           Consulter les tournees validees
         </button>

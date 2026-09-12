@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import './CoveragePlanner.css'
 import {
   DEFAULT_COVERAGE_PERIOD_DAYS,
@@ -9,10 +9,10 @@ import {
   formatDecimal,
   formatDistanceKm,
   formatInteger,
-  formatNullableCurrency,
   todayIsoDate
 } from './coveragePlannerUtils'
 import CoverageTourClientTable from './CoverageTourClientTable'
+import CoverageValidatedToursPanel from './CoverageValidatedToursPanel'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
 import {
@@ -31,6 +31,7 @@ import {
   formatDurationSeconds
 } from './tourRouteUtils'
 import { API_URL } from './apiConfig'
+import { useAuth } from './useAuth.js'
 
 const REQUEST_TIMEOUT_MS = 240000
 const OPTIONS_REQUEST_TIMEOUT_MS = 20000
@@ -94,20 +95,6 @@ function normalizeIntegerInput(value, {
   }
 
   return String(Math.max(min, Math.min(max, parsed)))
-}
-
-function normalizeDecimalInput(value, { allowEmpty = false } = {}) {
-  if (allowEmpty && String(value || '').trim() === '') {
-    return ''
-  }
-
-  const normalized = String(value || '').replace(',', '.').trim()
-  const parsed = Number(normalized)
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return allowEmpty ? '' : '0'
-  }
-
-  return String(parsed)
 }
 
 function normalizeTargetCollectionAmountInput(value) {
@@ -379,9 +366,21 @@ function extractPlanView(responseData) {
       estimated_duration_minutes: normalizeNullableNumber(block?.estimated_duration_minutes),
       clients: (Array.isArray(block?.clients) ? block.clients : []).map(client => ({
         ...client,
-        recovery_total_balance: normalizeNullableNumber(client?.recovery_total_balance),
-        recovery_due_amount: normalizeNullableNumber(client?.recovery_due_amount),
-        recovery_expected_collection_amount: normalizeNullableNumber(client?.recovery_expected_collection_amount),
+        recovery_total_balance: normalizeNullableNumber(client?.recovery_total_credit_balance ?? client?.recovery_total_balance),
+        recovery_due_amount: normalizeNullableNumber(client?.recovery_due_credit_balance ?? client?.recovery_due_amount),
+        recovery_usual_payment_amount: normalizeNullableNumber(client?.recovery_usual_payment_amount),
+        // Montant PREVU aujourd'hui : estimation (null = non estimable), distincte de la dette.
+        recovery_expected_collection_today: normalizeNullableNumber(
+          client?.recovery_expected_collection_today ?? client?.recovery_expected_collection_amount
+        ),
+        recovery_expected_collection_confidence: String(client?.recovery_expected_collection_confidence || 'not_estimable'),
+        recovery_expected_collection_reason: String(client?.recovery_expected_collection_reason || 'insufficient_payment_history'),
+        recovery_remaining_balance_after_expected_payment: normalizeNullableNumber(client?.recovery_remaining_balance_after_expected_payment),
+        recovery_payment_cadence_available: Boolean(client?.recovery_payment_cadence_available),
+        recovery_payment_cadence_days: normalizeNullableNumber(client?.recovery_payment_cadence_days),
+        recovery_invoice_due_date: client?.recovery_invoice_due_date || null,
+        recovery_cadence_expected_payment_date: client?.recovery_cadence_expected_payment_date || null,
+        recovery_expected_next_payment_date_source: client?.recovery_expected_next_payment_date_source || null,
         recovery_priority_score: normalizeNullableNumber(client?.recovery_priority_score),
         recovery_payment_behavior_score: normalizeNullableNumber(client?.recovery_payment_behavior_score),
         recovery_data_known: Boolean(client?.recovery_data_known ?? client?.recovery_priority_score != null)
@@ -438,6 +437,9 @@ function extractPlanView(responseData) {
     requestContext: responseData?.request_context || {},
     collectionTargetKpis: buildCollectionTargetGlobalKpis(responseData),
     analysis: responseData?.analysis || null,
+    planIntegrity: responseData?.plan_integrity || null,
+    resultStatus: String(responseData?.result_status || responseData?.plan_integrity?.result_status || '').toUpperCase() || null,
+    planValidatable: responseData?.plan_validatable ?? responseData?.plan_integrity?.validatable ?? null,
     predictionRunCode: String(responseData?.prediction_run_code || '').trim() || null,
     blocks
   }
@@ -760,6 +762,7 @@ function CommercialMultiSelect({
 }
 
 export default function CoveragePlanner() {
+  const auth = useAuth()
   const [filters, setFilters] = useState({
     start_date: todayIsoDate(),
     period_days: String(DEFAULT_COVERAGE_PERIOD_DAYS),
@@ -769,6 +772,7 @@ export default function CoveragePlanner() {
   })
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  const [showValidatedTours, setShowValidatedTours] = useState(false)
   const [analysisView, setAnalysisView] = useState(null)
   const [planView, setPlanView] = useState(null)
   const [selectedBlockId, setSelectedBlockId] = useState(null)
@@ -831,12 +835,26 @@ export default function CoveragePlanner() {
   const selectedBlockValidationState = validationStateByBlockKey[selectedBlockValidationKey] || DEFAULT_COVERAGE_VALIDATION_STATE
   const selectedBlockHasClients = Number(selectedBlock?.clients_count || selectedBlock?.clients?.length || 0) > 0
   const selectedBlockValidated = selectedBlockValidationState.phase === 'success'
-  const validationButtonDisabled = selectedBlockValidationState.phase === 'validating' || selectedBlockValidated
+  const planIntegrity = planView?.planIntegrity || null
+  const planResultStatus = planView?.resultStatus || planIntegrity?.result_status || null
+  const planIsInfeasible = planResultStatus === 'INFEASIBLE' || planView?.planValidatable === false
+  // Un minimum relaxe (PARTIAL) est une INFORMATION, pas un blocage : le plan reste
+  // executable. Seul un plan reellement infaisable (INFEASIBLE) empeche de valider le plan.
+  // Aucun acquittement min/max n'est demande.
+  const validationBlockedByIntegrity = planIsInfeasible
+  const validationButtonDisabled = selectedBlockValidationState.phase === 'validating' ||
+    selectedBlockValidated ||
+    validationBlockedByIntegrity ||
+    !auth.isManager
+  // "Valider le plan" enregistre l'itineraire pour execution. Ce N'EST PAS un encaissement :
+  // aucun paiement n'est enregistre a cette etape (cf. cycle de vie de la tournee).
   const validationButtonLabel = selectedBlockValidationState.phase === 'validating'
     ? 'Validation en cours...'
     : selectedBlockValidated
-      ? 'Tournee validee'
-      : 'Valider la tournee'
+      ? 'Plan valide'
+      : planIsInfeasible
+        ? 'Plan non validable'
+        : 'Valider le plan'
 
   useEffect(() => {
     mountedRef.current = true
@@ -853,7 +871,7 @@ export default function CoveragePlanner() {
       setOptionsError(null)
 
       try {
-        const response = await axios.get(`${API_URL}/api/tournees/options`, {
+        const response = await apiClient.get(`${API_URL}/api/tournees/options`, {
           timeout: OPTIONS_REQUEST_TIMEOUT_MS,
           params: { t: Date.now() }
         })
@@ -912,7 +930,7 @@ export default function CoveragePlanner() {
         throw new Error('Choisis au moins un commercial.')
       }
 
-      const generationResponse = await axios.post(`${API_URL}/api/tournees/coverage-plan`, payload, {
+      const generationResponse = await apiClient.post(`${API_URL}/api/tournees/coverage-plan`, payload, {
         timeout: REQUEST_TIMEOUT_MS
       })
       const generationData = generationResponse.data
@@ -958,14 +976,23 @@ export default function CoveragePlanner() {
       return
     }
 
+    if (validationBlockedByIntegrity) {
+      return
+    }
+
     const payload = buildCoverageBlockValidationPayload(
       selectedBlock,
       selectedBlockRoutePlan,
       {
         depotOrigin: planView?.depotOrigin || null,
-        predictionRunCode: planView?.predictionRunCode || null
+        predictionRunCode: planView?.predictionRunCode || null,
+        planIntegrity
       }
     )
+    // Ce planificateur est dedie au recouvrement : la tournee validee est rangee dans le
+    // referentiel recouvrement (frequence recouvrement_ia) cote backend.
+    payload.planning_mode = 'recovery_coverage'
+    payload.plan_infeasible = planIsInfeasible
     const requestScopeKey = selectedBlockValidationKey
     const requestId = Number(validationRequestIdsRef.current[requestScopeKey] || 0) + 1
 
@@ -982,7 +1009,7 @@ export default function CoveragePlanner() {
     }))
 
     try {
-      const response = await axios.post(
+      const response = await apiClient.post(
         `${API_URL}/api/tournees/coverage-plan/validate`,
         payload,
         {
@@ -1006,7 +1033,7 @@ export default function CoveragePlanner() {
         ...current,
         [requestScopeKey]: {
           phase: 'success',
-          message: response.data?.message || 'Tournee validee.',
+          message: response.data?.message || "Plan valide. La tournee est en statut PLANNED, consultable et prete a demarrer. Aucun paiement enregistre.",
           error: null,
           tourneeCode: String(response.data?.tournee_code || '').trim() || null
         }
@@ -1039,17 +1066,36 @@ export default function CoveragePlanner() {
 
   return (
     <div style={{ display: 'grid', gap: 20 }}>
+      <div className="nomadis-segmented">
+        <button
+          type="button"
+          className={!showValidatedTours ? 'active' : ''}
+          onClick={() => setShowValidatedTours(false)}
+        >
+          Plan
+        </button>
+        <button
+          type="button"
+          className={showValidatedTours ? 'active' : ''}
+          onClick={() => setShowValidatedTours(true)}
+        >
+          Consulter les tournees validees
+        </button>
+      </div>
+
+      <div style={{ display: showValidatedTours ? 'none' : 'grid', gap: 20 }}>
       <section
         style={{
           background: '#ffffff',
-          border: '1px solid #d7e0ea',
-          borderRadius: 20,
+          border: '1px solid #eef0f4',
+          boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+          borderRadius: 16,
           padding: 24
         }}
       >
         <div style={{ marginBottom: 18 }}>
-          <h2 style={{ margin: 0, fontSize: 24, color: '#16324f' }}>Plan de Recouvrement</h2>
-          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6 }}>
+          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: '-0.01em', color: '#1e1b2e' }}>Plan de Recouvrement</h2>
+          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6, fontSize: 14 }}>
             La frequence de visite reste fixe a {DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS} jours. Les clients actifs sont charges automatiquement selon les commerciaux utilises, sans liste technique ni selection manuelle massive.
           </p>
         </div>
@@ -1062,62 +1108,62 @@ export default function CoveragePlanner() {
           }}
         >
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Date de debut</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Date de debut</span>
             <input
               type="date"
+              className="nomadis-filter-input"
               value={filters.start_date}
               onChange={event => setFilters(current => ({ ...current, start_date: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Periode (jours)</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Periode (jours)</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="1"
               max="60"
               value={filters.period_days}
               onChange={event => setFilters(current => ({ ...current, period_days: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Objectif de collecte sur la periode (DT)</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Objectif de collecte sur la periode (DT)</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               step="0.01"
               value={filters.target_collection_amount}
               placeholder="Optionnel"
               onChange={event => setFilters(current => ({ ...current, target_collection_amount: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Clients min / commercial / jour</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients min / commercial / jour</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               max="250"
               value={filters.min_clients}
               onChange={event => setFilters(current => ({ ...current, min_clients: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Clients max / commercial / jour</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients max / commercial / jour</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               max="250"
               value={filters.max_clients}
               placeholder="Auto si vide"
               onChange={event => setFilters(current => ({ ...current, max_clients: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
@@ -1181,11 +1227,13 @@ export default function CoveragePlanner() {
             disabled={loading}
             style={{
               border: 'none',
-              borderRadius: 14,
-              padding: '14px 18px',
-              background: loading ? '#93c5fd' : '#2563eb',
+              borderRadius: 10,
+              padding: '13px 22px',
+              background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)',
               color: '#ffffff',
               fontWeight: 700,
+              fontSize: 14,
+              boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)',
               cursor: loading ? 'wait' : 'pointer'
             }}
           >
@@ -1491,7 +1539,11 @@ export default function CoveragePlanner() {
 
                   <div className="coverage-detail-metrics">
                     <div className="coverage-detail-metric">
-                      <div className="coverage-detail-metric-label">Collecte prevue</div>
+                      <div className="coverage-detail-metric-label">Credit total</div>
+                      <div className="coverage-detail-metric-value">{selectedBlockHeader.totalCreditBalanceLabel}</div>
+                    </div>
+                    <div className="coverage-detail-metric">
+                      <div className="coverage-detail-metric-label">Montant a encaisser aujourd&apos;hui</div>
                       <div className="coverage-detail-metric-value">{selectedBlockHeader.expectedCollectionLabel}</div>
                     </div>
                     <div className="coverage-detail-metric">
@@ -1545,6 +1597,10 @@ export default function CoveragePlanner() {
                           <div style={{ marginTop: 4, fontSize: 13, color: '#5f7389' }}>
                             Enregistre ce bloc dans la base sans quitter la navigation courante.
                           </div>
+                          <div style={{ marginTop: 6, fontSize: 13, color: '#16324f', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                            <span><strong>Credit total du bloc :</strong> {selectedBlockHeader.totalCreditBalanceLabel}</span>
+                            <span><strong>A encaisser aujourd&apos;hui :</strong> {selectedBlockHeader.expectedCollectionLabel}</span>
+                          </div>
                         </div>
                         <button
                           type="button"
@@ -1563,6 +1619,30 @@ export default function CoveragePlanner() {
                           {validationButtonLabel}
                         </button>
                       </div>
+
+                      <div style={{ fontSize: 12, color: '#516579' }}>
+                        Valider le plan enregistre l&apos;itineraire pour execution. Aucun paiement n&apos;est
+                        enregistre a cette etape : le statut de paiement ne change que sur un resultat de
+                        visite reel saisi pendant la tournee.
+                      </div>
+
+                      {planIsInfeasible ? (
+                        <div
+                          style={{
+                            border: '1px solid #fecaca',
+                            background: '#fef2f2',
+                            color: '#b91c1c',
+                            borderRadius: 12,
+                            padding: 12,
+                            fontSize: 13
+                          }}
+                        >
+                          <strong>Plan non validable (INFEASIBLE)</strong>
+                          {(planIntegrity?.blocking_reasons || []).map(reason => (
+                            <div key={reason.code} style={{ marginTop: 4 }}>{reason.message}</div>
+                          ))}
+                        </div>
+                      ) : null}
 
                       {selectedBlockValidationState.tourneeCode ? (
                         <div style={{ fontSize: 13, color: '#516579' }}>
@@ -1699,6 +1779,21 @@ export default function CoveragePlanner() {
               )}
             </div>
           </div>
+        </section>
+      ) : null}
+      </div>
+
+      {showValidatedTours ? (
+        <section
+          style={{
+            background: '#ffffff',
+            border: '1px solid #eef0f4',
+            boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+            borderRadius: 16,
+            padding: 24
+          }}
+        >
+          <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
         </section>
       ) : null}
     </div>

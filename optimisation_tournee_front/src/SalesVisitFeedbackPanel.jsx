@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import {
   buildSalesVisitFeedbackDraft,
@@ -10,6 +10,13 @@ import {
 import {
   deriveSalesBlockValidationStatus
 } from './salesTourValidation.js'
+import {
+  addBasketDraftLine,
+  buildActualProductsPayload,
+  buildInitialBasketDraft,
+  removeBasketDraftLine,
+  updateBasketDraftLine
+} from './productBasketDraft'
 
 const FEEDBACK_REQUEST_TIMEOUT_MS = 20000
 
@@ -57,7 +64,7 @@ export default function SalesVisitFeedbackPanel({
       setLoading(true)
       setError(null)
       try {
-        const response = await axios.get(`${API_URL}/api/tournees/next-best-visits/visit-feedback`, {
+        const response = await apiClient.get(`${API_URL}/api/tournees/next-best-visits/visit-feedback`, {
           timeout: FEEDBACK_REQUEST_TIMEOUT_MS,
           params: {
             planned_visit_ids: plannedVisitIds
@@ -122,13 +129,49 @@ export default function SalesVisitFeedbackPanel({
     }))
   }, [])
 
+  const handlePurchaseMadeChange = useCallback((item, value) => {
+    setDraftsById(current => {
+      const existing = current[item.plannedVisitId] || {}
+      const basketLines = value === 'true' && !existing.basketLines
+        ? buildInitialBasketDraft(item.predictionSnapshot?.recommended_products)
+        : existing.basketLines
+      return { ...current, [item.plannedVisitId]: { ...existing, purchaseMade: value, basketLines } }
+    })
+    setSavedById(current => ({ ...current, [item.plannedVisitId]: null }))
+  }, [])
+
+  const handleBasketLineChange = useCallback((plannedVisitId, lineKey, patch) => {
+    setDraftsById(current => {
+      const existing = current[plannedVisitId] || {}
+      return { ...current, [plannedVisitId]: { ...existing, basketLines: updateBasketDraftLine(existing.basketLines || [], lineKey, patch) } }
+    })
+  }, [])
+
+  const handleAddBasketLine = useCallback((plannedVisitId) => {
+    setDraftsById(current => {
+      const existing = current[plannedVisitId] || {}
+      return { ...current, [plannedVisitId]: { ...existing, basketLines: addBasketDraftLine(existing.basketLines || []) } }
+    })
+  }, [])
+
+  const handleRemoveBasketLine = useCallback((plannedVisitId, lineKey) => {
+    setDraftsById(current => {
+      const existing = current[plannedVisitId] || {}
+      return { ...current, [plannedVisitId]: { ...existing, basketLines: removeBasketDraftLine(existing.basketLines || [], lineKey) } }
+    })
+  }, [])
+
   const handleSave = useCallback(async (plannedVisitId) => {
     if (!feedbackEditable) return
 
     const row = rowIndex[plannedVisitId]
     if (!row) return
 
-    const payload = buildSalesVisitFeedbackPayload(row, draftsById[plannedVisitId] || {})
+    const draft = draftsById[plannedVisitId] || {}
+    const payload = buildSalesVisitFeedbackPayload(row, {
+      ...draft,
+      actualProducts: buildActualProductsPayload(draft.basketLines || [])
+    })
     setSavingById(current => ({
       ...current,
       [plannedVisitId]: true
@@ -136,7 +179,7 @@ export default function SalesVisitFeedbackPanel({
     setError(null)
 
     try {
-      const response = await axios.put(
+      const response = await apiClient.put(
         `${API_URL}/api/tournees/next-best-visits/visit-feedback/${encodeURIComponent(plannedVisitId)}`,
         payload,
         {
@@ -229,7 +272,7 @@ export default function SalesVisitFeedbackPanel({
                         <select
                           id={`feedback-purchase-${item.plannedVisitId}`}
                           value={draft.purchaseMade}
-                          onChange={event => handleDraftChange(item.plannedVisitId, 'purchaseMade', event.target.value)}
+                          onChange={event => handlePurchaseMadeChange(item, event.target.value)}
                           disabled={!feedbackEditable}
                         >
                           <option value="">Non renseigne</option>
@@ -265,6 +308,46 @@ export default function SalesVisitFeedbackPanel({
                           disabled={!feedbackEditable}
                         />
                       </div>
+
+                      {draft.purchaseMade === 'true' ? (
+                        <div className="sales-feedback-field sales-feedback-field-wide" style={{ display: 'grid', gap: 6, border: '1px dashed #cbd5e1', borderRadius: 8, padding: 8 }}>
+                          <span style={{ fontSize: 12, color: '#64748b' }}>Panier reellement achete (par produit)</span>
+                          {(draft.basketLines || []).map(line => (
+                            <div key={line.key} style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                              {line.isCustom ? (
+                                <input
+                                  type="text"
+                                  placeholder="Produit"
+                                  value={line.productLabel}
+                                  onChange={event => handleBasketLineChange(item.plannedVisitId, line.key, { productLabel: event.target.value })}
+                                  disabled={!feedbackEditable}
+                                />
+                              ) : (
+                                <span style={{ fontSize: 13, color: '#334155', minWidth: 90 }}>
+                                  {line.productLabel}
+                                  {line.predictedQuantity != null ? <span style={{ fontSize: 12, color: '#64748b' }}> (prevu {line.predictedQuantity})</span> : null}
+                                </span>
+                              )}
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.001"
+                                style={{ width: 90 }}
+                                placeholder="Qte reelle"
+                                value={line.actualQuantity}
+                                onChange={event => handleBasketLineChange(item.plannedVisitId, line.key, { actualQuantity: event.target.value })}
+                                disabled={!feedbackEditable}
+                              />
+                              <button type="button" onClick={() => handleRemoveBasketLine(item.plannedVisitId, line.key)} disabled={!feedbackEditable}>
+                                Retirer
+                              </button>
+                            </div>
+                          ))}
+                          <button type="button" onClick={() => handleAddBasketLine(item.plannedVisitId)} disabled={!feedbackEditable}>
+                            + Ajouter un produit
+                          </button>
+                        </div>
+                      ) : null}
 
                       {draft.purchaseMade === 'false' ? (
                         <div className="sales-feedback-field sales-feedback-field-wide">

@@ -1,8 +1,10 @@
 import { useState, useEffect, useMemo } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import './App.css'
 import CoveragePlanner from './CoveragePlanner'
 import SalesCoveragePlanner from './SalesCoveragePlanner'
+import DashboardSalesValidatedToursPanel from './DashboardSalesValidatedToursPanel'
+import CoverageValidatedToursPanel from './CoverageValidatedToursPanel'
 import V2ValidationLab from './V2ValidationLab'
 import {
   getPastSalesPlanMessage
@@ -26,6 +28,8 @@ import {
   formatDurationSeconds
 } from './tourRouteUtils'
 import { filterVisibleDashboardRows } from './dashboardRows.js'
+import { useAuth } from './useAuth.js'
+import Login from './Login.jsx'
 
 const JOURS_TO_INDEX = {
   Dimanche: 0,
@@ -107,13 +111,15 @@ function getClientSelectionKey(row) {
 }
 
 function App() {
+  const auth = useAuth()
   const [activeModule, setActiveModule] = useState('dashboard')
   const [loading, setLoading] = useState(false)
   const [erreur, setErreur] = useState(null)
   const [topClientsInput, setTopClientsInput] = useState('')
   const [targetChiffreInput, setTargetChiffreInput] = useState('')
   const [isTraining, setIsTraining] = useState(false)
-  const [options, setOptions] = useState({ routes: [], commerciaux: [] })
+  const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
+  const [routeAutoAligned, setRouteAutoAligned] = useState(null)
   const [donneesTournee, setDonneesTournee] = useState(null)
   const [editableTournees, setEditableTournees] = useState([])
   const [additionalSuggestions, setAdditionalSuggestions] = useState([])
@@ -122,6 +128,9 @@ function App() {
   const [validationFeedback, setValidationFeedback] = useState(null)
   const [validationLoading, setValidationLoading] = useState(false)
   const [isValidationModalOpen, setIsValidationModalOpen] = useState(false)
+  const [dashboardVenteView, setDashboardVenteView] = useState('plan')
+  const [dashboardRecouvrementView, setDashboardRecouvrementView] = useState('plan')
+  const [dashboardVenteFocusTourCode, setDashboardVenteFocusTourCode] = useState(null)
   const [manualOrderLocked, setManualOrderLocked] = useState(false)
   const joursSemaine = useMemo(
     () => ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'],
@@ -142,34 +151,51 @@ function App() {
   })
 
   useEffect(() => {
+    // Cet effet ne tourne qu'au montage ([] deps) : sans la garde ci-dessous, il partirait
+    // AVANT la connexion (les hooks s'executent meme quand le rendu courant est <Login/>),
+    // echouerait en 401 faute de token, et ne se relancerait jamais apres coup -> listes
+    // Commercial/Route restent vides pour toujours meme une fois connecte.
+    if (!auth.isAuthenticated) {
+      return undefined
+    }
+
     let isMounted = true
 
-    axios.get(`${API_URL}/api/tournees/options`).then(res => {
+    apiClient.get(`${API_URL}/api/tournees/options`).then(res => {
       if (!isMounted) return
       const r = Array.isArray(res.data?.routes) ? res.data.routes : []
       const c = Array.isArray(res.data?.commerciaux) ? res.data.commerciaux : []
-      setOptions({ routes: r, commerciaux: c })
+      // Route reellement rattachee a chaque commercial (route dominante de ses clients
+      // actifs) : sert a synchroniser automatiquement le select Route quand on change de
+      // commercial, pour ne plus jamais se retrouver avec une combinaison route/commercial
+      // incompatible qui renvoie silencieusement 0 client.
+      const defaultRouteByCommercial = res.data?.default_route_by_commercial && typeof res.data.default_route_by_commercial === 'object'
+        ? res.data.default_route_by_commercial
+        : {}
+      setOptions({ routes: r, commerciaux: c, defaultRouteByCommercial })
       setFiltres(prev => {
         let next = prev
-        if (r.length && !prev.route) {
-          next = { ...next, route: r[0]?.value || '' }
-        }
         if (c.length && !prev.commercial) {
           next = { ...next, commercial: c[0]?.value || '' }
+        }
+        const effectiveCommercial = next.commercial
+        const boundRoute = effectiveCommercial ? defaultRouteByCommercial[effectiveCommercial] : null
+        if (!prev.route) {
+          next = { ...next, route: boundRoute || r[0]?.value || '' }
         }
         return next
       })
     }).catch(error => {
       if (!isMounted) return
       console.error('Erreur chargement options tournees:', error)
-      setOptions({ routes: [], commerciaux: [] })
+      setOptions({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
       setErreur(error?.response?.data?.error || error?.message || 'Erreur chargement options tournees.')
     })
 
     return () => {
       isMounted = false
     }
-  }, [])
+  }, [auth.isAuthenticated])
 
   useEffect(() => {
     if (!navigator.geolocation) return
@@ -190,7 +216,15 @@ function App() {
     )
   }, [])
 
-  const handleChangeFiltre = (champ, valeur) => setFiltres(prev => ({ ...prev, [champ]: valeur }))
+  const handleChangeFiltre = (champ, valeur) => setFiltres(prev => {
+    if (champ !== 'commercial') return { ...prev, [champ]: valeur }
+    // Selectionner un commercial re-attache AUTOMATIQUEMENT le select Route a SA route
+    // reelle (celle ou il a effectivement des clients actifs), pour eviter de se retrouver
+    // avec une combinaison route/commercial incompatible.
+    const boundRoute = options.defaultRouteByCommercial?.[valeur]
+    setRouteAutoAligned(null)
+    return boundRoute ? { ...prev, commercial: valeur, route: boundRoute } : { ...prev, commercial: valeur }
+  })
 
   useEffect(() => {
     setTopClientsInput(filtres.top_clients === '' || filtres.top_clients == null ? '' : String(filtres.top_clients))
@@ -241,7 +275,7 @@ function App() {
           isValidationModalOpen,
           manualOrderLocked
         },
-        requestPlan: () => axios.get(`${API_URL}/api/tournees/plan`, {
+        requestPlan: () => apiClient.get(`${API_URL}/api/tournees/plan`, {
           params: {
             date_precise: effectiveDatePrecise,
             date_debut: periode?.date_debut,
@@ -276,6 +310,24 @@ function App() {
       setAdditionalSuggestions(Array.isArray(res.data?.suggestions_ajout) ? res.data.suggestions_ajout : [])
       setManualOrderLocked(false)
       setClickedClient(null)
+      // Des qu'un commercial est choisi, le backend ignore le filtre Route (un commercial
+      // peut avoir de vrais clients sur plusieurs routes -> Route ne doit jamais en exclure
+      // certains) : tous les clients actifs du commercial sont inclus. On ne signale ce
+      // comportement que si la route affichee dans le formulaire n'est pas sa route
+      // dominante, pour informer sans donner l'impression d'une erreur.
+      if (res.data?.route_filter_dropped) {
+        const boundRoute = res.data?.dominant_route || options.defaultRouteByCommercial?.[filtres.commercial] || ''
+        if (boundRoute && boundRoute !== filtres.route) {
+          setRouteAutoAligned({
+            requestedRoute: res.data?.requested_route || filtres.route,
+            boundRoute
+          })
+        } else {
+          setRouteAutoAligned(null)
+        }
+      } else {
+        setRouteAutoAligned(null)
+      }
     } catch (error) {
       setErreur(getSalesPlanApiErrorMessage(error))
     } finally {
@@ -287,7 +339,7 @@ function App() {
     if (window.confirm("Le systeme se met a jour automatiquement. Voulez-vous lancer un reentrainement manuel maintenant ?")) {
       setIsTraining(true)
       try {
-        const res = await axios.post(`${API_URL}/api/train-ia`)
+        const res = await apiClient.post(`${API_URL}/api/train-ia`)
         alert(res.data.message)
       } catch (err) {
         alert(err?.response?.data?.message || "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide.")
@@ -391,8 +443,16 @@ function App() {
     preserveOrder: manualOrderLocked
   })
 
+  // Recouvrement : total pondere par la probabilite de paiement (collecte_prevue_ponderee),
+  // pas le plafond "si le client paie". Vente : CA predit (chiffre_brut).
   const chiffreTotal = tourneesAffichees.reduce(
-    (acc, curr) => acc + Number(curr.collecte_prevue ?? curr.chiffre_brut ?? parseFloat(curr.chiffre) ?? 0),
+    (acc, curr) => acc + Number(
+      curr.collecte_prevue_ponderee ?? curr.chiffre_brut ?? curr.collecte_prevue ?? parseFloat(curr.chiffre) ?? 0
+    ),
+    0
+  )
+  const collectePlafondTotal = tourneesAffichees.reduce(
+    (acc, curr) => acc + Number(curr.collecte_prevue ?? curr.chiffre_brut ?? 0),
     0
   )
   const quantiteTotalCamion = chargeTotale.agro + chargeTotale.chips + chargeTotale.bureautique
@@ -445,16 +505,35 @@ function App() {
   })
 
   const buildValidationStops = () => {
-    const rowsByClient = new Map(
-      tourneesAffichees.map((row, index) => [getClientSelectionKey(row), { ...row, __index: index }])
+    // Deux index (par client_id et par code client) : une correspondance par
+    // getClientSelectionKey() seule ratait les predictions (CA/qte/score) quand le stop de
+    // l'itineraire ne portait que l'un des deux identifiants.
+    const rowsByClientId = new Map()
+    const rowsByClientCode = new Map()
+    tourneesAffichees.forEach((row, index) => {
+      const enrichedRow = { ...row, __index: index }
+      const idKey = String(row?.client_id ?? '').trim()
+      const codeKey = String(row?.nbr_client ?? '').trim()
+      if (idKey) rowsByClientId.set(idKey, enrichedRow)
+      if (codeKey) rowsByClientCode.set(codeKey, enrichedRow)
+    })
+    const findRow = (clientId, clientCode) => (
+      (clientId && rowsByClientId.get(clientId)) ||
+      (clientCode && rowsByClientCode.get(clientCode)) ||
+      null
     )
+    const predictedCaOf = (row) => {
+      if (row?.chiffre_brut != null) return row.chiffre_brut
+      const parsed = parseFloat(row?.chiffre)
+      return Number.isFinite(parsed) ? parsed : null
+    }
 
     const routeStops = routePlan.orderedStops.length
       ? routePlan.orderedStops
           .map((stop, index) => {
             const clientId = String(stop.client_id || stop.id || '').trim()
             const clientCode = String(stop.client_code || '').trim()
-            const row = rowsByClient.get(clientId || clientCode)
+            const row = findRow(clientId, clientCode)
             if ((!clientId && !clientCode) && !row) return null
 
             return {
@@ -464,7 +543,14 @@ function App() {
               adresse: row?.adresse || stop.adresse || '',
               latitude: row?.latitude ?? stop.latitude ?? null,
               longitude: row?.longitude ?? stop.longitude ?? null,
-              rang: index + 1
+              rang: index + 1,
+              predicted_ca: predictedCaOf(row),
+              predicted_qte: row?.qte_reco ?? null,
+              prob_achat: row?.prob_achat ?? null,
+              score_ia: row?.score_ia ?? null,
+              predicted_products: row?.produits ?? [],
+              recovery_total_balance: row?.encours_credit ?? null,
+              recovery_expected_collection_today: row?.collecte_prevue_ponderee ?? row?.collecte_prevue ?? null
             }
           })
           .filter(Boolean)
@@ -475,7 +561,14 @@ function App() {
           adresse: row.adresse || '',
           latitude: row.latitude ?? null,
           longitude: row.longitude ?? null,
-          rang: index + 1
+          rang: index + 1,
+          predicted_ca: predictedCaOf(row),
+          predicted_qte: row.qte_reco ?? null,
+          prob_achat: row.prob_achat ?? null,
+          score_ia: row.score_ia ?? null,
+          predicted_products: row.produits ?? [],
+          recovery_total_balance: row.encours_credit ?? null,
+          recovery_expected_collection_today: row.collecte_prevue_ponderee ?? row.collecte_prevue ?? null
         }))
 
     return routeStops.filter(stop => stop.client_id || stop.client_code)
@@ -639,13 +732,20 @@ function App() {
         stops
       }
 
-      const response = await axios.post(`${API_URL}/api/tournees/plan/validate`, payload, {
+      const response = await apiClient.post(`${API_URL}/api/tournees/plan/validate`, payload, {
         timeout: 20000
       })
 
       const successMessage = response.data?.message || 'La tournee finale a ete enregistree.'
       setValidationFeedback({ type: 'success', message: successMessage })
-      window.alert(successMessage)
+      if (modeTournee === 'vente' && response.data?.tournee_code) {
+        setDashboardVenteFocusTourCode(response.data.tournee_code)
+        window.alert(`${successMessage}\n\nOuvre "Consulter les tournees validees" pour suivre l'execution et saisir le resultat reel de chaque client.`)
+      } else if (modeTournee === 'recouvrement' && response.data?.tournee_code) {
+        window.alert(`${successMessage}\n\nOuvre "Consulter les tournees validees" pour suivre l'execution et saisir le resultat reel de chaque client.`)
+      } else {
+        window.alert(successMessage)
+      }
     } catch (saveError) {
       const errorMessage = saveError?.response?.data?.error || saveError?.message || "Impossible d'enregistrer la tournee finale."
       setValidationFeedback({ type: 'error', message: errorMessage })
@@ -655,29 +755,72 @@ function App() {
     }
   }
 
+  if (!auth.isAuthenticated) {
+    return <Login />
+  }
+
   return (
-    <div style={{ padding: '20px 40px', fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
-      <div style={{ display: 'flex', gap: '12px', marginBottom: '24px', flexWrap: 'wrap' }}>
-        {plannerModules.map(module => (
-          <button
-            key={module.id}
-            onClick={() => setActiveModule(module.id)}
-            style={{
-              padding: '11px 18px',
+    <div style={{ fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
+      <div style={{
+        position: 'sticky',
+        top: 0,
+        zIndex: 20,
+        backgroundColor: 'rgba(255, 255, 255, 0.85)',
+        backdropFilter: 'blur(10px)',
+        WebkitBackdropFilter: 'blur(10px)',
+        borderBottom: '1px solid #e7e9f0',
+        boxShadow: '0 1px 0 rgba(16, 24, 40, 0.04)'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 40px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <img src="/clediss-logo.jpg" alt="" style={{ width: '44px', height: '44px', borderRadius: '11px' }} />
+            <span style={{ fontWeight: 800, fontSize: '22px', letterSpacing: '0.03em', color: '#1e1b2e' }}>NOMADIS</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            <span style={{
+              padding: '6px 14px',
               borderRadius: '999px',
-              border: activeModule === module.id ? 'none' : '1px solid #cbd5e1',
-              backgroundColor: activeModule === module.id
-                ? (module.id === 'dashboard' ? '#1a2b4c' : module.id === 'recovery' ? '#1c6dd0' : '#0f766e')
-                : 'white',
-              color: activeModule === module.id ? 'white' : '#334155',
-              fontWeight: '700'
-            }}
-          >
-            {module.label}
-          </button>
-        ))}
+              fontSize: '13px',
+              fontWeight: 700,
+              letterSpacing: '0.02em',
+              color: 'var(--clediss-purple)',
+              backgroundColor: 'rgba(124, 58, 237, 0.1)'
+            }}>
+              {auth.isManager ? 'RESPONSABLE' : 'COMMERCIAL'} {auth.code ? `· ${auth.code}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={auth.logout}
+              style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: 'transparent', color: '#64748b', fontWeight: '600', fontSize: '14px', cursor: 'pointer' }}
+            >
+              Se deconnecter
+            </button>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: '30px', padding: '0 40px', flexWrap: 'wrap' }}>
+          {plannerModules.map(module => (
+            <button
+              key={module.id}
+              onClick={() => setActiveModule(module.id)}
+              style={{
+                padding: '13px 2px',
+                background: 'none',
+                border: 'none',
+                borderBottom: activeModule === module.id ? '2.5px solid var(--clediss-purple)' : '2.5px solid transparent',
+                color: activeModule === module.id ? 'var(--clediss-purple)' : '#64748b',
+                fontWeight: activeModule === module.id ? '700' : '500',
+                fontSize: '15px',
+                cursor: 'pointer',
+                transition: 'color 0.15s, border-color 0.15s'
+              }}
+            >
+              {module.label}
+            </button>
+          ))}
+        </div>
       </div>
 
+      <div style={{ padding: '28px 40px' }}>
       <div style={{ display: activeModule === 'recovery' ? 'block' : 'none' }}>
         <CoveragePlanner api={API_URL} />
       </div>
@@ -691,57 +834,98 @@ function App() {
       </div>
 
       <div style={{ display: activeModule === 'dashboard' ? 'block' : 'none' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '30px' }}>
-        <div>
-          <h1 style={{ margin: 0, color: '#1a2b4c', fontSize: '28px' }}>Dashboard Optimisation - IA Nomadis</h1>
-          <p style={{ margin: '5px 0 0 0', color: '#6c757d' }}>Systeme intelligent de repartition et de chargement</p>
-          <p style={{ margin: '6px 0 0 0', color: '#20c997', fontSize: '12px', fontWeight: '600' }}>Mise a jour automatique quotidienne activee</p>
+      {filtres.mode_tournee === 'vente' || filtres.mode_tournee === 'recouvrement' ? (
+        <div className="nomadis-segmented" style={{ marginBottom: '20px' }}>
+          <button
+            type="button"
+            className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'active' : ''}
+            onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('plan') : setDashboardRecouvrementView('plan'))}
+          >
+            Plan
+          </button>
+          <button
+            type="button"
+            className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'active' : ''}
+            onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('consultation') : setDashboardRecouvrementView('consultation'))}
+          >
+            Consulter les tournees validees
+          </button>
+        </div>
+      ) : null}
+      <div style={{
+        display: (
+          (filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation') ||
+          (filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation')
+        ) ? 'none' : 'block'
+      }}>
+      {routeAutoAligned && (
+        <div style={{ backgroundColor: '#eef6ff', border: '1px solid #bcdcff', color: '#0958a5', borderRadius: '8px', padding: '10px 14px', marginBottom: '14px', fontSize: '13px' }}>
+          Un commercial peut avoir des clients sur plusieurs routes : la route sert d'information,
+          elle ne filtre plus ses clients. Tous les clients actifs de ce commercial sont inclus
+          (sa route principale est <b>Route {routeAutoAligned.boundRoute}</b>, le select affichait Route {routeAutoAligned.requestedRoute || '?'}).
+        </div>
+      )}
+
+      <div style={{ backgroundColor: 'white', padding: '24px', borderRadius: '16px', border: '1px solid #eef0f4', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)', marginBottom: '30px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '18px' }}>
+          <div>
+            <h2 style={{ margin: 0, color: '#1e1b2e', fontSize: '22px', fontWeight: 800, letterSpacing: '-0.01em' }}>Dashboard Optimisation - IA Nomadis</h2>
+            <p style={{ margin: '6px 0 0 0', color: '#6c757d', fontSize: '14px' }}>Systeme intelligent de repartition et de chargement</p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '8px' }}>
+              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#22c55e', display: 'inline-block' }} />
+              <span style={{ color: '#4b5563', fontSize: '12px', fontWeight: '600' }}>Mise a jour automatique quotidienne activee</span>
+            </div>
+          </div>
+
+          <button
+            onClick={entrainerIA}
+            disabled={isTraining || !auth.isManager}
+            title={auth.isManager ? undefined : 'Reserve au responsable.'}
+            style={{
+              padding: '10px 18px',
+              background: isTraining ? '#fff7ed' : '#f9fafb',
+              color: isTraining ? '#c2410c' : '#475569',
+              border: '1.5px solid ' + (isTraining ? '#fed7aa' : '#e4e7ec'),
+              borderRadius: '10px',
+              cursor: isTraining || !auth.isManager ? 'not-allowed' : 'pointer',
+              fontWeight: '600',
+              fontSize: '14px',
+              transition: '0.15s',
+              opacity: auth.isManager ? 1 : 0.5,
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {isTraining ? 'Reentrainement en cours...' : '⟳ Forcer un reentrainement IA'}
+          </button>
         </div>
 
-        <button
-          onClick={entrainerIA}
-          disabled={isTraining}
-          style={{
-            padding: '10px 20px',
-            backgroundColor: isTraining ? '#fd7e14' : '#20c997',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: isTraining ? 'wait' : 'pointer',
-            fontWeight: 'bold',
-            fontSize: '14px',
-            boxShadow: '0 4px 6px rgba(0,0,0,0.1)',
-            transition: '0.3s'
-          }}
-        >
-          {isTraining ? 'Reentrainement manuel en cours...' : 'Forcer un reentrainement IA'}
-        </button>
-      </div>
-
-      <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)', marginBottom: '30px', flexWrap: 'wrap' }}>
+        <div style={{ fontSize: '13px', fontWeight: 700, color: '#1e1b2e', marginBottom: '16px', textTransform: 'uppercase', letterSpacing: '0.04em', borderTop: '1px solid #eef0f4', paddingTop: '18px' }}>
+          Filtres de generation
+        </div>
+        <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Route / Depot</label>
-          <select value={filtres.route} onChange={e => handleChangeFiltre('route', e.target.value)} style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Route / Depot</label>
+          <select className="nomadis-filter-input" value={filtres.route} onChange={e => handleChangeFiltre('route', e.target.value)}>
             <option value="">-- Toutes --</option>
             {options.routes.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Commercial</label>
-          <select value={filtres.commercial} onChange={e => handleChangeFiltre('commercial', e.target.value)} style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Commercial</label>
+          <select className="nomadis-filter-input" value={filtres.commercial} onChange={e => handleChangeFiltre('commercial', e.target.value)}>
             <option value="">-- Tous --</option>
             {options.commerciaux.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Date precise</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Date precise</label>
           <input
             type="date"
+            className="nomadis-filter-input"
             value={filtres.date_precise}
             onChange={e => handleChangeFiltre('date_precise', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
           {periode && (
             <div style={{ marginTop: '6px', fontSize: '11px', color: '#6c757d' }}>
@@ -751,9 +935,10 @@ function App() {
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Nombre de clients</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Nombre de clients</label>
           <input
             type="number"
+            className="nomadis-filter-input"
             min={1}
             max={200}
             value={topClientsInput}
@@ -768,16 +953,16 @@ function App() {
               const next = Number.isFinite(parsed) ? Math.min(200, Math.max(1, parsed)) : ''
               setTopClientsInput(next === '' ? '' : String(next))
             }}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>
             {filtres.mode_tournee === 'recouvrement' ? 'Seuil encours (TND)' : 'Objectif CA (TND)'}
           </label>
           <input
             type="number"
+            className="nomadis-filter-input"
             min={0}
             step="0.1"
             value={targetChiffreInput}
@@ -788,16 +973,15 @@ function App() {
               setTargetChiffreInput(next)
             }}
             placeholder={filtres.mode_tournee === 'recouvrement' ? 'Ex: 5000 encours' : 'Ex: 10000000'}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Type de tournee</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Type de tournee</label>
           <select
+            className="nomadis-filter-input"
             value={filtres.mode_tournee}
             onChange={e => handleChangeFiltre('mode_tournee', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           >
             <option value="vente">Prediction de vente</option>
             <option value="recouvrement">Tournee de recouvrement</option>
@@ -805,11 +989,11 @@ function App() {
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Jour de la semaine</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Jour de la semaine</label>
           <select
+            className="nomadis-filter-input"
             value={filtres.jour_semaine}
             onChange={e => handleChangeFiltre('jour_semaine', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           >
             <option value="">-- Tous --</option>
             {joursSemaine.map(j => (
@@ -818,33 +1002,35 @@ function App() {
           </select>
         </div>
 
-        <button onClick={rechercherTournees} disabled={loading} style={{ padding: '10px 25px', backgroundColor: loading ? '#6c757d' : '#0d6efd', color: 'white', border: 'none', borderRadius: '6px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: 'bold', height: '40px', transition: '0.3s' }}>
+        <button onClick={rechercherTournees} disabled={loading} style={{ padding: '11px 26px', background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)', color: 'white', border: 'none', borderRadius: '10px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: '700', fontSize: '14px', height: '42px', boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)', transition: '0.2s' }}>
           {loading ? 'Recherche IA...' : "Analyser avec l'IA"}
         </button>
-
+        </div>
       </div>
 
       {erreur && <div style={{ padding: '15px', backgroundColor: '#f8d7da', color: '#721c24', borderRadius: '6px', marginBottom: '20px' }}>{erreur}</div>}
 
       {donneesTournee && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '20px', marginBottom: '30px' }}>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #0d6efd', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? 'Clients a visiter' : 'Clients VIP Detectes'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#1a2b4c' }}>{tourneesAffichees.length}</h2>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '18px', marginBottom: '30px' }}>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ background: 'var(--clediss-gradient-flat)' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Clients a visiter' : 'Clients VIP Detectes'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#1e1b2e' }}>{tourneesAffichees.length}</h2>
           </div>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #198754', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? "Montant prevu a recuperer aujourd'hui" : 'Vente Predite (IA)'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#198754' }}>{chiffreTotal.toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ backgroundColor: '#22c55e' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'Vente Predite (IA)'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#16a34a' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+            {isRecouvrementMode && (
+              <p style={{ margin: '6px 0 0 0', fontSize: '11px', color: '#6c757d' }}>
+                Plafond si tous paient : {Math.round(collectePlafondTotal).toLocaleString()} TND
+              </p>
+            )}
           </div>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #dc3545', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? 'Encours moyen / client' : 'Charge IA Suggeree'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#dc3545' }}>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ backgroundColor: '#f97316' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Encours moyen / client' : 'Charge IA Suggeree'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#ea580c' }}>
               {isRecouvrementMode
                 ? `${montantMoyenRecouvrement.toLocaleString(undefined, { maximumFractionDigits: 1 })} `
                 : `${quantiteTotalCamion} `}
@@ -855,8 +1041,8 @@ function App() {
       )}
 
       <div style={{ display: 'flex', gap: '30px', flexWrap: 'wrap' }}>
-        <div style={{ flex: '2', minWidth: '600px', backgroundColor: 'white', borderRadius: '10px', padding: '20px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-          <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>
+        <div style={{ flex: '2', minWidth: '600px', backgroundColor: 'white', borderRadius: '16px', border: '1px solid #eef0f4', padding: '22px', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)' }}>
+          <h3 style={{ margin: '0 0 14px 0', color: '#1e1b2e', fontSize: '16px', fontWeight: 700, paddingBottom: '14px', borderBottom: '1px solid #eef0f4' }}>
             {isRecouvrementMode ? 'Liste des clients (tries par priorite de recouvrement)' : 'Liste des clients (tries par Intelligence IA)'}
           </h3>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '12px' }}>
@@ -899,7 +1085,11 @@ function App() {
               </thead>
               <tbody>
                 {tournees.length === 0 ? (
-                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '20px', textAlign: 'center', color: '#888' }}>Aucune donnee. Verifiez l'IA.</td></tr>
+                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '48px 20px', textAlign: 'center' }}>
+                    <div style={{ fontSize: '32px', marginBottom: '8px', opacity: 0.5 }}>◌</div>
+                    <div style={{ color: '#475569', fontWeight: 600, fontSize: '14px' }}>Aucun resultat pour le moment</div>
+                    <div style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>Lance une analyse avec l'IA ou verifie tes filtres.</div>
+                  </td></tr>
                 ) : (
                   tourneesAffichees.map((row, idx) => {
                     let scoreColor = '#dc3545'
@@ -916,27 +1106,48 @@ function App() {
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid #e9ecef' }}>
                           {isRecouvrementMode ? (
                             <div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              {row.expected_collection_confidence === 'not_estimable' ? (
                                 <div
                                   style={{
-                                    minWidth: '96px',
+                                    display: 'inline-block',
                                     padding: '6px 8px',
                                     borderRadius: '6px',
-                                    border: '1px solid #e4e7ec',
-                                    backgroundColor: '#f8fafc',
+                                    border: '1px solid #f3d9a8',
+                                    backgroundColor: '#fff8ec',
                                     fontWeight: '700',
-                                    color: '#0d6efd',
-                                    textAlign: 'right'
+                                    color: '#a15c00'
                                   }}
                                 >
-                                  {Number(row.collecte_prevue || row.chiffre_brut || row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                                  Non estimable
                                 </div>
-                                <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
-                              </div>
+                              ) : (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <div
+                                    style={{
+                                      minWidth: '96px',
+                                      padding: '6px 8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #e4e7ec',
+                                      backgroundColor: '#f8fafc',
+                                      fontWeight: '700',
+                                      color: '#0d6efd',
+                                      textAlign: 'right'
+                                    }}
+                                  >
+                                    {Number(row.collecte_prevue || row.chiffre_brut || row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                                  </div>
+                                  <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
+                                </div>
+                              )}
                               <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
                                 Encours: {(Number(row.encours_credit || 0)).toFixed(1)} TND
                                 {Number(row.is_due_today || 0) === 1 ? ' - Echeance atteinte' : ''}
                               </div>
+                              {row.expected_collection_confidence === 'not_estimable' ? (
+                                <div style={{ fontSize: '11px', color: '#a15c00', marginTop: '2px' }}>
+                                  Verifier le montant sur place (historique insuffisant)
+                                </div>
+                              ) : null}
                             </div>
                           ) : (
                             <>
@@ -1265,19 +1476,19 @@ function App() {
                 <button
                   type="button"
                   onClick={openValidationModal}
-                  disabled={Boolean(validationDisabledReason)}
-                  title={validationDisabledReason || 'Enregistrer ce plan de route dans la base'}
+                  disabled={Boolean(validationDisabledReason) || !auth.isManager}
+                  title={validationDisabledReason || (auth.isManager ? 'Enregistrer ce plan de route dans la base' : 'Reserve au responsable.')}
                   style={{
                     flex: 1,
                     padding: '12px',
-                    backgroundColor: validationDisabledReason ? '#94a3b8' : '#0d6efd',
+                    background: (validationDisabledReason || !auth.isManager) ? '#94a3b8' : 'var(--clediss-gradient-flat)',
                     color: 'white',
                     border: 'none',
                     borderRadius: '6px',
                     fontWeight: 'bold',
-                    cursor: validationDisabledReason ? 'not-allowed' : 'pointer',
+                    cursor: (validationDisabledReason || !auth.isManager) ? 'not-allowed' : 'pointer',
                     transition: '0.2s',
-                    opacity: validationDisabledReason && !validationLoading ? 0.8 : 1
+                    opacity: (validationDisabledReason || !auth.isManager) && !validationLoading ? 0.8 : 1
                   }}
                 >
                   {validationLoading ? 'Validation en cours...' : 'Valider le Plan de Route'}
@@ -1359,7 +1570,7 @@ function App() {
                 </div>
                 <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#eef5ff', border: '1px solid #bfd7ff' }}>
                   <div style={{ fontSize: '11px', color: '#175cd3', fontWeight: '800', textTransform: 'uppercase' }}>
-                    {isRecouvrementMode ? 'Montant prevu' : 'CA predit'}
+                    {isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'CA predit'}
                   </div>
                   <div style={{ marginTop: '6px', fontSize: '18px', color: '#175cd3', fontWeight: '800' }}>
                     {chiffreTotal.toLocaleString(undefined, { maximumFractionDigits: 1 })} TND
@@ -1409,6 +1620,19 @@ function App() {
           </div>
         </div>
       )}
+      </div>
+
+      {filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation' ? (
+        <DashboardSalesValidatedToursPanel
+          commerciaux={options.commerciaux}
+          initialTourneeCode={dashboardVenteFocusTourCode}
+        />
+      ) : null}
+
+      {filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation' ? (
+        <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+      ) : null}
+      </div>
       </div>
     </div>
   )

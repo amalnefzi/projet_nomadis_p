@@ -42,19 +42,41 @@ export function resolveCommercialLabel(commercialCode, options = []) {
 
 const TOUR_STATUS_LABELS = {
   validated: 'Validee - a demarrer',
+  planned: 'Validee - a demarrer',
   in_progress: "En cours d'execution",
   completed: 'Terminee',
   replaced: 'Remplacee'
 }
 
+// Ramene les deux vocabulaires (dashboard PLANNED/IN_PROGRESS/COMPLETED et V2
+// validated/in_progress/completed) a une cle commune minuscule.
+export function canonicalTourStatus(status) {
+  const value = String(status ?? '').trim().toLowerCase()
+  if (value === 'planned' || value === 'validated') return 'validated'
+  if (value === 'in_progress') return 'in_progress'
+  if (value === 'completed') return 'completed'
+  if (value === 'replaced') return 'replaced'
+  return value || 'validated'
+}
+
 export function formatValidatedTourStatus(status) {
-  const normalized = normalizeText(status) || 'validated'
-  return TOUR_STATUS_LABELS[normalized] || normalized
+  return TOUR_STATUS_LABELS[canonicalTourStatus(status)] || (normalizeText(status) || 'Validee - a demarrer')
+}
+
+const SOURCE_ENGINE_LABELS = {
+  dashboard: 'Dashboard vente',
+  plan_v2: 'Plan de tournee vente'
+}
+
+export function formatSalesTourSourceEngine(sourceEngine) {
+  const key = String(sourceEngine ?? '').trim().toLowerCase()
+  return SOURCE_ENGINE_LABELS[key] || null
 }
 
 export function normalizeValidatedTourSummary(raw = {}, options = []) {
   const commercialCode = normalizeText(raw?.commercial_code)
-  const status = normalizeText(raw?.status) || 'validated'
+  const status = canonicalTourStatus(raw?.status || raw?.lifecycle_status)
+  const sourceEngine = normalizeText(raw?.source_engine)
   return {
     tourneeCode: normalizeText(raw?.tournee_code),
     date: normalizeText(raw?.date),
@@ -64,7 +86,9 @@ export function normalizeValidatedTourSummary(raw = {}, options = []) {
     depotCode: normalizeText(raw?.depot_code),
     clientsCount: Number(raw?.clients_count || 0),
     status,
-    statusLabel: formatValidatedTourStatus(status)
+    statusLabel: formatValidatedTourStatus(status),
+    sourceEngine,
+    sourceEngineLabel: formatSalesTourSourceEngine(sourceEngine)
   }
 }
 
@@ -74,7 +98,8 @@ export function normalizeValidatedTourSummaries(rawList = [], options = []) {
 
 export function buildValidatedTourHeaderModel(tourDetail = {}, options = []) {
   const commercialCode = normalizeText(tourDetail?.commercial_code)
-  const status = normalizeText(tourDetail?.status) || 'validated'
+  const status = canonicalTourStatus(tourDetail?.status || tourDetail?.lifecycle_status)
+  const sourceEngine = normalizeText(tourDetail?.source_engine)
   return {
     tourneeCode: normalizeText(tourDetail?.tournee_code),
     date: normalizeText(tourDetail?.date) || 'Non disponible',
@@ -85,8 +110,12 @@ export function buildValidatedTourHeaderModel(tourDetail = {}, options = []) {
     clientsCount: Number(tourDetail?.clients_count || (Array.isArray(tourDetail?.stops) ? tourDetail.stops.length : 0)),
     status,
     statusLabel: formatValidatedTourStatus(status),
+    sourceEngine,
+    sourceEngineLabel: formatSalesTourSourceEngine(sourceEngine),
     isCompleted: status === 'completed',
-    canComplete: status === 'validated' || status === 'in_progress',
+    canComplete: (status === 'validated' || status === 'in_progress') &&
+      (tourDetail?.can_complete === undefined || Boolean(tourDetail.can_complete)),
+    clientsPendingOutcome: Array.isArray(tourDetail?.clients_pending_outcome) ? tourDetail.clients_pending_outcome : [],
     startedAt: normalizeText(tourDetail?.started_at),
     completedAt: normalizeText(tourDetail?.completed_at)
   }
@@ -106,7 +135,9 @@ export function buildValidatedTourRows(tourDetail = {}) {
     return {
       key: `${clientCode}-${index + 1}`,
       rang: Number(stop?.rang) || index + 1,
-      plannedVisitId: normalizeText(stop?.planned_visit_id),
+      // Cle de brouillon locale : plannedVisitId cote V2, sinon le code client (dashboard).
+      plannedVisitId: normalizeText(stop?.planned_visit_id) || clientCode,
+      hasPlannedVisitId: Boolean(normalizeText(stop?.planned_visit_id)),
       assignedSlotId: normalizeText(stop?.assigned_slot_id),
       clientId: normalizeText(stop?.client_id),
       clientCode,
@@ -123,12 +154,16 @@ export function buildValidatedTourRows(tourDetail = {}) {
       purchaseMade: stop?.purchase_made ?? null,
       actualCa: normalizeNullableNumber(stop?.actual_ca),
       actualQuantity: normalizeNullableNumber(stop?.actual_quantity),
-      note: normalizeText(stop?.note) || '',
+      note: normalizeText(stop?.note ?? stop?.outcome_note) || '',
+      noPurchaseReason: normalizeText(stop?.no_purchase_reason),
+      nonVisitReason: normalizeText(stop?.non_visit_reason),
+      visitDateActual: normalizeText(stop?.visit_date_actual),
       predictedCa: normalizeNullableNumber(stop?.predicted_ca),
       predictedCaIfBuy: normalizeNullableNumber(stop?.predicted_ca_if_buy),
-      recommendedQuantity: normalizeNullableNumber(stop?.recommended_quantity),
+      recommendedQuantity: normalizeNullableNumber(stop?.recommended_quantity ?? stop?.predicted_qte),
       predictedQuantityIfBuy: normalizeNullableNumber(stop?.predicted_quantity_if_buy),
-      purchaseProbability: normalizeNullableNumber(stop?.purchase_probability),
+      purchaseProbability: normalizeNullableNumber(stop?.purchase_probability ?? stop?.prob_achat),
+      scoreIa: normalizeNullableNumber(stop?.score_ia),
       portfolioStatus: normalizeText(stop?.portfolio_status),
       portfolioStatusLabel: formatSalesPortfolioStatus(stop?.portfolio_status),
       predictionSnapshot: stop?.prediction_snapshot && typeof stop.prediction_snapshot === 'object'

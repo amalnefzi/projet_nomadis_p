@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import { validationLabEnabled } from './validationLabConfig'
 
@@ -55,7 +55,7 @@ export default function V2ValidationLab() {
     setLoadingScenarios(true)
     setErrorMessage('')
 
-    axios.get(`${API_URL}/api/dev/next-best-visit-validation/scenarios`)
+    apiClient.get(`${API_URL}/api/dev/next-best-visit-validation/scenarios`)
       .then(response => {
         if (!mounted) return
         setScenarios(Array.isArray(response.data?.scenarios) ? response.data.scenarios : [])
@@ -77,7 +77,7 @@ export default function V2ValidationLab() {
     try {
       setRunningAll(true)
       setErrorMessage('')
-      const response = await axios.post(`${API_URL}/api/dev/next-best-visit-validation/run`)
+      const response = await apiClient.post(`${API_URL}/api/dev/next-best-visit-validation/run`)
       setReport(response.data)
       setScenarioResults(buildScenarioResultMap(response.data?.scenarios))
     } catch (error) {
@@ -91,7 +91,7 @@ export default function V2ValidationLab() {
     try {
       setRunningScenarioId(scenarioId)
       setErrorMessage('')
-      const response = await axios.post(`${API_URL}/api/dev/next-best-visit-validation/run/${scenarioId}`)
+      const response = await apiClient.post(`${API_URL}/api/dev/next-best-visit-validation/run/${scenarioId}`)
       setScenarioResults(current => {
         const next = new Map(current)
         next.set(scenarioId, response.data)

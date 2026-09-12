@@ -5,17 +5,106 @@ const RECOVERY_CREDIT_NOTE_DOC_TYPE = 'avoir'
 const RECOVERY_CREDIT_SOURCE = 'entetecommercials.net_a_payer_minus_paiements'
 const RECOVERY_PAYMENT_SOURCE = 'paiements.client_code_exact'
 const RECOVERY_DEFAULT_GRACE_DAYS = 7
-// En dessous de ce montant (DT), on vise l'encaissement total : pas de sens de planifier
-// un recouvrement partiel sur une petite dette.
-const RECOVERY_FULL_COLLECTION_CEILING = 300
-// Reliquat en dessous duquel on arrondit l'estimation a la dette totale.
-const RECOVERY_NEGLIGIBLE_RESIDUAL = 15
 const RECOVERY_MIN_DEBT_DAYS = 2
 const RECOVERY_MIN_SALE_GAP_DAYS = 2
 const RECOVERY_MIN_PAYMENT_GAP_DAYS = 3
 
+// Score de recouvrement (0-100) : DETERMINISTE et base sur des seuils fixes, jamais sur
+// la population selectionnee. Le meme client garde le meme score quel que soit le
+// commercial choisi ou le nombre de clients affiches (pas de normalisation min/max).
+// AUCUNE composante distance : la distance sert uniquement au calcul de l'itineraire.
+// Le score de priorite N'UTILISE PAS le montant prevu aujourd'hui : il reste separe de
+// l'estimation d'encaissement. Composantes : dette, retard/cadence manquee, comportement
+// de paiement historique, signal impaye.
+const RECOVERY_SCORE_WEIGHTS = Object.freeze({
+  debt_amount: 0.35,
+  delay_and_missed_cadence: 0.40,
+  payment_behavior: 0.20,
+  unpaid_signal: 0.05
+})
+// Paliers fixes : montant du (DT) -> sous-score 0..1 (interpolation lineaire entre points).
+const RECOVERY_DEBT_AMOUNT_THRESHOLDS = Object.freeze([
+  [0, 0], [100, 0.15], [500, 0.4], [1000, 0.6], [3000, 0.85], [8000, 1]
+])
+// Paliers fixes : jours de retard (echeance depassee) -> sous-score 0..1.
+const RECOVERY_DELAY_DAYS_THRESHOLDS = Object.freeze([
+  [0, 0], [7, 0.25], [15, 0.4], [30, 0.6], [60, 0.8], [90, 1]
+])
+// Paliers fixes : cycles de paiement manques (retard / cadence) -> sous-score 0..1.
+// Exemple : cadence 7 j et 7 j sans paiement => 1 cycle manque => 0.5.
+const RECOVERY_MISSED_CYCLE_THRESHOLDS = Object.freeze([
+  [0, 0], [1, 0.5], [2, 0.8], [3, 1]
+])
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
+}
+
+// Interpolation lineaire sur une table de paliers [[x0,y0],[x1,y1],...] triee par x.
+function interpolateThresholds(value, thresholds) {
+  const numeric = Number(value)
+  const points = Array.isArray(thresholds) ? thresholds : []
+  if (points.length === 0) return 0
+  if (!Number.isFinite(numeric) || numeric <= points[0][0]) return points[0][1]
+  const last = points[points.length - 1]
+  if (numeric >= last[0]) return last[1]
+  for (let index = 1; index < points.length; index += 1) {
+    const [prevX, prevY] = points[index - 1]
+    const [currX, currY] = points[index]
+    if (numeric <= currX) {
+      const span = currX - prevX
+      const ratio = span > 0 ? (numeric - prevX) / span : 0
+      return prevY + (ratio * (currY - prevY))
+    }
+  }
+  return last[1]
+}
+
+// Fenetre de visite de recouvrement : nombre de jours pendant lesquels une visite peut
+// "capter" un paiement du client.
+const RECOVERY_VISIT_WINDOW_DAYS = 7
+
+// Probabilite (0..1) que le client paie sur la fenetre de visite, estimee depuis SA
+// frequence de paiement historique (processus de renouvellement : P ~ fenetre / intervalle
+// moyen entre paiements). Repli sur la frequence observee si l'intervalle est inconnu.
+// null si l'historique est insuffisant (< 2 paiements) : dans ce cas on ne pondere pas.
+function computeRecoveryPaymentLikelihood({
+  paymentCount = 0,
+  paymentIntervalDays = null,
+  paymentsLast90d = null,
+  historySpanDays = null
+} = {}) {
+  const payments = Math.max(0, Math.round(Number(paymentCount) || 0))
+  if (payments < 2) return null
+
+  const interval = Number(paymentIntervalDays)
+  if (Number.isFinite(interval) && interval > 0) {
+    return clamp(RECOVERY_VISIT_WINDOW_DAYS / interval, 0.05, 0.9)
+  }
+
+  const span = Number(historySpanDays)
+  const recent90 = Number(paymentsLast90d)
+  if (Number.isFinite(recent90) && recent90 >= 0 && Number.isFinite(span) && span > 0) {
+    const windows = Math.max(1, Math.min(span, 90) / RECOVERY_VISIT_WINDOW_DAYS)
+    return clamp(recent90 / windows, 0.05, 0.9)
+  }
+
+  if (Number.isFinite(span) && span > 0) {
+    const windows = Math.max(1, span / RECOVERY_VISIT_WINDOW_DAYS)
+    return clamp(payments / windows, 0.05, 0.9)
+  }
+  return 0.2
+}
+
+// Nombre de cycles de paiement manques : retard sur l'echeance attendue divise par la
+// cadence habituelle du client. 0 si la cadence est inconnue ou si le client n'est pas
+// en retard.
+function computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment, paymentCadenceDays } = {}) {
+  const overdueDays = Number(daysSinceExpectedPayment)
+  const cadence = Number(paymentCadenceDays)
+  if (!Number.isFinite(overdueDays) || overdueDays <= 0) return 0
+  if (!Number.isFinite(cadence) || cadence <= 0) return 0
+  return overdueDays / cadence
 }
 
 function roundScore(value) {
@@ -219,31 +308,202 @@ function estimateLikelyRecoveryAmount({
   return roundScore(clamp(estimated, 0, encours))
 }
 
+// Score de priorite de recouvrement, 0-100, DETERMINISTE.
+//  - Montant du (35%)       : palier fixe sur la dette echue/reelle en DT.
+//  - Retard / cadence (40%) : pire des deux signaux -> jours de retard OU cycles manques.
+//  - Comportement de paiement historique (20%) : score 0..1 deja borne.
+//  - Signal impaye existant (5%) : 1 si au moins un paiement impaye connu.
+// La distance n'entre jamais dans ce score. Le montant prevu aujourd'hui non plus : le
+// score et l'estimation d'encaissement sont deux valeurs distinctes.
 function computeSmartRecoveryScore({
   dueBalance,
-  maxDueBalance,
-  likelyRecoveryAmount,
-  maxLikelyRecovery,
-  severeOverdueBalance,
-  maxSevereOverdue,
+  daysOverdue,
+  daysSinceExpectedPayment,
+  paymentCadenceDays,
+  missedPaymentCycles,
   paymentBehaviorScore,
-  distanceKm,
-  maxDistanceKm
-}) {
-  const dueBalanceNorm = maxDueBalance > 0 ? dueBalance / maxDueBalance : 0
-  const likelyRecoveryNorm = maxLikelyRecovery > 0 ? likelyRecoveryAmount / maxLikelyRecovery : 0
-  const severeOverdueNorm = maxSevereOverdue > 0 ? severeOverdueBalance / maxSevereOverdue : 0
-  const paymentBehaviorNorm = clamp(paymentBehaviorScore || 0, 0, 1)
-  const distanceNorm = maxDistanceKm > 0 ? clamp(distanceKm / maxDistanceKm, 0, 1) : 0
+  hasImpaye
+} = {}) {
+  const due = Math.max(0, Number(dueBalance) || 0)
+  const debtScore = interpolateThresholds(due, RECOVERY_DEBT_AMOUNT_THRESHOLDS)
 
-  const scoreNorm =
-    (0.45 * dueBalanceNorm) +
-    (0.25 * severeOverdueNorm) +
-    (0.20 * likelyRecoveryNorm) +
-    (0.15 * paymentBehaviorNorm) -
-    (0.05 * distanceNorm)
+  const overdueScore = interpolateThresholds(
+    Math.max(0, Number(daysOverdue) || 0),
+    RECOVERY_DELAY_DAYS_THRESHOLDS
+  )
+  const cycles = (missedPaymentCycles !== null && missedPaymentCycles !== undefined && Number.isFinite(Number(missedPaymentCycles)))
+    ? Number(missedPaymentCycles)
+    : computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment, paymentCadenceDays })
+  const missedCycleScore = interpolateThresholds(
+    Math.max(0, cycles),
+    RECOVERY_MISSED_CYCLE_THRESHOLDS
+  )
+  const delayScore = clamp(Math.max(overdueScore, missedCycleScore), 0, 1)
 
-  return roundScore(clamp(scoreNorm * 100, 0, 100))
+  const behaviorScore = clamp(Number(paymentBehaviorScore) || 0, 0, 1)
+  const unpaidSignal = hasImpaye ? 1 : 0
+
+  const composite =
+    (RECOVERY_SCORE_WEIGHTS.debt_amount * debtScore) +
+    (RECOVERY_SCORE_WEIGHTS.delay_and_missed_cadence * delayScore) +
+    (RECOVERY_SCORE_WEIGHTS.payment_behavior * behaviorScore) +
+    (RECOVERY_SCORE_WEIGHTS.unpaid_signal * unpaidSignal)
+
+  return roundScore(clamp(composite * 100, 0, 100))
+}
+
+// Montant prevu aujourd'hui : base sur le COMPORTEMENT DE PAIEMENT historique du client,
+// jamais recopie de la dette. Plafonne toujours au montant du. Renvoie null si l'historique
+// est insuffisant.
+function estimateExpectedCollectionToday({
+  dueBalance,
+  usualPaymentAmount,
+  averagePaymentAmount,
+  maxPaymentAmount,
+  paymentCount = 0,
+  totalPaid30d = 0,
+  paymentCadenceDays = null,
+  missedPaymentCycles = 0
+} = {}) {
+  const due = Math.max(0, Number(dueBalance) || 0)
+  const usual = Number(usualPaymentAmount) > 0
+    ? Number(usualPaymentAmount)
+    : (Number(averagePaymentAmount) > 0 ? Number(averagePaymentAmount) : 0)
+  const payments = Math.max(0, Math.round(Number(paymentCount) || 0))
+  const maxPaid = Math.max(0, Number(maxPaymentAmount) || 0)
+
+  // Historique insuffisant : au moins 2 jours de paiement distincts, ou 1 paiement recent
+  // (30 j) avec un montant habituel connu.
+  const hasEnoughHistory = (payments >= 2 && usual > 0) ||
+    (payments >= 1 && usual > 0 && Number(totalPaid30d) > 0)
+  if (!hasEnoughHistory || due <= 0) {
+    return {
+      amount: null,
+      confidence: 'not_estimable',
+      reason: 'insufficient_payment_history'
+    }
+  }
+
+  // Base = paiement habituel, avec un rattrapage MODESTE si des cycles ont ete manques
+  // (ex. paie 100/semaine et 1 semaine de retard => ~135, jamais toute la dette).
+  const clampedMissed = clamp(Number(missedPaymentCycles) || 0, 0, 3)
+  let estimate = usual * (1 + (0.35 * Math.min(clampedMissed, 2)))
+
+  // Solde total en un seul versement : autorise SEULEMENT si le client a deja paye au
+  // moins autant en une seule fois (preuve historique reelle).
+  const hasFullPaymentEvidence = maxPaid > 0 && maxPaid >= due * 0.95
+  if (hasFullPaymentEvidence) {
+    estimate = Math.max(estimate, due)
+  }
+
+  // Plafond dur : jamais plus que le montant du.
+  estimate = clamp(estimate, 0, due)
+  estimate = roundScore(estimate)
+
+  let confidence = 'low'
+  let reason = 'usual_payment_amount'
+  if (payments >= 4 && Number(paymentCadenceDays) > 0) {
+    confidence = 'high'
+    reason = 'stable_cadence_and_amount'
+  } else if (payments >= 2) {
+    confidence = 'medium'
+    reason = 'recent_payment_pattern'
+  }
+  if (hasFullPaymentEvidence && estimate >= due) {
+    reason = 'historical_full_payment_evidence'
+  } else if (clampedMissed >= 1) {
+    reason = 'usual_payment_amount_with_catch_up'
+  }
+
+  return { amount: estimate, confidence, reason }
+}
+
+// Couche d'ajustement : retire du solde vivant les encaissements DECLARES lors d'une visite
+// de recouvrement qui ne sont PAS encore reconcilies dans `paiements`. Une fois que la
+// comptabilite saisit le vrai paiement, `loadRecoveryOutcomeAdjustments` marque la ligne
+// `reconciled_at` et le montant n'est plus soustrait (aucun double comptage).
+// Le paiement n'est JAMAIS deduit de la validation, de la cloture ou de l'estimation :
+// uniquement d'un resultat de visite explicitement enregistre avec un montant reel.
+function applyRecoveryOutcomeAdjustmentsToProfiles(profiles = [], outcomeAdjustmentsByClientCode = null) {
+  if (!(outcomeAdjustmentsByClientCode instanceof Map) || outcomeAdjustmentsByClientCode.size === 0) {
+    return Array.isArray(profiles) ? profiles : []
+  }
+
+  ;(Array.isArray(profiles) ? profiles : []).forEach(profile => {
+    const clientCode = normalizeExactClientCode(profile?.client_code)
+    if (!clientCode) return
+    const adjustment = outcomeAdjustmentsByClientCode.get(clientCode)
+    if (!adjustment) return
+
+    // Historique / audit : toujours expose, meme sans montant a soustraire.
+    profile.recovery = profile.recovery || {}
+    profile.recovery.previous_outcome = adjustment.last_outcome || null
+    profile.recovery.previous_visit_date = adjustment.last_visit_date || null
+    profile.recovery.previous_next_follow_up_date = adjustment.next_follow_up_date || null
+    profile.recovery.previous_return_reason = adjustment.return_reason || null
+    profile.recovery.previous_active_in_recovery = adjustment.active_in_recovery === undefined
+      ? null
+      : Boolean(adjustment.active_in_recovery)
+
+    // Date de prochaine visite/relance fixee lors de la derniere visite : le client est mis
+    // EN ATTENTE jusqu'a cette date (il ne revient au plan qu'a partir de la), sauf s'il est
+    // deja sorti du recouvrement (solde regle). Elle devient aussi la date de paiement
+    // attendue pour toute la logique de periode en aval.
+    const holdDate = normalizeSqlDate(adjustment.next_follow_up_date)
+    if (holdDate && adjustment.active_in_recovery !== false) {
+      profile.recovery.next_follow_up_hold_date = holdDate
+      profile.payment_behavior = profile.payment_behavior || {}
+      profile.payment_behavior.expected_next_payment_date = holdDate
+      profile.payment_behavior.expected_next_payment_date_source = 'recovery_follow_up'
+    }
+
+    const declared = Math.max(0, Number(adjustment.declared_unreconciled_amount) || 0)
+    profile.recovery.outcome_adjusted_amount = declared
+    if (declared <= 0) return
+
+    const oldTotal = Math.max(0, Number(profile.credit?.total_balance) || 0)
+    if (oldTotal <= 0) return
+
+    const newTotal = roundScore(Math.max(0, oldTotal - declared))
+    const scale = oldTotal > 0 ? newTotal / oldTotal : 0
+    const oldDue = Math.max(0, Number(profile.credit?.due_amount) || 0)
+    const newDue = roundScore(clamp(oldDue - declared, 0, newTotal))
+
+    profile.credit.total_balance = newTotal
+    profile.credit.total_credit_balance = newTotal
+    profile.credit.due_amount = newDue
+    profile.credit.due_credit_balance = newDue
+    profile.credit.age_bucket_0_30 = roundScore((Number(profile.credit.age_bucket_0_30) || 0) * scale)
+    profile.credit.age_bucket_31_60 = roundScore((Number(profile.credit.age_bucket_31_60) || 0) * scale)
+    profile.credit.age_bucket_61_90 = roundScore((Number(profile.credit.age_bucket_61_90) || 0) * scale)
+    profile.credit.age_bucket_90_plus = roundScore((Number(profile.credit.age_bucket_90_plus) || 0) * scale)
+
+    profile.legacy = profile.legacy || {}
+    profile.legacy.effective_due_balance = roundScore(newDue > 0 ? newDue : newTotal)
+    profile.legacy.severe_overdue_balance = roundScore((Number(profile.legacy.severe_overdue_balance) || 0) * scale)
+    if (newTotal <= 0) {
+      profile.legacy.is_due_today = 0
+    }
+
+    // Recale l'estimation d'encaissement du jour et le reliquat apres paiement estime sur
+    // le solde ajuste (jamais au-dessus du nouveau solde).
+    const estimatedToday = profile.recovery.expected_collection_today
+    if (estimatedToday !== null && estimatedToday !== undefined && Number.isFinite(Number(estimatedToday))) {
+      const cappedToday = roundScore(clamp(Number(estimatedToday), 0, newTotal))
+      profile.recovery.expected_collection_today = cappedToday
+      profile.recovery.expected_collection_amount = cappedToday
+      profile.recovery.remaining_balance_after_expected_payment = roundScore(Math.max(0, newTotal - cappedToday))
+      profile.legacy.likely_recovery_amount = cappedToday
+      const likelihood = Number(profile.recovery.payment_likelihood)
+      if (Number.isFinite(likelihood) && likelihood > 0) {
+        profile.recovery.expected_collection_probability_weighted = roundScore(cappedToday * likelihood)
+      }
+    } else {
+      profile.recovery.remaining_balance_after_expected_payment = newTotal
+    }
+  })
+
+  return profiles
 }
 
 function buildDefaultProfile(clientRow = {}) {
@@ -252,7 +512,10 @@ function buildDefaultProfile(clientRow = {}) {
     client_code: clientRow.client_code,
     credit: {
       total_balance: null,
+      // Alias explicites demandes par le metier (memes valeurs que total_balance / due_amount).
+      total_credit_balance: null,
       due_amount: null,
+      due_credit_balance: null,
       oldest_credit_date: null,
       last_credit_date: null,
       days_past_due: null,
@@ -265,17 +528,36 @@ function buildDefaultProfile(clientRow = {}) {
       last_payment_date: null,
       average_payment_amount: null,
       median_payment_amount: null,
+      // Paiement habituel = mediane des paiements recents, moyenne en repli.
+      usual_payment_amount: null,
       maximum_payment_amount: null,
       total_paid_history: null,
       payment_count: null,
       average_payment_interval_days: null,
       median_payment_interval_days: null,
+      payment_cadence_days: null,
+      payment_cadence_available: false,
+      missed_payment_cycles: null,
+      // Echeance du plus vieux BL impaye (date document + delai), distincte de la cadence.
+      invoice_due_date: null,
+      // Date de prochain paiement deduite de la cadence (uniquement si cadence connue).
+      cadence_expected_payment_date: null,
       expected_next_payment_date: null,
+      expected_next_payment_date_source: null,
       days_since_expected_payment: null,
       payment_behavior_score: null
     },
     recovery: {
       expected_collection_amount: null,
+      // Montant realiste attendu lors de la visite du jour (base comportement, jamais dette).
+      expected_collection_today: null,
+      expected_collection_confidence: 'not_estimable',
+      expected_collection_reason: 'insufficient_payment_history',
+      remaining_balance_after_expected_payment: null,
+      // Probabilite que le client paie sur la fenetre de visite (null si historique court).
+      payment_likelihood: null,
+      // Montant attendu pondere par cette probabilite : sert aux totaux de plan.
+      expected_collection_probability_weighted: null,
       collection_priority_score: null
     },
     sources: {
@@ -447,6 +729,15 @@ function classifyRecoveryProfilesForPeriod({
       return
     }
 
+    // Mise en attente : une date de prochaine visite fixee lors d'une visite precedente
+    // (« je repasse le … ») retire le client du plan jusqu'a cette date, puis le fait
+    // revenir des que la date est atteinte.
+    const holdUntil = formatSqlDate(parseSqlDate(profile?.recovery?.next_follow_up_hold_date))
+    if (holdUntil && holdUntil > normalizedEndDate) {
+      registerDecision(excludedEntries, profile, 'held_until_follow_up_date')
+      return
+    }
+
     const rawTotalBalance = profile?.credit?.total_balance
     const rawDueAmount = profile?.credit?.due_amount
     const rawExpectedPaymentDate = profile?.payment_behavior?.expected_next_payment_date
@@ -464,6 +755,13 @@ function classifyRecoveryProfilesForPeriod({
     const totalBalance = Number(rawTotalBalance)
     if (!(totalBalance > 0)) {
       registerDecision(excludedEntries, profile, 'non_positive_total_balance')
+      return
+    }
+
+    // La date de relance fixee est atteinte (<= fin de periode) : le client revient au plan
+    // tant qu'il garde un solde, quelle que soit la part echue.
+    if (holdUntil && holdUntil <= normalizedEndDate) {
+      registerDecision(eligibleEntries, profile, 'follow_up_visit_due')
       return
     }
 
@@ -527,6 +825,7 @@ async function loadRecoveryProfiles({
   connection = null,
   queryRows,
   clientRows = null,
+  outcomeAdjustmentsByClientCode = null,
   logger = console
 }) {
   if (typeof queryRows !== 'function') {
@@ -621,19 +920,24 @@ async function loadRecoveryProfiles({
 
   // Documents livrés (BL/BLF = dette) + avoirs (= crédit client). On prend net_a_payer
   // (montant TTC du document), jamais e.solde qui n'est pas maintenu dans les donnees.
+  // doc_date : la date du document. Certains documents ont une `date` invalide
+  // (ex. '0000-00-00', '2025-02-29', partie date manquante) que MySQL renvoie NULL :
+  // on retombe alors sur DATE(e.created_at) pour ne pas perdre une dette reelle
+  // (ces montants deviennent simplement "tres en retard").
   const documentRows = await queryRows(`
     SELECT
       e.client_code,
       e.code AS doc_code,
       LOWER(TRIM(COALESCE(e.type, ''))) AS doc_type,
       DATE(e.date) AS doc_date,
+      DATE(e.created_at) AS doc_created_date,
       COALESCE(NULLIF(TRIM(e.commercial_code), ''), NULLIF(TRIM(e.user_code), '')) AS doc_commercial_code,
       CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3)) AS doc_net_a_payer
     FROM entetecommercials e
     WHERE e.deleted_at IS NULL
       AND LOWER(TRIM(COALESCE(e.type, ''))) IN (${docTypePlaceholders})
       AND ${nonCancelledDocumentCondition}
-      AND DATE(e.date) <= ?
+      AND COALESCE(NULLIF(DATE(e.date), '0000-00-00'), DATE(e.created_at)) <= ?
       AND TRIM(e.client_code) IN (${codePlaceholders})
   `, [...RECOVERY_CREDIT_DOC_TYPES, RECOVERY_CREDIT_NOTE_DOC_TYPE, referenceDate, ...exactClientCodes], connection)
 
@@ -694,13 +998,17 @@ async function loadRecoveryProfiles({
 
   ;(documentRows || []).forEach(row => {
     const netAPayer = Number(row.doc_net_a_payer || 0)
+    // Date reelle si valide, sinon date de creation (document a `date` corrompue).
+    const parsedDocDate = normalizeSqlDate(row.doc_date)
+    const docDate = parsedDocDate || normalizeSqlDate(row.doc_created_date)
     attachHistoricalRow(
       documentsByClientId,
       row.client_code,
       {
         doc_code: row.doc_code != null && String(row.doc_code).trim() !== '' ? String(row.doc_code).trim() : null,
         doc_type: String(row.doc_type || '').trim().toLowerCase(),
-        doc_date: normalizeSqlDate(row.doc_date),
+        doc_date: docDate,
+        doc_date_source: parsedDocDate ? 'document_date' : (docDate ? 'created_at_fallback' : null),
         doc_commercial_code: row.doc_commercial_code ? String(row.doc_commercial_code).trim() : null,
         net_a_payer: Number.isFinite(netAPayer) ? netAPayer : 0
       },
@@ -821,7 +1129,9 @@ async function loadRecoveryProfiles({
 
       profile.credit = {
         total_balance: roundScore(totalBalance),
+        total_credit_balance: roundScore(totalBalance),
         due_amount: roundScore(dueAmount),
+        due_credit_balance: roundScore(dueAmount),
         oldest_credit_date: oldestCreditDate,
         last_credit_date: lastCreditDate,
         days_past_due: maxDocPastDue,
@@ -911,12 +1221,45 @@ async function loadRecoveryProfiles({
       const totalPaidHistory = paymentAmounts.reduce((sum, value) => sum + value, 0)
       const averagePaymentIntervalDays = average(paymentIntervals)
       const medianPaymentIntervalDays = median(paymentIntervals)
+
+      // Paiement HABITUEL : mediane des paiements RECENTS (<= 180 j), sinon mediane globale,
+      // sinon moyenne. Sert de base a l'estimation d'encaissement, jamais la dette.
+      const recentPaymentAmounts = paymentHistory
+        .filter(payment => {
+          const gap = diffDays(payment.payment_date, referenceDate)
+          return gap !== null && gap <= 180
+        })
+        .map(payment => Number(payment.payment_collected) || 0)
+      const usualPaymentAmount = roundScore(
+        median(recentPaymentAmounts) ??
+        medianPaymentAmount ??
+        averagePaymentAmount ??
+        0
+      ) || null
+
+      // Cadence de paiement : intervalle median prefere, moyenne en repli (cf. regle metier).
       const expectedIntervalDays = medianPaymentIntervalDays ?? averagePaymentIntervalDays
+      const paymentCadenceDays = Number.isFinite(Number(expectedIntervalDays)) && Number(expectedIntervalDays) > 0
+        ? roundScore(Number(expectedIntervalDays))
+        : null
+      const paymentCadenceAvailable = paymentCadenceDays !== null
       const lastPaymentDate = paymentDates[paymentDates.length - 1]
-      const cadenceExpectedDate = addRoundedDays(lastPaymentDate, expectedIntervalDays)
-      // Priorité à l'échéance réelle du plus vieux BL impayé, sinon rythme de paiement.
-      const expectedNextPaymentDate = profile.legacy.earliest_due_date || cadenceExpectedDate
+      // Date de paiement deduite de la cadence : UNIQUEMENT si la cadence est connue.
+      const cadenceExpectedPaymentDate = paymentCadenceAvailable
+        ? addRoundedDays(lastPaymentDate, expectedIntervalDays)
+        : null
+      // Echeance du plus vieux BL impaye (date document + delai) : distincte de la cadence.
+      const invoiceDueDate = profile.legacy.earliest_due_date || null
+      // Priorite a l'echeance reelle du BL, sinon la date deduite de la cadence.
+      const expectedNextPaymentDate = invoiceDueDate || cadenceExpectedPaymentDate
+      const expectedNextPaymentDateSource = invoiceDueDate
+        ? 'invoice_due_date'
+        : (cadenceExpectedPaymentDate ? 'payment_cadence' : null)
       const daysSinceExpectedPayment = diffDays(expectedNextPaymentDate, referenceDate)
+      // Cycles de paiement manques : ex. cadence 7 j + 7 j de retard => 1 cycle manque.
+      const missedPaymentCycles = paymentCadenceAvailable
+        ? roundScore(computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment, paymentCadenceDays }))
+        : null
       const effectiveDueBalance = Number(profile.legacy.effective_due_balance || 0)
       const paymentBehaviorScore = effectiveDueBalance > 0
         ? clamp(
@@ -933,12 +1276,19 @@ async function loadRecoveryProfiles({
         last_payment_date: lastPaymentDate,
         average_payment_amount: roundScore(averagePaymentAmount),
         median_payment_amount: roundScore(medianPaymentAmount),
+        usual_payment_amount: usualPaymentAmount,
         maximum_payment_amount: roundScore(maximumPaymentAmount),
         total_paid_history: roundScore(totalPaidHistory),
         payment_count: paymentHistory.length,
         average_payment_interval_days: averagePaymentIntervalDays,
         median_payment_interval_days: medianPaymentIntervalDays,
+        payment_cadence_days: paymentCadenceDays,
+        payment_cadence_available: paymentCadenceAvailable,
+        missed_payment_cycles: missedPaymentCycles,
+        invoice_due_date: invoiceDueDate,
+        cadence_expected_payment_date: cadenceExpectedPaymentDate,
         expected_next_payment_date: expectedNextPaymentDate,
+        expected_next_payment_date_source: expectedNextPaymentDateSource,
         days_since_expected_payment: daysSinceExpectedPayment,
         payment_behavior_score: paymentBehaviorScore
       }
@@ -947,103 +1297,104 @@ async function loadRecoveryProfiles({
       profile.legacy.nb_payment_refs = paymentRefSet.size
       profile.legacy.nb_payments_90d = nbPayments90d
       profile.legacy.days_since_last_payment = diffDays(lastPaymentDate, referenceDate)
+      // Etendue de l'historique de paiement observe (1er paiement -> reference), pour
+      // estimer la frequence de paiement du client.
+      profile.legacy.payment_history_span_days = diffDays(paymentDates[0], referenceDate)
     } else if (profile.legacy.earliest_due_date) {
+      // Aucun historique de paiement : on n'a que l'echeance du BL, pas de cadence.
+      profile.payment_behavior.invoice_due_date = profile.legacy.earliest_due_date
+      profile.payment_behavior.payment_cadence_available = false
       profile.payment_behavior.expected_next_payment_date = profile.legacy.earliest_due_date
+      profile.payment_behavior.expected_next_payment_date_source = 'invoice_due_date'
       profile.payment_behavior.days_since_expected_payment = diffDays(profile.legacy.earliest_due_date, referenceDate)
     }
 
     if (Number(profile.legacy.effective_due_balance || 0) > 0) {
-      const avgPaymentAmount = Number(profile.payment_behavior.average_payment_amount || 0)
-      const maxPaymentAmount = Number(profile.payment_behavior.maximum_payment_amount || 0)
-      const totalPaid30d = Number(profile.legacy.total_paid_30d || 0)
-      const nbPaymentsHist = Number(profile.payment_behavior.payment_count || 0)
-      const nbDocsCredit = Number(profile.legacy.nb_docs_credit || 0)
-      const paymentBehaviorScore = Number(profile.payment_behavior.payment_behavior_score || 0)
-      const baseLikelyRecovery = estimateLikelyRecoveryAmount({
-        encoursCredit: Number(profile.legacy.effective_due_balance || 0),
-        avgPaymentAmount,
-        maxPaymentAmount,
-        totalPaid30d,
-        nbPaymentsHist,
-        nbDocsCredit
-      })
-      const daysToDue = Number(profile.legacy.days_to_due || 0)
-      const isDueToday = Number(profile.legacy.is_due_today || 0) === 1
-      const urgencyFactor = isDueToday ? 1 : (daysToDue <= 2 ? 0.85 : 0.65)
-      const relationFactor = clamp(0.75 + (paymentBehaviorScore * 0.4), 0.7, 1.15)
-      let expectedCollectionAmount = roundScore(clamp(
-        baseLikelyRecovery * urgencyFactor * relationFactor,
-        0,
-        Number(profile.legacy.effective_due_balance || 0)
-      ))
-
-      if (expectedCollectionAmount <= 0) {
-        expectedCollectionAmount = roundScore(clamp(
-          Number(profile.legacy.effective_due_balance || 0) * (isDueToday ? 0.3 : 0.2),
-          0,
-          Number(profile.legacy.effective_due_balance || 0)
-        ))
-      }
-
-      // Pas de reliquat inutile : on vise la totalite quand
-      //  - la dette est faible (<= plafond), OU
-      //  - le client a deja paye au moins autant en une seule fois, OU
-      //  - l'estimation ne laisserait qu'un residu negligeable.
+      // MONTANT PREVU AUJOURD'HUI : strictement base sur le comportement de paiement du
+      // client (paiement habituel + rattrapage modeste). Jamais recopie de la dette ni du
+      // montant echu. Plafonne au montant du. null si historique insuffisant.
       const dueBalance = Number(profile.legacy.effective_due_balance || 0)
-      const residual = dueBalance - expectedCollectionAmount
-      const smallDebt = dueBalance <= RECOVERY_FULL_COLLECTION_CEILING
-      const payableInOneShot = maxPaymentAmount > 0 && maxPaymentAmount >= dueBalance
-      const negligibleResidual = residual > 0 && residual <= Math.max(RECOVERY_NEGLIGIBLE_RESIDUAL, dueBalance * 0.05)
-      if (smallDebt || payableInOneShot || negligibleResidual) {
-        expectedCollectionAmount = roundScore(dueBalance)
-      }
+      const totalBalanceValue = Number(profile.credit?.total_balance || dueBalance)
+      const estimation = estimateExpectedCollectionToday({
+        dueBalance,
+        usualPaymentAmount: Number(profile.payment_behavior.usual_payment_amount || 0),
+        averagePaymentAmount: Number(profile.payment_behavior.average_payment_amount || 0),
+        maxPaymentAmount: Number(profile.payment_behavior.maximum_payment_amount || 0),
+        paymentCount: Number(profile.payment_behavior.payment_count || 0),
+        totalPaid30d: Number(profile.legacy.total_paid_30d || 0),
+        paymentCadenceDays: profile.payment_behavior.payment_cadence_days,
+        missedPaymentCycles: Number(profile.payment_behavior.missed_payment_cycles || 0)
+      })
 
-      profile.recovery.expected_collection_amount = expectedCollectionAmount
-      profile.legacy.likely_recovery_amount = baseLikelyRecovery
+      profile.recovery.expected_collection_today = estimation.amount
+      profile.recovery.expected_collection_confidence = estimation.confidence
+      profile.recovery.expected_collection_reason = estimation.reason
+      // Alias retro-compatible : les consommateurs existants lisent expected_collection_amount.
+      // 0 quand non estimable (jamais la dette).
+      profile.recovery.expected_collection_amount = estimation.amount === null ? 0 : estimation.amount
+      profile.recovery.remaining_balance_after_expected_payment = estimation.amount === null
+        ? roundScore(totalBalanceValue)
+        : roundScore(Math.max(0, totalBalanceValue - estimation.amount))
+      // likely_recovery_amount conserve pour compat ; = estimation du jour (ou 0).
+      profile.legacy.likely_recovery_amount = estimation.amount === null ? 0 : estimation.amount
+
+      // expected_collection_today = montant SI le client paie (plafond). Pour un total de
+      // plan realiste, on le pondere par la probabilite que le client paie sur la fenetre
+      // de visite (frequence de paiement historique). Champs distincts : l'estimation par
+      // client reste le plafond, le montant pondere sert aux agregats.
+      const paymentLikelihood = computeRecoveryPaymentLikelihood({
+        paymentCount: Number(profile.payment_behavior.payment_count || 0),
+        paymentIntervalDays: Number(
+          profile.payment_behavior.median_payment_interval_days
+          ?? profile.payment_behavior.payment_cadence_days
+          ?? profile.payment_behavior.average_payment_interval_days
+        ) || null,
+        paymentsLast90d: Number(profile.legacy.nb_payments_90d),
+        historySpanDays: Number(profile.legacy.payment_history_span_days)
+      })
+      profile.recovery.payment_likelihood = paymentLikelihood
+      profile.recovery.expected_collection_probability_weighted =
+        (estimation.amount === null || paymentLikelihood === null)
+          ? null
+          : roundScore(estimation.amount * paymentLikelihood)
     }
   })
 
-  // Score IA de recouvrement (0-100) : composite montant du + anciennete + potentiel
-  // d'encaissement + comportement de paiement, normalise sur la population du plan.
-  const scorableProfiles = [...profilesById.values()].filter(
-    profile => Number(profile.legacy?.effective_due_balance || 0) > 0
-  )
-  const maxDueBalance = scorableProfiles.reduce(
-    (max, profile) => Math.max(max, Number(profile.legacy?.effective_due_balance || 0)),
-    0
-  )
-  const maxSevereOverdue = scorableProfiles.reduce(
-    (max, profile) => Math.max(max, Number(profile.legacy?.severe_overdue_balance || 0)),
-    0
-  )
-  const maxLikelyRecovery = scorableProfiles.reduce(
-    (max, profile) => Math.max(max, Number(profile.legacy?.likely_recovery_amount || 0)),
-    0
-  )
-  scorableProfiles.forEach(profile => {
-    profile.recovery.collection_priority_score = computeSmartRecoveryScore({
-      dueBalance: Number(profile.legacy?.effective_due_balance || 0),
-      maxDueBalance,
-      likelyRecoveryAmount: Number(profile.legacy?.likely_recovery_amount || 0),
-      maxLikelyRecovery,
-      severeOverdueBalance: Number(profile.legacy?.severe_overdue_balance || 0),
-      maxSevereOverdue,
-      paymentBehaviorScore: Number(profile.payment_behavior?.payment_behavior_score || 0),
-      distanceKm: 0,
-      maxDistanceKm: 0
+  // Couche d'ajustement : retire du solde vivant les encaissements declares en visite non
+  // encore reconcilies dans `paiements`. Applique AVANT le score pour qu'un client
+  // integralement paye tombe hors du perimetre et qu'un paiement partiel revienne avec le
+  // solde reduit.
+  applyRecoveryOutcomeAdjustmentsToProfiles([...profilesById.values()], outcomeAdjustmentsByClientCode)
+
+  // Score de recouvrement (0-100) : DETERMINISTE, seuils fixes, sans normalisation sur la
+  // population selectionnee et sans distance. Cf. computeSmartRecoveryScore.
+  ;[...profilesById.values()]
+    .filter(profile => Number(profile.legacy?.effective_due_balance || 0) > 0)
+    .forEach(profile => {
+      // Le score N'UTILISE PAS expected_collection_today : valeur distincte.
+      profile.recovery.collection_priority_score = computeSmartRecoveryScore({
+        dueBalance: Number(profile.legacy?.effective_due_balance || 0),
+        daysOverdue: Number(profile.credit?.days_past_due || 0),
+        daysSinceExpectedPayment: Number(profile.payment_behavior?.days_since_expected_payment || 0),
+        paymentCadenceDays: Number(profile.payment_behavior?.payment_cadence_days || 0),
+        missedPaymentCycles: profile.payment_behavior?.missed_payment_cycles,
+        paymentBehaviorScore: Number(profile.payment_behavior?.payment_behavior_score || 0),
+        hasImpaye: Number(profile.legacy?.has_impaye || 0) === 1
+      })
     })
-  })
 
   return normalizedClientIds
     .map(clientId => profilesById.get(clientId))
     .filter(Boolean)
 }
 
+// distanceMap / maxDistanceKm ne servent QU'A exposer distance_km pour le calcul
+// d'itineraire : ils n'entrent jamais dans le score de priorite de recouvrement.
 function buildRecoveryPlanRowsFromProfiles({
   profiles = [],
   clients = [],
   distanceMap = new Map(),
-  maxDistanceKm = 0
+  maxDistanceKm = 0 // eslint-disable-line no-unused-vars -- conserve pour compat d'API
 }) {
   const clientsById = new Map(
     (Array.isArray(clients) ? clients : [])
@@ -1071,21 +1422,34 @@ function buildRecoveryPlanRowsFromProfiles({
     return isRecoveryProfileRecoverable(item.profile, strictMode)
   }
 
-  function buildRow(item, selectedDueBalance, maxDueBalance, maxLikelyRecovery, maxSevereOverdue) {
+  function buildRow(item, selectedDueBalance, filterRelaxed = false) {
     const profile = item.profile
     const clientRow = item.clientRow
-    const expectedCollectionAmount = Number(profile.recovery?.expected_collection_amount || 0)
-    const likelyRecoveryAmount = Number(profile.legacy?.likely_recovery_amount || 0)
+    // Montant prevu aujourd'hui : estimation comportementale (peut etre null = non estimable).
+    // C'est un PLAFOND (montant si le client paie).
+    const expectedCollectionToday = profile.recovery?.expected_collection_today ?? null
+    const expectedCollectionForTotal = expectedCollectionToday === null ? 0 : Number(expectedCollectionToday)
+    // Montant pondere par la probabilite de paiement : sert aux totaux de plan realistes.
+    const paymentLikelihood = profile.recovery?.payment_likelihood ?? null
+    const weightedCollectionRaw = profile.recovery?.expected_collection_probability_weighted
+    const weightedCollection = (weightedCollectionRaw !== null && weightedCollectionRaw !== undefined)
+      ? Number(weightedCollectionRaw)
+      : (expectedCollectionToday === null
+        ? null
+        : (paymentLikelihood !== null ? roundScore(expectedCollectionForTotal * Number(paymentLikelihood)) : expectedCollectionForTotal))
+    const weightedCollectionForTotal = weightedCollection === null ? 0 : Number(weightedCollection)
+    const totalBalanceValue = Number(profile.credit?.total_balance ?? selectedDueBalance)
+    const remainingAfterPayment = profile.recovery?.remaining_balance_after_expected_payment
+      ?? roundScore(Math.max(0, totalBalanceValue - expectedCollectionForTotal))
+    // Score deterministe : distance (item.distance_km) et montant prevu N'entrent PAS dans le score.
     const scoreIa = computeSmartRecoveryScore({
       dueBalance: selectedDueBalance,
-      maxDueBalance,
-      likelyRecoveryAmount,
-      maxLikelyRecovery,
-      severeOverdueBalance: Number(profile.legacy?.severe_overdue_balance || 0),
-      maxSevereOverdue,
+      daysOverdue: Number(profile.credit?.days_past_due || 0),
+      daysSinceExpectedPayment: Number(profile.payment_behavior?.days_since_expected_payment || 0),
+      paymentCadenceDays: Number(profile.payment_behavior?.payment_cadence_days || 0),
+      missedPaymentCycles: profile.payment_behavior?.missed_payment_cycles,
       paymentBehaviorScore: Number(profile.payment_behavior?.payment_behavior_score || 0),
-      distanceKm: item.distance_km,
-      maxDistanceKm
+      hasImpaye: Number(profile.legacy?.has_impaye || 0) === 1
     })
 
     profile.recovery.collection_priority_score = scoreIa
@@ -1093,11 +1457,14 @@ function buildRecoveryPlanRowsFromProfiles({
     return {
       client_id: profile.client_id,
       nbr_client: profile.client_code,
-      chiffre_brut: expectedCollectionAmount,
-      chiffre: `${expectedCollectionAmount.toFixed(1)} TND`,
+      // chiffre_brut alimente les totaux de plan et la selection par objectif : on prend le
+      // montant PONDERE (realiste), pas le plafond.
+      chiffre_brut: weightedCollectionForTotal,
+      chiffre: `${weightedCollectionForTotal.toFixed(1)} TND`,
       vente_reelle: 0,
       score_ia: scoreIa,
-      qte_reco: roundScore(expectedCollectionAmount),
+      qte_reco: roundScore(weightedCollectionForTotal),
+      recovery_filter_relaxed: Boolean(filterRelaxed),
       details: { agro: 0, chips: 0, bur: 0 },
       produits: [],
       prob_achat: 0,
@@ -1113,10 +1480,23 @@ function buildRecoveryPlanRowsFromProfiles({
       latitude: clientRow.latitude ?? null,
       longitude: clientRow.longitude ?? null,
       canonical_client_key: profile.client_id,
+      // Dette : distincte du montant prevu.
       encours_credit: roundScore(selectedDueBalance),
       encours_total: profile.credit?.total_balance,
-      collecte_prevue: roundScore(expectedCollectionAmount),
-      likely_recovery_amount: roundScore(likelyRecoveryAmount),
+      total_credit_balance: profile.credit?.total_credit_balance ?? profile.credit?.total_balance ?? null,
+      due_credit_balance: profile.credit?.due_credit_balance ?? profile.credit?.due_amount ?? null,
+      // Montant prevu aujourd'hui : PLAFOND (si le client paie). null si non estimable.
+      collecte_prevue: expectedCollectionToday === null ? null : roundScore(Number(expectedCollectionToday)),
+      expected_collection_today: expectedCollectionToday === null ? null : roundScore(Number(expectedCollectionToday)),
+      // Montant pondere par la probabilite de paiement (realiste, pour les totaux).
+      collecte_prevue_ponderee: weightedCollection === null ? null : roundScore(Number(weightedCollection)),
+      expected_collection_probability_weighted: weightedCollection === null ? null : roundScore(Number(weightedCollection)),
+      payment_likelihood: paymentLikelihood === null ? null : roundScore(Number(paymentLikelihood) * 100) / 100,
+      expected_collection_confidence: profile.recovery?.expected_collection_confidence ?? 'not_estimable',
+      expected_collection_reason: profile.recovery?.expected_collection_reason ?? 'insufficient_payment_history',
+      remaining_balance_after_expected_payment: remainingAfterPayment,
+      usual_payment_amount: profile.payment_behavior?.usual_payment_amount ?? null,
+      likely_recovery_amount: roundScore(expectedCollectionForTotal),
       plafond_credit: roundScore(Number(profile.legacy?.plafond_credit || 0)),
       nb_docs_credit: profile.legacy?.nb_docs_credit,
       last_sale_date: profile.legacy?.last_sale_date || null,
@@ -1132,53 +1512,48 @@ function buildRecoveryPlanRowsFromProfiles({
       nb_payments_90d: profile.legacy?.nb_payments_90d,
       average_payment_interval_days: profile.payment_behavior?.average_payment_interval_days,
       median_payment_interval_days: profile.payment_behavior?.median_payment_interval_days,
+      payment_cadence_days: profile.payment_behavior?.payment_cadence_days,
+      payment_cadence_available: profile.payment_behavior?.payment_cadence_available ?? false,
+      missed_payment_cycles: profile.payment_behavior?.missed_payment_cycles,
+      days_overdue: profile.credit?.days_past_due,
+      invoice_due_date: profile.payment_behavior?.invoice_due_date || null,
+      cadence_expected_payment_date: profile.payment_behavior?.cadence_expected_payment_date || null,
       expected_next_payment_date: profile.payment_behavior?.expected_next_payment_date || null,
+      expected_next_payment_date_source: profile.payment_behavior?.expected_next_payment_date_source || null,
       days_since_expected_payment: profile.payment_behavior?.days_since_expected_payment,
       payment_behavior_score: profile.payment_behavior?.payment_behavior_score,
+      collection_priority_score: scoreIa,
       is_due_today: profile.legacy?.is_due_today,
       days_to_due: profile.legacy?.days_to_due
     }
   }
 
+  // Selection PAR CLIENT (plus de bascule tout-ou-rien) : les clients recouvrables en
+  // mode strict d'abord, puis on complete avec ceux qui ne passent qu'en mode relache
+  // (marques `recovery_filter_relaxed`).
+  const strictItems = enrichedProfiles.filter(item => isRecoverable(item, true))
+  const strictIds = new Set(strictItems.map(item => normalizeClientId(item.profile?.client_id)))
+  const relaxedOnlyItems = enrichedProfiles.filter(item =>
+    !strictIds.has(normalizeClientId(item.profile?.client_id)) && isRecoverable(item, false)
+  )
+
+  const rows = [
+    ...strictItems.map(item => buildRow(item, Number(item.profile.credit?.due_amount || 0), false)),
+    ...relaxedOnlyItems.map(item => buildRow(item, Number(item.profile.legacy?.effective_due_balance || 0), true))
+  ].sort((left, right) => Number(right.score_ia || 0) - Number(left.score_ia || 0))
+
   let recoveryFilterMode = 'strict'
-  let selectedProfiles = enrichedProfiles.filter(item => isRecoverable(item, true))
-  let strictMode = true
-
-  if (selectedProfiles.length === 0) {
-    selectedProfiles = enrichedProfiles.filter(item => isRecoverable(item, false))
-    strictMode = false
+  if (strictItems.length === 0 && relaxedOnlyItems.length > 0) {
     recoveryFilterMode = 'relaxed'
+  } else if (relaxedOnlyItems.length > 0) {
+    recoveryFilterMode = 'mixed'
   }
-
-  const selectedDueBalances = selectedProfiles.map(item => strictMode
-    ? Number(item.profile.credit?.due_amount || 0)
-    : Number(item.profile.legacy?.effective_due_balance || 0)
-  )
-  const maxDueBalance = selectedDueBalances.reduce((max, value) => Math.max(max, value || 0), 0)
-  const maxLikelyRecovery = selectedProfiles.reduce(
-    (max, item) => Math.max(max, Number(item.profile.legacy?.likely_recovery_amount || 0)),
-    0
-  )
-  const maxSevereOverdue = selectedProfiles.reduce(
-    (max, item) => Math.max(max, Number(item.profile.legacy?.severe_overdue_balance || 0)),
-    0
-  )
-
-  const rows = selectedProfiles
-    .map(item => buildRow(
-      item,
-      strictMode
-        ? Number(item.profile.credit?.due_amount || 0)
-        : Number(item.profile.legacy?.effective_due_balance || 0),
-      maxDueBalance,
-      maxLikelyRecovery,
-      maxSevereOverdue
-    ))
-    .sort((left, right) => Number(right.score_ia || 0) - Number(left.score_ia || 0))
 
   return {
     rows,
-    recoveryFilterMode
+    recoveryFilterMode,
+    strict_count: strictItems.length,
+    relaxed_count: relaxedOnlyItems.length
   }
 }
 
@@ -1188,12 +1563,27 @@ module.exports = {
   RECOVERY_CREDIT_SOURCE,
   RECOVERY_PAYMENT_SOURCE,
   RECOVERY_DEFAULT_GRACE_DAYS,
+  RECOVERY_SCORE_WEIGHTS,
+  RECOVERY_DEBT_AMOUNT_THRESHOLDS,
+  RECOVERY_DELAY_DAYS_THRESHOLDS,
+  RECOVERY_MISSED_CYCLE_THRESHOLDS,
+  addRoundedDays,
   allocateRecoveryPayments,
+  applyRecoveryOutcomeAdjustmentsToProfiles,
   buildRecoveryNonCancelledDocumentSqlCondition,
   buildValidRecoveryPaymentSqlCondition,
   classifyRecoveryProfilesForPeriod,
   buildRecoveryPlanRowsFromProfiles,
   computeSmartRecoveryScore,
+  computeRecoveryMissedPaymentCycles,
+  computeRecoveryPaymentLikelihood,
+  RECOVERY_VISIT_WINDOW_DAYS,
+  diffDays,
+  estimateExpectedCollectionToday,
+  formatSqlDate,
+  interpolateThresholds,
   estimateLikelyRecoveryAmount,
-  loadRecoveryProfiles
+  loadRecoveryProfiles,
+  normalizeSqlDate,
+  parseSqlDate
 }

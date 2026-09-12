@@ -1,0 +1,51 @@
+# Local/dev orchestration for the two backend services.
+#
+# The MySQL database (dist_utic1) is NOT part of this compose file: it holds real
+# business data and is managed outside Docker. Point DB_HOST at wherever it actually
+# runs (a host MySQL via `host.docker.internal`, a remote server, etc.) through the
+# .env file described below.
+#
+# Usage:
+#   cd optimisation_tournee_api && copy .env.example .env   # then edit DB_* and CORS_ORIGIN
+#   docker compose up --build
+services:
+  ai:
+    build:
+      context: ./optimisation_tournee_api
+      dockerfile: Dockerfile.ai
+    env_file:
+      - ./optimisation_tournee_api/.env
+    environment:
+      # .env(.example) sets FLASK_HOST=127.0.0.1, correct for running api_ia.py
+      # bare-metal on a dev machine but wrong in a container: Flask would only
+      # bind to the container's loopback, unreachable through the published
+      # port even though the process (and its own healthcheck, run with
+      # `python -c ...` from inside the container) looks perfectly healthy.
+      # `environment:` here overrides whatever env_file sets, forcing the
+      # container to actually listen on all interfaces.
+      FLASK_HOST: 0.0.0.0
+    ports:
+      - "5001:5001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  api:
+    build:
+      context: ./optimisation_tournee_api
+      dockerfile: Dockerfile
+    env_file:
+      - ./optimisation_tournee_api/.env
+    environment:
+      AI_API_URL: http://ai:5001
+    ports:
+      - "5000:5000"
+    depends_on:
+      - ai
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 10s
+      timeout: 5s
+      retries: 5

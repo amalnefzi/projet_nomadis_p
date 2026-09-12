@@ -7,6 +7,10 @@ const {
   buildRecoveryPlanRowsFromProfiles,
   buildValidRecoveryPaymentSqlCondition,
   classifyRecoveryProfilesForPeriod,
+  computeSmartRecoveryScore,
+  computeRecoveryMissedPaymentCycles,
+  computeRecoveryPaymentLikelihood,
+  RECOVERY_SCORE_WEIGHTS,
   loadRecoveryProfiles
 } = require('../coverage_recovery_profiles')
 
@@ -31,6 +35,7 @@ function createQueryRowsMock({
         doc_code: row.doc_code ?? `DOC-${row.client_code}-${index}`,
         doc_type: (row.doc_type ?? 'bl').toLowerCase(),
         doc_date: row.doc_date ?? row.credit_date ?? null,
+        doc_created_date: row.doc_created_date ?? null,
         doc_commercial_code: row.doc_commercial_code ?? null,
         doc_net_a_payer: row.doc_net_a_payer ?? row.net_a_payer ?? row.doc_credit_amount ?? row.doc_solde ?? 0
       }))
@@ -175,7 +180,8 @@ test('invalid payments are excluded by the SQL filter and do not change payment 
         { client_code: '00217', credit_date: '2026-06-01', doc_solde: 300, doc_credit_amount: 300 }
       ],
       paymentRows: [
-        { payment_id: 'p-valid', client_code: '00217', payment_date: '2026-06-10', payment_amount: 100, payment_ref: 'R1' }
+        { payment_id: 'p-a', client_code: '00217', payment_date: '2026-07-10', payment_amount: 100, payment_ref: 'R1' },
+        { payment_id: 'p-b', client_code: '00217', payment_date: '2026-07-24', payment_amount: 100, payment_ref: 'R2' }
       ],
       inspectSql: sql => {
         capturedSql.push(sql)
@@ -191,7 +197,10 @@ test('invalid payments are excluded by the SQL filter and do not change payment 
   assert.doesNotMatch(buildValidRecoveryPaymentSqlCondition('p'), /recouvrement/)
   assert.equal(profiles[0].payment_behavior.average_payment_amount, 100)
   assert.equal(profiles[0].payment_behavior.median_payment_amount, 100)
-  assert.equal(profiles[0].recovery.expected_collection_amount > 0, true)
+  assert.equal(profiles[0].payment_behavior.usual_payment_amount, 100)
+  // Deux paiements de 100 => montant prevu base sur ce comportement, borne au montant du.
+  assert.equal(profiles[0].recovery.expected_collection_today > 0, true)
+  assert.ok(profiles[0].recovery.expected_collection_today <= profiles[0].credit.due_credit_balance)
 })
 
 test('usual payment amount computes average and median from valid payments', async () => {
@@ -294,7 +303,8 @@ test('legacy recouvrement rows remain compatible with the historical /api/tourne
         { client_code: '00600', credit_date: '2026-06-01', doc_solde: 250, doc_credit_amount: 250 }
       ],
       paymentRows: [
-        { payment_id: 'a', client_code: '00600', payment_date: '2026-06-15', payment_montant: 125 }
+        { payment_id: 'a', client_code: '00600', payment_date: '2026-06-15', payment_montant: 40 },
+        { payment_id: 'b', client_code: '00600', payment_date: '2026-07-15', payment_montant: 40 }
       ]
     })
   })
@@ -322,15 +332,24 @@ test('legacy recouvrement rows remain compatible with the historical /api/tourne
 
   assert.equal(recoveryFilterMode, 'strict')
   assert.equal(rows.length, 1)
+  // Montant prevu = estimation comportementale (2 paiements de 40), bornee au montant du,
+  // JAMAIS egale a la dette echue.
   assert.equal(rows[0].collecte_prevue > 0, true)
+  assert.ok(rows[0].collecte_prevue <= rows[0].due_credit_balance)
+  assert.notEqual(rows[0].collecte_prevue, rows[0].due_credit_balance)
   assert.equal(rows[0].score_ia > 0, true)
-  // net_a_payer 250 moins le paiement 125 => reste 125
-  assert.equal(rows[0].encours_credit, 125)
-  assert.equal(rows[0].encours_total, 125)
-  assert.equal(rows[0].last_payment_date, '2026-06-15')
-  assert.equal(rows[0].avg_payment_amount, 125)
-  assert.equal(rows[0].median_payment_amount, 125)
-  assert.ok(Object.hasOwn(rows[0], 'collecte_prevue'))
+  // net_a_payer 250 moins les paiements 80 => reste 170
+  assert.equal(rows[0].encours_credit, 170)
+  assert.equal(rows[0].encours_total, 170)
+  assert.equal(rows[0].total_credit_balance, 170)
+  assert.equal(rows[0].due_credit_balance, 170)
+  assert.equal(rows[0].last_payment_date, '2026-07-15')
+  assert.equal(rows[0].avg_payment_amount, 40)
+  assert.equal(rows[0].median_payment_amount, 40)
+  assert.equal(rows[0].usual_payment_amount, 40)
+  assert.ok(Object.hasOwn(rows[0], 'expected_collection_today'))
+  assert.ok(Object.hasOwn(rows[0], 'expected_collection_confidence'))
+  assert.ok(Object.hasOwn(rows[0], 'remaining_balance_after_expected_payment'))
   assert.ok(Object.hasOwn(rows[0], 'score_ia'))
   assert.ok(Object.hasOwn(rows[0], 'encours_credit'))
   assert.ok(Object.hasOwn(rows[0], 'encours_total'))
@@ -530,6 +549,45 @@ test('loadRecoveryProfiles: commercial habituel = commercial_code dominant des B
   assert.equal(profile.legacy.dominant_commercial_code, '1')
 })
 
+test('loadRecoveryProfiles: un BL a date corrompue retombe sur created_at et reste dans la dette', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['fac'],
+    referenceDate: '2026-09-09',
+    clientRows: [{ client_id: 'fac', nbr_client: '09300', plafond: 5000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '09300', doc_code: 'BL-OK', doc_type: 'bl', doc_date: '2026-06-01', doc_net_a_payer: 300 },
+        // date invalide (MySQL renvoie null) mais created_at exploitable => ne doit pas disparaitre.
+        { client_code: '09300', doc_code: 'FAC-CL-99', doc_type: 'bl', doc_date: null, doc_created_date: '2024-01-05', doc_net_a_payer: 220.4 }
+      ],
+      paymentRows: []
+    })
+  })
+
+  // 300 + 220.4 : le document a date corrompue est conserve.
+  assert.equal(profile.credit.total_balance, 520.4)
+  // Date de creation 2024 => tres en retard => entierement echu.
+  assert.equal(profile.credit.due_amount, 520.4)
+  assert.equal(profile.credit.oldest_credit_date, '2024-01-05')
+})
+
+test('loadRecoveryProfiles: un BL sans date NI created_at exploitable reste ignore', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['nodate'],
+    referenceDate: '2026-09-09',
+    clientRows: [{ client_id: 'nodate', nbr_client: '09301', plafond: 5000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '09301', doc_code: 'BL-OK', doc_type: 'bl', doc_date: '2026-06-01', doc_net_a_payer: 180 },
+        { client_code: '09301', doc_code: 'BL-GHOST', doc_type: 'bl', doc_date: null, doc_created_date: null, doc_net_a_payer: 999 }
+      ],
+      paymentRows: []
+    })
+  })
+
+  assert.equal(profile.credit.total_balance, 180)
+})
+
 test('loadRecoveryProfiles: le BL entièrement payé ne compte plus dans la dette', async () => {
   const profiles = await loadRecoveryProfiles({
     clientIds: ['c-paid'],
@@ -573,7 +631,7 @@ test('loadRecoveryProfiles: score IA de recouvrement (0-100) classe par dette/an
 })
 
 
-test('loadRecoveryProfiles: petite dette => collecte prevue = totalite (pas de reliquat)', async () => {
+test('loadRecoveryProfiles: aucun historique de paiement => montant prevu NON estimable (jamais la dette)', async () => {
   const [profile] = await loadRecoveryProfiles({
     clientIds: ['sm'],
     referenceDate: '2026-08-31',
@@ -586,7 +644,68 @@ test('loadRecoveryProfiles: petite dette => collecte prevue = totalite (pas de r
     })
   })
   assert.equal(profile.credit.total_balance, 286.2)
-  assert.equal(profile.recovery.expected_collection_amount, 286.2)
+  assert.equal(profile.credit.total_credit_balance, 286.2)
+  assert.equal(profile.credit.due_credit_balance, 286.2)
+  // Sans historique valide : null / non estimable, jamais recopie de la dette.
+  assert.equal(profile.recovery.expected_collection_today, null)
+  assert.equal(profile.recovery.expected_collection_confidence, 'not_estimable')
+  assert.equal(profile.recovery.expected_collection_reason, 'insufficient_payment_history')
+  assert.equal(profile.recovery.expected_collection_amount, 0)
+})
+
+test('loadRecoveryProfiles: dette 2896.2 echue + paiement habituel 150 => montant prevu proche de 150, jamais 2896.2', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['dbt'],
+    referenceDate: '2026-08-31',
+    clientRows: [{ client_id: 'dbt', nbr_client: '08500', plafond: 20000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '08500', doc_code: 'BLD', doc_type: 'bl', doc_date: '2026-03-01', doc_net_a_payer: 2896.2 }
+      ],
+      paymentRows: [
+        { payment_id: 'h1', client_code: '08500', payment_date: '2026-06-07', payment_montant: 150 },
+        { payment_id: 'h2', client_code: '08500', payment_date: '2026-06-21', payment_montant: 150 },
+        { payment_id: 'h3', client_code: '08500', payment_date: '2026-07-05', payment_montant: 150 },
+        { payment_id: 'h4', client_code: '08500', payment_date: '2026-07-19', payment_montant: 150 }
+      ]
+    })
+  })
+
+  // dette = 2896.2 - 600 encaisses = 2296.2, entierement echue.
+  assert.ok(Math.abs(profile.credit.due_credit_balance - 2296.2) < 0.5, `due=${profile.credit.due_credit_balance}`)
+  assert.equal(profile.payment_behavior.usual_payment_amount, 150)
+  assert.notEqual(profile.recovery.expected_collection_today, profile.credit.due_credit_balance)
+  assert.notEqual(profile.recovery.expected_collection_today, profile.credit.total_credit_balance)
+  assert.ok(
+    profile.recovery.expected_collection_today !== null && profile.recovery.expected_collection_today <= 500,
+    `montant prevu attendu proche du paiement habituel, recu ${profile.recovery.expected_collection_today}`
+  )
+  assert.ok(profile.recovery.expected_collection_today <= profile.credit.due_credit_balance)
+  // Reste apres paiement estime = solde total - montant prevu.
+  assert.ok(profile.recovery.remaining_balance_after_expected_payment > 1500)
+  // Le score n'utilise pas le montant prevu.
+  assert.equal(typeof profile.recovery.collection_priority_score, 'number')
+})
+
+test('loadRecoveryProfiles: preuve de paiement integral => montant prevu peut atteindre la dette', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['full'],
+    referenceDate: '2026-08-31',
+    clientRows: [{ client_id: 'full', nbr_client: '08600', plafond: 20000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '08600', doc_code: 'BLF', doc_type: 'bl', doc_date: '2026-06-01', doc_net_a_payer: 1500 }
+      ],
+      paymentRows: [
+        // Le client a deja verse 500 en une seule fois par le passe (>= reste du => preuve).
+        { payment_id: 'f1', client_code: '08600', payment_date: '2026-06-20', payment_montant: 500 },
+        { payment_id: 'f2', client_code: '08600', payment_date: '2026-07-20', payment_montant: 500 }
+      ]
+    })
+  })
+  assert.equal(profile.recovery.expected_collection_confidence !== 'not_estimable', true)
+  assert.equal(profile.recovery.expected_collection_reason, 'historical_full_payment_evidence')
+  assert.equal(profile.recovery.expected_collection_today, profile.credit.due_credit_balance)
 })
 
 test('loadRecoveryProfiles: grosse dette payee par tranches garde un partiel', async () => {
@@ -606,6 +725,352 @@ test('loadRecoveryProfiles: grosse dette payee par tranches garde un partiel', a
     })
   })
   assert.ok(profile.credit.total_balance > 9000)
-  assert.ok(profile.recovery.expected_collection_amount < profile.credit.total_balance,
-    `${profile.recovery.expected_collection_amount} vs ${profile.credit.total_balance}`)
+  assert.ok(profile.recovery.expected_collection_today !== null)
+  assert.ok(profile.recovery.expected_collection_today < profile.credit.total_balance,
+    `${profile.recovery.expected_collection_today} vs ${profile.credit.total_balance}`)
+})
+
+// --- Score deterministe : dette / retard / cadence / comportement, SANS montant prevu ----
+
+test('computeSmartRecoveryScore: poids fixes = debt 35 / retard-cadence 40 / comportement 20 / impaye 5, somme = 1, sans montant prevu', () => {
+  assert.deepEqual(RECOVERY_SCORE_WEIGHTS, {
+    debt_amount: 0.35,
+    delay_and_missed_cadence: 0.40,
+    payment_behavior: 0.20,
+    unpaid_signal: 0.05
+  })
+  const total = Object.values(RECOVERY_SCORE_WEIGHTS).reduce((sum, value) => sum + value, 0)
+  assert.ok(Math.abs(total - 1) < 1e-9)
+  // Le montant prevu n'est plus une composante du score.
+  assert.ok(!Object.prototype.hasOwnProperty.call(RECOVERY_SCORE_WEIGHTS, 'estimated_collection_ratio'))
+})
+
+test('computeSmartRecoveryScore: le montant prevu n\'influence pas le score', () => {
+  const base = {
+    dueBalance: 800,
+    daysOverdue: 20,
+    daysSinceExpectedPayment: 20,
+    paymentCadenceDays: 7,
+    paymentBehaviorScore: 0.5,
+    hasImpaye: false
+  }
+  assert.equal(
+    computeSmartRecoveryScore({ ...base, expectedCollectionAmount: 0 }),
+    computeSmartRecoveryScore({ ...base, expectedCollectionAmount: 800 })
+  )
+})
+
+test('computeSmartRecoveryScore: aucune entree distance et jamais 100 pour un seul client', () => {
+  const score = computeSmartRecoveryScore({
+    dueBalance: 500,
+    daysOverdue: 10,
+    daysSinceExpectedPayment: 10,
+    paymentCadenceDays: 7,
+    paymentBehaviorScore: 0.5,
+    hasImpaye: false
+  })
+  assert.ok(score > 0 && score < 100, `score attendu dans ]0,100[ mais recu ${score}`)
+  // Le meme appel sans aucune notion de distance donne exactement le meme resultat :
+  // il n'y a aucun parametre distance dans la signature.
+  assert.equal(
+    computeSmartRecoveryScore({
+      dueBalance: 500,
+      daysOverdue: 10,
+      daysSinceExpectedPayment: 10,
+      paymentCadenceDays: 7,
+      expectedCollectionAmount: 250,
+      paymentBehaviorScore: 0.5,
+      hasImpaye: false
+    }),
+    score
+  )
+})
+
+test('score de recouvrement identique quelle que soit la taille de la population selectionnee', async () => {
+  const targetDocs = [{ client_code: '20000', doc_code: 'T1', doc_type: 'bl', doc_date: '2026-05-01', doc_net_a_payer: 2600 }]
+  const targetClient = { client_id: 'target', nbr_client: '20000', plafond: 40000, delai_paiement: 7 }
+
+  const [alone] = await loadRecoveryProfiles({
+    clientIds: ['target'],
+    referenceDate: '2026-08-31',
+    clientRows: [targetClient],
+    queryRows: createQueryRowsMock({ documentRows: targetDocs })
+  })
+
+  const crowdDocs = [
+    ...targetDocs,
+    { client_code: '20001', doc_code: 'A1', doc_type: 'bl', doc_date: '2026-01-01', doc_net_a_payer: 25000 },
+    { client_code: '20002', doc_code: 'B1', doc_type: 'bl', doc_date: '2026-07-20', doc_net_a_payer: 120 }
+  ]
+  const profiles = await loadRecoveryProfiles({
+    clientIds: ['target', 'other-big', 'other-small'],
+    referenceDate: '2026-08-31',
+    clientRows: [
+      targetClient,
+      { client_id: 'other-big', nbr_client: '20001', plafond: 40000, delai_paiement: 7 },
+      { client_id: 'other-small', nbr_client: '20002', plafond: 40000, delai_paiement: 7 }
+    ],
+    queryRows: createQueryRowsMock({ documentRows: crowdDocs })
+  })
+  const inCrowd = profiles.find(profile => profile.client_id === 'target')
+
+  assert.equal(typeof alone.recovery.collection_priority_score, 'number')
+  assert.equal(
+    inCrowd.recovery.collection_priority_score,
+    alone.recovery.collection_priority_score,
+    'le score du client cible ne doit pas dependre des autres clients du plan'
+  )
+})
+
+test('score de recouvrement inchange quand la distance / la carte de distance change', async () => {
+  const profiles = await loadRecoveryProfiles({
+    clientIds: ['d1'],
+    referenceDate: '2026-08-31',
+    clientRows: [{ client_id: 'd1', nbr_client: '21000', plafond: 40000, delai_paiement: 7, latitude: 36.8, longitude: 10.1 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [{ client_code: '21000', doc_code: 'D1', doc_type: 'bl', doc_date: '2026-05-01', doc_net_a_payer: 1800 }]
+    })
+  })
+  const clients = [{ client_id: 'd1', nbr_client: '21000', plafond: 40000, delai_paiement: 7, latitude: 36.8, longitude: 10.1 }]
+
+  const near = buildRecoveryPlanRowsFromProfiles({ profiles, clients, distanceMap: new Map([['21000', 1]]), maxDistanceKm: 2 })
+  const far = buildRecoveryPlanRowsFromProfiles({ profiles, clients, distanceMap: new Map([['21000', 480]]), maxDistanceKm: 500 })
+
+  assert.equal(near.rows.length, 1)
+  assert.equal(far.rows.length, 1)
+  assert.equal(near.rows[0].score_ia, far.rows[0].score_ia, 'la distance ne doit pas influencer le score de priorite')
+  assert.ok(near.rows[0].score_ia < 100)
+  // La distance reste disponible pour l'itineraire.
+  assert.equal(near.rows[0].distance_km, 1)
+  assert.equal(far.rows[0].distance_km, 480)
+})
+
+test('client a cadence hebdomadaire ayant manque une semaine : cadence=7 j, 1 cycle manque', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['wk'],
+    referenceDate: '2026-01-29',
+    clientRows: [{ client_id: 'wk', nbr_client: '22000', plafond: 10000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '22000', doc_code: 'WBL', doc_type: 'bl', doc_date: '2026-01-15', doc_net_a_payer: 500 }
+      ],
+      paymentRows: [
+        { payment_id: 'w1', client_code: '22000', payment_date: '2026-01-01', payment_montant: 30 },
+        { payment_id: 'w2', client_code: '22000', payment_date: '2026-01-08', payment_montant: 30 },
+        { payment_id: 'w3', client_code: '22000', payment_date: '2026-01-15', payment_montant: 30 },
+        { payment_id: 'w4', client_code: '22000', payment_date: '2026-01-22', payment_montant: 30 }
+      ]
+    })
+  })
+
+  assert.equal(profile.payment_behavior.median_payment_interval_days, 7)
+  assert.equal(profile.payment_behavior.payment_cadence_days, 7)
+  // Echeance BL = 2026-01-15 + 7 j = 2026-01-22 ; reference 2026-01-29 => 7 j de retard.
+  assert.equal(profile.payment_behavior.days_since_expected_payment, 7)
+  assert.equal(profile.payment_behavior.missed_payment_cycles, 1)
+  assert.equal(computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment: 7, paymentCadenceDays: 7 }), 1)
+  assert.ok(profile.recovery.collection_priority_score > 0)
+
+  // Un client identique mais a jour (pas de retard sur l'echeance) doit scorer plus bas
+  // sur la composante retard/cadence.
+  const [onTime] = await loadRecoveryProfiles({
+    clientIds: ['wk2'],
+    referenceDate: '2026-01-22',
+    clientRows: [{ client_id: 'wk2', nbr_client: '22001', plafond: 10000, delai_paiement: 30 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '22001', doc_code: 'WBL2', doc_type: 'bl', doc_date: '2026-01-15', doc_net_a_payer: 500 }
+      ],
+      paymentRows: [
+        { payment_id: 'x1', client_code: '22001', payment_date: '2026-01-01', payment_montant: 30 },
+        { payment_id: 'x2', client_code: '22001', payment_date: '2026-01-08', payment_montant: 30 },
+        { payment_id: 'x3', client_code: '22001', payment_date: '2026-01-15', payment_montant: 30 },
+        { payment_id: 'x4', client_code: '22001', payment_date: '2026-01-22', payment_montant: 30 }
+      ]
+    })
+  })
+  assert.ok(
+    (onTime.recovery.collection_priority_score || 0) < profile.recovery.collection_priority_score,
+    `${onTime.recovery.collection_priority_score} devrait etre < ${profile.recovery.collection_priority_score}`
+  )
+})
+
+// ---------------------------------------------------------------------------
+// Probabilite de paiement + collecte ponderee
+// ---------------------------------------------------------------------------
+
+test('computeRecoveryPaymentLikelihood: fenetre 7j / intervalle -> proba, bornee, null si < 2 paiements', () => {
+  assert.equal(computeRecoveryPaymentLikelihood({ paymentCount: 1 }), null)
+  // paie toutes les 7 j => ~1 (borne 0.9)
+  assert.equal(computeRecoveryPaymentLikelihood({ paymentCount: 6, paymentIntervalDays: 7 }), 0.9)
+  // paie toutes les 30 j => 7/30 ~ 0.23
+  const p = computeRecoveryPaymentLikelihood({ paymentCount: 4, paymentIntervalDays: 30 })
+  assert.ok(p > 0.2 && p < 0.25)
+  // intervalle inconnu : repli sur la frequence observee
+  const q = computeRecoveryPaymentLikelihood({ paymentCount: 3, paymentsLast90d: 3, historySpanDays: 90 })
+  assert.ok(q > 0 && q <= 0.9)
+})
+
+test('loadRecoveryProfiles: expected_collection_probability_weighted = plafond x proba de paiement, <= plafond', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['w1'],
+    referenceDate: '2026-08-31',
+    clientRows: [{ client_id: 'w1', nbr_client: '78001', plafond: 20000, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '78001', doc_code: 'WB', doc_type: 'bl', doc_date: '2026-03-01', doc_net_a_payer: 2896.2 }
+      ],
+      // paiements mensuels de 150 => intervalle ~30 j => proba ~0.23
+      paymentRows: [
+        { payment_id: 'a', client_code: '78001', payment_date: '2026-05-05', payment_montant: 150 },
+        { payment_id: 'b', client_code: '78001', payment_date: '2026-06-05', payment_montant: 150 },
+        { payment_id: 'c', client_code: '78001', payment_date: '2026-07-05', payment_montant: 150 },
+        { payment_id: 'd', client_code: '78001', payment_date: '2026-08-05', payment_montant: 150 }
+      ]
+    })
+  })
+  assert.ok(profile.recovery.payment_likelihood > 0 && profile.recovery.payment_likelihood < 1)
+  assert.ok(profile.recovery.expected_collection_probability_weighted > 0)
+  assert.ok(profile.recovery.expected_collection_probability_weighted < profile.recovery.expected_collection_today,
+    `pondere ${profile.recovery.expected_collection_probability_weighted} doit etre < plafond ${profile.recovery.expected_collection_today}`)
+})
+
+test('buildRecoveryPlanRowsFromProfiles: chiffre_brut = collecte ponderee, plafond expose a part, merge strict + relaxed', async () => {
+  const clientRows = [
+    { client_id: 'sr1', nbr_client: '79001', plafond: 20000, delai_paiement: 7 },
+    { client_id: 'sr2', nbr_client: '79002', plafond: 400, delai_paiement: 7 }
+  ]
+  const profiles = await loadRecoveryProfiles({
+    clientIds: ['sr1', 'sr2'],
+    referenceDate: '2026-08-31',
+    clientRows,
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        // sr1 : dette echue ancienne + historique => strict
+        { client_code: '79001', doc_code: 'A', doc_type: 'bl', doc_date: '2026-03-01', doc_net_a_payer: 1500 },
+        // sr2 : vente tres recente (pas encore echue) mais exposition >= 150 => relaxed only
+        { client_code: '79002', doc_code: 'B', doc_type: 'bl', doc_date: '2026-08-30', doc_net_a_payer: 300 }
+      ],
+      paymentRows: [
+        { payment_id: 'p1', client_code: '79001', payment_date: '2026-06-01', payment_montant: 120 },
+        { payment_id: 'p2', client_code: '79001', payment_date: '2026-07-01', payment_montant: 120 }
+      ]
+    })
+  })
+
+  const { rows, recoveryFilterMode, strict_count, relaxed_count } = buildRecoveryPlanRowsFromProfiles({
+    profiles, clients: clientRows, distanceMap: new Map(), maxDistanceKm: 0
+  })
+
+  assert.ok(rows.length >= 1)
+  const r1 = rows.find(r => r.nbr_client === '79001')
+  assert.ok(r1)
+  // chiffre_brut = pondere <= plafond collecte_prevue
+  assert.ok(r1.collecte_prevue_ponderee <= r1.collecte_prevue)
+  assert.equal(r1.chiffre_brut, r1.collecte_prevue_ponderee)
+  assert.equal(r1.recovery_filter_relaxed, false)
+  // le mode reflete le melange s'il y a des clients relaxed-only
+  if (relaxed_count > 0 && strict_count > 0) {
+    assert.equal(recoveryFilterMode, 'mixed')
+    assert.ok(rows.some(r => r.recovery_filter_relaxed === true))
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Couche d'ajustement : encaissements DECLARES en visite non reconcilies
+// ---------------------------------------------------------------------------
+
+const { applyRecoveryOutcomeAdjustmentsToProfiles } = require('../coverage_recovery_profiles')
+
+function recoveryClientRows() {
+  return [{ client_id: 'adj1', nbr_client: '77001', plafond: 10000, delai_paiement: 30 }]
+}
+function recoveryDocs() {
+  return { documentRows: [
+    { client_code: '77001', doc_code: 'ADJBL', doc_type: 'bl', doc_date: '2026-05-01', doc_net_a_payer: 500 }
+  ] }
+}
+
+test('adjustment layer: an unreconciled declared payment lowers the live balance', async () => {
+  const adjustments = new Map([['77001', { declared_unreconciled_amount: 200, last_outcome: 'PAID_PARTIALLY', return_reason: 'paiement_partiel', active_in_recovery: true }]])
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['adj1'],
+    referenceDate: '2026-07-31',
+    clientRows: recoveryClientRows(),
+    queryRows: createQueryRowsMock(recoveryDocs()),
+    outcomeAdjustmentsByClientCode: adjustments
+  })
+  assert.equal(profile.credit.total_balance, 300)
+  assert.equal(profile.recovery.previous_outcome, 'PAID_PARTIALLY')
+  assert.equal(profile.recovery.outcome_adjusted_amount, 200)
+})
+
+test('adjustment layer: a fully-declared payment drops the client out of eligibility', async () => {
+  const adjustments = new Map([['77001', { declared_unreconciled_amount: 500, last_outcome: 'PAID_FULLY', return_reason: 'solde_regle', active_in_recovery: false }]])
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['adj1'],
+    referenceDate: '2026-07-31',
+    clientRows: recoveryClientRows(),
+    queryRows: createQueryRowsMock(recoveryDocs()),
+    outcomeAdjustmentsByClientCode: adjustments
+  })
+  assert.equal(profile.credit.total_balance, 0)
+  const classification = classifyRecoveryProfilesForPeriod({
+    profiles: [profile], startDate: '2026-07-31', endDate: '2026-08-14'
+  })
+  assert.equal(classification.eligibleCount, 0)
+})
+
+test('adjustment layer: no map / zero declared amount leaves the balance untouched', async () => {
+  const profiles = [{
+    client_code: '77001',
+    credit: { total_balance: 500, due_amount: 400, total_credit_balance: 500, due_credit_balance: 400 },
+    legacy: { effective_due_balance: 400 },
+    recovery: {}
+  }]
+  applyRecoveryOutcomeAdjustmentsToProfiles(profiles, new Map([['77001', { declared_unreconciled_amount: 0, last_outcome: 'NOT_PAID', return_reason: 'non_paye' }]]))
+  assert.equal(profiles[0].credit.total_balance, 500)
+  assert.equal(profiles[0].recovery.previous_return_reason, 'non_paye')
+  assert.equal(profiles[0].recovery.outcome_adjusted_amount, 0)
+})
+
+test('adjustment layer: a future follow-up date holds the client out until that date', async () => {
+  const adjustments = new Map([['77001', {
+    declared_unreconciled_amount: 0,
+    last_outcome: 'PAYMENT_PROMISED',
+    next_follow_up_date: '2026-09-20',
+    active_in_recovery: true,
+    return_reason: 'paiement_promis'
+  }]])
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['adj1'],
+    referenceDate: '2026-07-31',
+    clientRows: recoveryClientRows(),
+    queryRows: createQueryRowsMock(recoveryDocs()),
+    outcomeAdjustmentsByClientCode: adjustments
+  })
+  assert.equal(profile.recovery.next_follow_up_hold_date, '2026-09-20')
+
+  // Plan avant la date de relance -> client en attente (exclu).
+  const early = classifyRecoveryProfilesForPeriod({ profiles: [profile], startDate: '2026-09-01', endDate: '2026-09-10' })
+  assert.equal(early.eligibleCount, 0)
+  assert.equal(early.excludedProfiles[0].reason, 'held_until_follow_up_date')
+
+  // Plan qui atteint la date de relance -> le client revient.
+  const due = classifyRecoveryProfilesForPeriod({ profiles: [profile], startDate: '2026-09-18', endDate: '2026-09-25' })
+  assert.equal(due.eligibleCount, 1)
+  assert.equal(due.reasonCounts.follow_up_visit_due, 1)
+})
+
+test('adjustment layer: a follow-up date is ignored once the client left recovery', () => {
+  const profiles = [{
+    client_code: '77001',
+    credit: { total_balance: 0, due_amount: 0, total_credit_balance: 0, due_credit_balance: 0 },
+    legacy: {},
+    recovery: {}
+  }]
+  applyRecoveryOutcomeAdjustmentsToProfiles(profiles, new Map([['77001', {
+    declared_unreconciled_amount: 0, next_follow_up_date: '2026-12-01', active_in_recovery: false
+  }]]))
+  assert.equal(profiles[0].recovery.next_follow_up_hold_date, undefined)
 })

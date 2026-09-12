@@ -1,5 +1,4 @@
 import { todayIsoDate } from './coveragePlannerUtils.js'
-import { normalizeSelectedSalesCommercialCodes } from './salesCoverageDetails.js'
 
 const SALES_COVERAGE_INVALID_DATE_MESSAGE = 'Selectionne une date de debut valide au format YYYY-MM-DD.'
 const SALES_COVERAGE_PAST_DATE_MESSAGE = 'La date de debut du plan de tournees ventes ne peut pas etre dans le passe.'
@@ -64,10 +63,6 @@ export function validateSalesCoverageFilters(
   today = todayIsoDate()
 ) {
   const rawSelectedCommercialCodes = parseCommercialSelectionInput(filters.commercial_codes)
-  const selectedCommercialCodes = normalizeSelectedSalesCommercialCodes(
-    filters.commercial_codes,
-    Array.isArray(options.commerciaux) ? options.commerciaux : []
-  )
   const validCommercialCodes = new Set(
     (Array.isArray(options.commerciaux) ? options.commerciaux : [])
       .map(item => String(item?.value ?? '').trim())

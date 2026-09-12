@@ -108,9 +108,35 @@ def build_historical_baselines(frame):
     }
 
 
-def choose_strategy(model_metrics, baseline_metrics, metric_name=SELECTION_METRIC):
+def choose_strategy(
+    model_metrics,
+    baseline_metrics,
+    metric_name=SELECTION_METRIC,
+    constant_value=None,
+    r2_floor=0.0,
+):
+    """Choisit model / baseline_history, avec un garde-fou : si l'option retenue a un
+    R2 < r2_floor (donc PIRE qu'un simple constant = moyenne d'entrainement), on retombe
+    sur "constant" quand `constant_value` est fourni. Un modele plus mauvais que la
+    moyenne ne doit jamais etre servi."""
     model_value = model_metrics.get(metric_name)
     baseline_value = baseline_metrics.get(metric_name)
+
+    def _with_constant_guard(choice):
+        if constant_value is None:
+            return choice
+        metrics_for_choice = model_metrics if choice["selected"] == "model" else baseline_metrics
+        r2 = metrics_for_choice.get("r2")
+        if r2 is not None and np.isfinite(float(r2)) and float(r2) < r2_floor:
+            return {
+                "selected": "constant",
+                "selection_metric": metric_name,
+                "reason": "model_and_baseline_worse_than_mean",
+                "constant_value": round(float(constant_value), 6),
+                "rejected_choice": choice["selected"],
+                "rejected_r2": _safe_round(float(r2), 4),
+            }
+        return choice
 
     if model_value is None and baseline_value is None:
         return {
@@ -119,28 +145,28 @@ def choose_strategy(model_metrics, baseline_metrics, metric_name=SELECTION_METRI
             "reason": "baseline_and_model_unavailable",
         }
     if model_value is None:
-        return {
+        return _with_constant_guard({
             "selected": "baseline_history",
             "selection_metric": metric_name,
             "reason": "model_metric_unavailable",
-        }
+        })
     if baseline_value is None:
-        return {
+        return _with_constant_guard({
             "selected": "model",
             "selection_metric": metric_name,
             "reason": "baseline_metric_unavailable",
-        }
+        })
     if model_value <= baseline_value:
-        return {
+        return _with_constant_guard({
             "selected": "model",
             "selection_metric": metric_name,
             "reason": "model_beats_or_matches_baseline",
-        }
-    return {
+        })
+    return _with_constant_guard({
         "selected": "baseline_history",
         "selection_metric": metric_name,
         "reason": "baseline_beats_model",
-    }
+    })
 
 
 def default_strategy():
@@ -159,7 +185,62 @@ def resolve_target_choice(strategy, target_name):
     targets = strategy.get("targets") if isinstance(strategy, dict) else {}
     target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
     selected = target_entry.get("selected") if isinstance(target_entry, dict) else None
-    return selected if selected in {"model", "baseline_history"} else "model"
+    return selected if selected in {"model", "baseline_history", "constant"} else "model"
+
+
+def _extract_target_model_r2(target_entry):
+    if not isinstance(target_entry, dict):
+        return None
+    model_metrics = target_entry.get("model_metrics")
+    if not isinstance(model_metrics, dict):
+        return None
+    r2 = model_metrics.get("r2")
+    try:
+        r2 = float(r2)
+    except (TypeError, ValueError):
+        return None
+    return r2 if np.isfinite(r2) else None
+
+
+def resolve_effective_target_choice(strategy, target_name, serve_r2_floor=None):
+    """Comme resolve_target_choice, mais avec un garde-fou applique AU MOMENT DU SERVICE :
+    si la strategie dit "model" alors que le R2 hors-echantillon du modele est < seuil
+    (par defaut 0.0 => pire qu'une simple moyenne), on retombe sur "constant". Cela
+    protege meme quand model_strategy.json est perime (genere avant l'ajout du garde-fou
+    a l'entrainement). Ne change jamais un choix "baseline_history" ou "constant" deja pose."""
+    choice = resolve_target_choice(strategy, target_name)
+    if choice != "model":
+        return choice
+
+    targets = strategy.get("targets") if isinstance(strategy, dict) else {}
+    target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
+
+    floor = serve_r2_floor
+    if floor is None and isinstance(target_entry, dict):
+        try:
+            floor = float(target_entry.get("serve_r2_floor"))
+        except (TypeError, ValueError):
+            floor = None
+    if floor is None:
+        floor = 0.0
+
+    model_r2 = _extract_target_model_r2(target_entry)
+    if model_r2 is not None and model_r2 < float(floor):
+        return "constant"
+    return "model"
+
+
+def resolve_target_constant(strategy, target_name, default=0.0):
+    targets = strategy.get("targets") if isinstance(strategy, dict) else {}
+    target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
+    if not isinstance(target_entry, dict):
+        return default
+    value = target_entry.get("constant_value")
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return default
+    return value if np.isfinite(value) else default
 
 
 def save_strategy(base_dir, strategy_payload):

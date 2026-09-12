@@ -46,8 +46,29 @@ const {
 const {
   buildRecoveryPlanRowsFromProfiles,
   classifyRecoveryProfilesForPeriod,
+  RECOVERY_SCORE_WEIGHTS,
   loadRecoveryProfiles
 } = require('./coverage_recovery_profiles')
+const {
+  ALL_RECOVERY_OUTCOMES,
+  OUTCOME_NOT_RECORDED,
+  RECOVERY_TOUR_STATUSES,
+  RECOVERY_VISIT_OUTCOMES,
+  ensureRecoveryLifecycleTables,
+  ensureRecoveryTourLifecycleRow,
+  seedRecoveryVisitOutcomes,
+  loadRecoveryTourLifecycle,
+  loadRecoveryVisitOutcomes,
+  startRecoveryTour,
+  completeRecoveryTour,
+  removeRecoveryTourClient,
+  recordRecoveryVisitOutcome,
+  loadRecoveryOutcomeAdjustments
+} = require('./recovery_tour_lifecycle_service')
+const {
+  buildRecoveryPlanIntegrityReport,
+  assertRecoveryTourValidationAllowed
+} = require('./coverage_plan_integrity')
 const {
   getPastSalesPlanMessage,
   shouldRejectPastSalesPlanRequest
@@ -61,6 +82,7 @@ const {
   computeCoverageFunctionalResultHash
 } = require('./coverage_functional_hash')
 const nextBestVisitService = require('./next_best_visit_service')
+const { buildCadenceProfiles } = require('./client_cadence_intelligence')
 const {
   clearNextBestVisitModelDependentCaches,
   generateNextBestVisitPlan,
@@ -99,6 +121,30 @@ const {
   markValidatedTourInProgress,
   replaceOrCreateValidatedTourHeader
 } = require('./sales_v2_tour_lifecycle_service')
+const {
+  ensureDashboardSalesLifecycleTables,
+  loadDashboardSalesTourLifecycle,
+  ensureDashboardSalesTourLifecycleRow,
+  seedDashboardSalesVisitOutcomes,
+  loadDashboardSalesVisitOutcomes,
+  loadDashboardSalesVisitOutcomeRow,
+  startDashboardSalesTour,
+  completeDashboardSalesTour,
+  recordDashboardSalesVisitOutcome,
+  buildDashboardSalesTourComparison
+} = require('./dashboard_sales_tour_lifecycle_service')
+const {
+  computeSalesVisitScore,
+  SALES_SCORE_VERSION
+} = require('./sales_prediction_core')
+const unifiedSalesTours = require('./sales_tour_lifecycle_service')
+const {
+  authenticateUser,
+  signAppToken,
+  isAuthorizedForCommercial,
+  verifyJwt,
+  requireManager
+} = require('./auth_service')
 require('dotenv').config()
 
 const app = express()
@@ -107,7 +153,24 @@ const app = express()
 // axios serializes array params with brackets by default, so array query params
 // (e.g. planned_visit_ids[]=...) used across the Sales V2 feedback routes need 'extended'.
 app.set('query parser', 'extended')
-app.use(cors())
+
+// CORS allowlist: comma-separated origins in CORS_ORIGIN (e.g. "https://app.example.com,https://admin.example.com").
+// Falls back to the local Vite dev server when unset, so `npm run dev` keeps working out of the box.
+const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173']
+const CORS_ALLOWED_ORIGINS = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+const corsOrigins = CORS_ALLOWED_ORIGINS.length > 0 ? CORS_ALLOWED_ORIGINS : DEFAULT_DEV_ORIGINS
+app.use(cors({
+  origin(origin, callback) {
+    // No Origin header (curl, server-to-server, same-origin) — allow.
+    // Disallowed origins get `false`, not an Error: cors() then just omits the
+    // Access-Control-Allow-Origin header, which is what makes the browser block the
+    // response client-side, instead of surfacing an ugly 500 from a thrown error.
+    callback(null, !origin || corsOrigins.includes(origin))
+  }
+}))
 app.use(express.json())
 
 // --- Health checks (liveness / readiness) for PM2, systemd, Docker et load balancers ---
@@ -151,6 +214,33 @@ app.get(['/health/ready', '/readyz'], async (req, res) => {
   })
 })
 
+// --- Authentification ---
+// Route publique, enregistree AVANT le middleware verifyJwt ci-dessous : Express essaie
+// les routes dans l'ordre de declaration, donc /api/auth/login n'est jamais intercepte
+// par le middleware qui protege le reste de /api (pas besoin d'une liste d'exclusion).
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { login, password } = req.body || {}
+    const user = await authenticateUser(queryAsync, login, password)
+    if (!user) {
+      return res.status(401).json({ status: 'error', message: 'Identifiants invalides.' })
+    }
+    res.json({
+      status: 'ok',
+      token: signAppToken(user),
+      role: user.role,
+      code: user.code,
+      commercial_code: user.commercial_code
+    })
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message })
+  }
+})
+
+// Toute route /api/* declaree APRES ce middleware exige un JWT valide (req.user rempli).
+// /health*, ci-dessus, et /api/auth/login restent ouverts.
+app.use('/api', verifyJwt)
+
 const apiDir = __dirname
 const SALES_V2_AUTO_LEARNING_ENABLED = parseBooleanEnv(
   process.env.SALES_V2_LEARNING_AUTO_ENABLED,
@@ -164,10 +254,15 @@ const SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS = parsePositiveIntEnv(
   'SALES_V2_LEARNING_AUTO_STARTUP_DELAY_MS',
   DEFAULT_AUTO_LEARNING_STARTUP_DELAY_MS
 )
+// Mode "outillage" (scripts de backtest / diagnostics qui font `require('./server')`) :
+// on cree bien les tables support mais on NE demarre PAS les schedulers en arriere-plan
+// (setInterval d'apprentissage, rebuild de profils NBV) qui gardent l'event-loop vivant
+// et empechent le script de se terminer.
+const SERVER_TOOLS_MODE = parseBooleanEnv(process.env.SERVER_TOOLS_MODE, false)
 const NEXT_BEST_VISIT_DISABLE_STARTUP_BACKGROUND_WORK = parseBooleanEnv(
   process.env.NEXT_BEST_VISIT_DISABLE_STARTUP_BACKGROUND_WORK,
   false
-)
+) || SERVER_TOOLS_MODE
 const SHARED_DEPOT_ORIGIN = {
   latitude: Number(process.env.DEPOT_LATITUDE || 36.8065),
   longitude: Number(process.env.DEPOT_LONGITUDE || 10.1815),
@@ -331,7 +426,9 @@ function triggerDbBootstrap() {
       })
   }
 
-  startSalesLearningAutomaticCycleScheduler()
+  if (!SERVER_TOOLS_MODE) {
+    startSalesLearningAutomaticCycleScheduler()
+  }
 }
 
 function probeDbConnection() {
@@ -505,7 +602,7 @@ const COVERAGE_PURCHASE_CODE_VERSION = computeSourceFingerprint(
   [
     'coverage_purchase_cache_v1',
     'fetchLoggedAiPredictions',
-    'computePriorityScore'
+    'computePriorityScore-v2-deterministic'
   ]
 )
 const COVERAGE_HISTORY_WINDOW_DAYS = DEFAULT_COVERAGE_HISTORY_WINDOW_DAYS
@@ -692,7 +789,7 @@ function buildCoveragePurchaseCacheKey({ requestPayload = {}, cacheContext = {} 
     predictionParams: requestPayload,
     modelVersion: String(cacheContext?.modelVersion || process.env.AI_MODEL_VERSION || 'unknown').trim(),
     datasetCutoff: String(cacheContext?.datasetCutoff || process.env.AI_DATASET_CUTOFF || '').trim(),
-    scoreVersion: String(cacheContext?.scoreVersion || process.env.AI_SCORE_VERSION || 'computePriorityScore').trim(),
+    scoreVersion: String(cacheContext?.scoreVersion || process.env.AI_SCORE_VERSION || 'computePriorityScore-v2-deterministic').trim(),
     extraContext: {
       request_context: cacheContext?.requestContext || {}
     }
@@ -768,56 +865,149 @@ function buildDistanceMap(clients) {
   return { distanceMap, maxDistance }
 }
 
-function computePriorityScore(chiffrePredit, maxChiffre, probAchat, habitScore, recencyScore, distanceKm, maxDistanceKm) {
-  const venteNorm = maxChiffre > 0 ? chiffrePredit / maxChiffre : 0
+// Score de priorite de vente, 0-100, DETERMINISTE : paliers fixes en TND, jamais
+// normalise sur le max de la population affichee (le meme client garde le meme score
+// quels que soient les autres clients du plan). La distance ne rentre PAS dans le
+// score : elle sert uniquement au calcul de l'itineraire.
+// Composantes : CA attendu (58%) + signal d'achat historique (42%).
+// Les parametres maxChiffre / maxDistanceKm sont conserves pour la compat d'appel mais
+// ne sont plus utilises.
+const SALES_SCORE_WEIGHTS = Object.freeze({ expected_ca: 0.58, purchase_signal: 0.42 })
+// CA attendu (Vn_predit = CA_si_achat x proba) en TND -> sous-score 0..1.
+const SALES_EXPECTED_CA_THRESHOLDS = Object.freeze([
+  [0, 0], [20, 0.15], [60, 0.35], [150, 0.6], [400, 0.85], [1000, 1]
+])
+function computePriorityScore(chiffrePredit, maxChiffre, probAchat, habitScore, recencyScore, distanceKm, maxDistanceKm) { // eslint-disable-line no-unused-vars
+  const caScore = interpolateThresholds(
+    Math.max(0, Number(chiffrePredit) || 0),
+    SALES_EXPECTED_CA_THRESHOLDS
+  )
   const purchaseSignal = clamp(
     (((probAchat || 0) * 0.75) + ((habitScore || 0) * 0.15) + ((recencyScore || 0) * 0.10)) / 100,
     0,
     1
   )
-  const distanceNorm = maxDistanceKm > 0 ? clamp(distanceKm / maxDistanceKm, 0, 1) : 0
-
-  const scoreNorm = (0.6 * venteNorm) + (0.35 * purchaseSignal) - (0.05 * distanceNorm)
-  return roundScore(clamp(scoreNorm * 100, 0, 100))
-}
-
-function computeRecoveryScore(encoursCredit, maxEncours, plafondCredit, distanceKm, maxDistanceKm) {
-  const encoursNorm = maxEncours > 0 ? encoursCredit / maxEncours : 0
-  const plafondRatio = plafondCredit > 0 ? clamp(encoursCredit / plafondCredit, 0, 1.5) / 1.5 : 0
-  const distanceNorm = maxDistanceKm > 0 ? clamp(distanceKm / maxDistanceKm, 0, 1) : 0
-  const scoreNorm = (0.70 * encoursNorm) + (0.20 * plafondRatio) - (0.10 * distanceNorm)
-  return roundScore(clamp(scoreNorm * 100, 0, 100))
-}
-
-function computeSmartRecoveryScore({
-  dueBalance,
-  maxDueBalance,
-  likelyRecoveryAmount,
-  maxLikelyRecovery,
-  severeOverdueBalance,
-  maxSevereOverdue,
-  paymentBehaviorScore,
-  distanceKm,
-  maxDistanceKm
-}) {
-  const dueBalanceNorm = maxDueBalance > 0 ? dueBalance / maxDueBalance : 0
-  const likelyRecoveryNorm = maxLikelyRecovery > 0 ? likelyRecoveryAmount / maxLikelyRecovery : 0
-  const severeOverdueNorm = maxSevereOverdue > 0 ? severeOverdueBalance / maxSevereOverdue : 0
-  const paymentBehaviorNorm = clamp(paymentBehaviorScore || 0, 0, 1)
-  const distanceNorm = maxDistanceKm > 0 ? clamp(distanceKm / maxDistanceKm, 0, 1) : 0
-
   const scoreNorm =
-    (0.45 * dueBalanceNorm) +
-    (0.25 * severeOverdueNorm) +
-    (0.20 * likelyRecoveryNorm) +
-    (0.15 * paymentBehaviorNorm) -
-    (0.05 * distanceNorm)
-
+    (SALES_SCORE_WEIGHTS.expected_ca * caScore) +
+    (SALES_SCORE_WEIGHTS.purchase_signal * purchaseSignal)
   return roundScore(clamp(scoreNorm * 100, 0, 100))
 }
+
+// Interpolation lineaire sur une table de paliers [[x0,y0],...] triee par x.
+function interpolateThresholds(value, thresholds) {
+  const numeric = Number(value)
+  const points = Array.isArray(thresholds) ? thresholds : []
+  if (points.length === 0) return 0
+  if (!Number.isFinite(numeric) || numeric <= points[0][0]) return points[0][1]
+  const last = points[points.length - 1]
+  if (numeric >= last[0]) return last[1]
+  for (let index = 1; index < points.length; index += 1) {
+    const [prevX, prevY] = points[index - 1]
+    const [currX, currY] = points[index]
+    if (numeric <= currX) {
+      const span = currX - prevX
+      const ratio = span > 0 ? (numeric - prevX) / span : 0
+      return prevY + (ratio * (currY - prevY))
+    }
+  }
+  return last[1]
+}
+
+// Le score de recouvrement est desormais deterministe (seuils fixes, sans distance ni
+// normalisation sur la population) et centralise dans ./coverage_recovery_profiles.
+// computeSmartRecoveryScore est importe ci-dessus ; les anciennes fonctions relatives a
+// la population (computeRecoveryScore / computeSmartRecoveryScore local) sont supprimees.
 
 function roundScore(value) {
   return Math.round(value * 10) / 10
+}
+
+// Classe un client vis-a-vis d'UNE date cible donnee (pas d'horizon multi-jours), a partir
+// de son profil de cadence (client_cadence_intelligence.buildCadenceProfile) : le dashboard
+// vente ne doit montrer que les clients REELLEMENT dus ce jour-la (due_now / overdue), plus
+// les clients jamais achetes (exploration_needed) qu'on ne veut pas cacher indefiniment --
+// pas "tous les clients viables si on les visitait aujourd'hui" independamment de leur
+// rythme d'achat reel (c'est ce que faisait le dashboard avant, ce qui le rendait
+// incoherent avec le plan de tournee, qui LUI respecte deja la cadence).
+function resolveSalesCadenceDueStatus(profile = {}, targetDateIso) {
+  const purchaseCount = Number(profile.purchase_count || profile.history_depth || 0)
+  if (!purchaseCount) return 'exploration_needed'
+
+  const nextDueDate = profile.next_purchase_date_estimate || null
+  if (nextDueDate) {
+    if (nextDueDate === targetDateIso) return 'due_now'
+    if (nextDueDate < targetDateIso) return 'overdue'
+  }
+
+  const lastPurchaseDate = profile.last_purchase_date || null
+  const recommendedIntervalDays = Number(profile.recommended_visit_interval_days)
+  if (lastPurchaseDate && Number.isFinite(recommendedIntervalDays)) {
+    const dueByAge = addDaysIso(lastPurchaseDate, recommendedIntervalDays)
+    if (dueByAge && dueByAge <= targetDateIso) return 'overdue'
+  }
+
+  return 'not_due'
+}
+
+function addDaysIso(dateIso, days) {
+  const parsed = new Date(`${String(dateIso).slice(0, 10)}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime())) return null
+  parsed.setUTCDate(parsed.getUTCDate() + Math.round(Number(days) || 0))
+  return parsed.toISOString().slice(0, 10)
+}
+
+const SALES_CADENCE_DUE_STATUSES = new Set(['due_now', 'overdue', 'exploration_needed'])
+
+// Filtre une liste de clients (lignes SQL {client_id, nbr_client, ...}) aux seuls clients
+// dus a targetDateIso, en calculant leur profil de cadence a partir de l'historique reel.
+// Ne modifie jamais le tableau passe : retourne un nouveau tableau. best-effort : si
+// l'historique ne peut pas etre charge, on ne filtre rien (fail-open, jamais fail-closed
+// sur une fonctionnalite qui pourrait sinon cacher tous les clients).
+async function filterClientsByCadenceDueStatus({ clients = [], targetDateIso, sourceContext = '' } = {}) {
+  if (!Array.isArray(clients) || clients.length === 0) return clients
+  try {
+    const [salesHistoryByClientId, visitHistoryByClientId] = await Promise.all([
+      nextBestVisitService.__testables.fetchSalesHistoryForClients({
+        queryAsync,
+        activeClients: clients,
+        referenceDate: targetDateIso
+      }),
+      nextBestVisitService.__testables.fetchVisitHistoryForClients({
+        queryAsync,
+        activeClients: clients,
+        referenceDate: targetDateIso
+      })
+    ])
+    const profiles = buildCadenceProfiles({
+      clients,
+      salesHistoryByClientId,
+      visitHistoryByClientId,
+      referenceDate: targetDateIso
+    })
+    const dueClientIds = new Set()
+    profiles.forEach(profile => {
+      const status = resolveSalesCadenceDueStatus(profile, targetDateIso)
+      if (SALES_CADENCE_DUE_STATUSES.has(status)) dueClientIds.add(String(profile.client_id || ''))
+    })
+    return clients.filter(row => dueClientIds.has(String(row.client_id || '')))
+  } catch (error) {
+    console.error(`[SALES_CADENCE_GATE${sourceContext ? `:${sourceContext}` : ''}] Filtrage par cadence ignore (fail-open):`, error.message)
+    return clients
+  }
+}
+
+// Route dominante (= reelle) d'un commercial, a partir de la repartition ROUTE x nombre de
+// clients (`routeCounts` = lignes {route, c}, triees ou non). Purement informatif : depuis
+// que Route est ignore des qu'un Commercial est choisi (un commercial peut avoir de vrais
+// clients sur plusieurs routes, cf note plus bas dans la route /api/tournees/plan), cette
+// fonction ne sert plus qu'a renseigner `dominant_route` dans la reponse. Fonction pure,
+// testee isolement.
+function resolveDominantRoute(routeCounts = []) {
+  const rows = (Array.isArray(routeCounts) ? routeCounts : [])
+    .map(entry => ({ route: String(entry?.route ?? '').trim(), count: Number(entry?.c ?? entry?.count ?? 0) }))
+    .filter(entry => entry.route)
+    .sort((a, b) => b.count - a.count)
+  return rows[0]?.route ?? null
 }
 
 function normalizeClientKeys(rawValue) {
@@ -1168,6 +1358,9 @@ async function ensureCoverageSupportTables() {
     `)
 
     await ensureTableColumn('sales_v2_visit_feedback', 'tournee_code', 'VARCHAR(191) DEFAULT NULL')
+    // Panier reel par produit (compare au panier predit deja present dans
+    // prediction_snapshot_json.recommended_products) : voir sales_basket_ground_truth_service.js.
+    await ensureTableColumn('sales_v2_visit_feedback', 'actual_products_json', 'TEXT DEFAULT NULL')
     await ensureTableIndex(
       'sales_v2_visit_feedback',
       'idx_sales_v2_visit_feedback_tournee_status',
@@ -1207,6 +1400,9 @@ async function ensureCoverageSupportTables() {
     `)
 
     console.log('Table sales_v2_validated_tours verifiee.')
+
+    await ensureRecoveryLifecycleTables(queryAsync)
+    console.log('Tables recovery_tour_lifecycle / recovery_visit_outcome verifiees.')
   })().catch(error => {
     coverageSupportTablesPending = null
     throw error
@@ -2636,7 +2832,7 @@ async function resolveDepotOrigin(route, commercial) {
   }
 }
 
-function splitClientObjective(sortedClients, maxClients, targetChiffre) {
+function splitClientObjective(sortedClients, maxClients, targetChiffre, { accrualField = 'chiffre_brut' } = {}) {
   const hasMaxClients = Number.isFinite(maxClients) && maxClients > 0
   const cappedClients = hasMaxClients ? sortedClients.slice(0, maxClients) : [...sortedClients]
   if (!targetChiffre || targetChiffre <= 0) {
@@ -2651,7 +2847,9 @@ function splitClientObjective(sortedClients, maxClients, targetChiffre) {
 
   for (const client of cappedClients) {
     selected.push(client)
-    cumulativeChiffre += Number(client.chiffre_brut || 0)
+    // Vente : on cumule le CA predit. Recouvrement : on cumule l'encours (dette) reel,
+    // car le seuil saisi par l'utilisateur est un "seuil encours".
+    cumulativeChiffre += Number(client[accrualField] ?? client.chiffre_brut ?? 0)
     if (cumulativeChiffre >= targetChiffre) {
       break
     }
@@ -2972,9 +3170,17 @@ function buildCoverageRecoveryPayloadFields(profile = null) {
   const dueAmount = Number(credit.due_amount)
   const daysPastDue = Number(credit.days_past_due)
   const daysSinceExpectedPayment = Number(paymentBehavior.days_since_expected_payment)
+  const paymentCadenceDays = Number(paymentBehavior.payment_cadence_days)
+  const missedPaymentCycles = Number(paymentBehavior.missed_payment_cycles)
+  const usualPaymentAmount = Number(paymentBehavior.usual_payment_amount)
   const paymentBehaviorScore = Number(paymentBehavior.payment_behavior_score)
-  const expectedCollectionAmount = Number(recovery.expected_collection_amount)
+  const expectedCollectionToday = Number(recovery.expected_collection_today)
+  const expectedCollectionTodayKnown = recovery.expected_collection_today !== null &&
+    recovery.expected_collection_today !== undefined &&
+    Number.isFinite(expectedCollectionToday)
+  const remainingAfterPayment = Number(recovery.remaining_balance_after_expected_payment)
   const recoveryPriorityScore = Number(recovery.collection_priority_score)
+  const cadenceAvailable = Boolean(paymentBehavior.payment_cadence_available)
 
   const recoveryDataKnown = [
     Number.isFinite(totalBalance),
@@ -2983,7 +3189,6 @@ function buildCoverageRecoveryPayloadFields(profile = null) {
     Boolean(String(paymentBehavior.expected_next_payment_date || '').trim()),
     Number.isFinite(daysSinceExpectedPayment),
     Number.isFinite(paymentBehaviorScore),
-    Number.isFinite(expectedCollectionAmount),
     Number.isFinite(recoveryPriorityScore)
   ].some(Boolean)
 
@@ -2992,33 +3197,94 @@ function buildCoverageRecoveryPayloadFields(profile = null) {
   if (sources.payments) recoverySourceParts.push(`payments:${String(sources.payments).trim()}`)
 
   return {
+    // Dette : deux valeurs distinctes du montant prevu aujourd'hui.
     recovery_total_balance: Number.isFinite(totalBalance)
+      ? roundScore(Math.max(0, totalBalance))
+      : null,
+    recovery_total_credit_balance: Number.isFinite(totalBalance)
       ? roundScore(Math.max(0, totalBalance))
       : null,
     recovery_due_amount: Number.isFinite(dueAmount)
       ? roundScore(Math.max(0, dueAmount))
       : null,
+    recovery_due_credit_balance: Number.isFinite(dueAmount)
+      ? roundScore(Math.max(0, dueAmount))
+      : null,
     recovery_days_past_due: Number.isFinite(daysPastDue)
       ? Math.max(0, Math.round(daysPastDue))
       : null,
+    // Paiement habituel du client (mediane recente, moyenne en repli).
+    recovery_usual_payment_amount: Number.isFinite(usualPaymentAmount) && usualPaymentAmount > 0
+      ? roundScore(usualPaymentAmount)
+      : null,
+    // Cadence : disponible / non disponible + les deux dates distinctes.
+    recovery_payment_cadence_available: cadenceAvailable,
+    recovery_payment_cadence_days: cadenceAvailable && Number.isFinite(paymentCadenceDays) && paymentCadenceDays > 0
+      ? roundScore(paymentCadenceDays)
+      : null,
+    recovery_invoice_due_date: String(paymentBehavior.invoice_due_date || '').trim() || null,
+    recovery_cadence_expected_payment_date: cadenceAvailable
+      ? (String(paymentBehavior.cadence_expected_payment_date || '').trim() || null)
+      : null,
     recovery_expected_next_payment_date: String(paymentBehavior.expected_next_payment_date || '').trim() || null,
+    recovery_expected_next_payment_date_source: String(paymentBehavior.expected_next_payment_date_source || '').trim() || null,
     recovery_days_since_expected_payment: Number.isFinite(daysSinceExpectedPayment)
       ? Math.max(0, Math.round(daysSinceExpectedPayment))
+      : null,
+    recovery_missed_payment_cycles: cadenceAvailable && Number.isFinite(missedPaymentCycles)
+      ? roundScore(Math.max(0, missedPaymentCycles))
       : null,
     recovery_payment_behavior_score: Number.isFinite(paymentBehaviorScore)
       ? roundScore(Math.max(0, Math.min(100, paymentBehaviorScore)))
       : null,
-    recovery_expected_collection_amount: Number.isFinite(expectedCollectionAmount)
-      ? roundScore(Math.max(0, expectedCollectionAmount))
+    // Montant PREVU aujourd'hui : estimation comportementale. null = non estimable.
+    recovery_expected_collection_today: expectedCollectionTodayKnown
+      ? roundScore(Math.max(0, expectedCollectionToday))
       : null,
+    recovery_expected_collection_confidence: String(recovery.expected_collection_confidence || 'not_estimable'),
+    recovery_expected_collection_reason: String(recovery.expected_collection_reason || 'insufficient_payment_history'),
+    recovery_remaining_balance_after_expected_payment: Number.isFinite(remainingAfterPayment)
+      ? roundScore(Math.max(0, remainingAfterPayment))
+      : null,
+    // Alias retro-compatible (0 quand non estimable, jamais la dette).
+    recovery_expected_collection_amount: expectedCollectionTodayKnown
+      ? roundScore(Math.max(0, expectedCollectionToday))
+      : (recovery.expected_collection_today === null ? 0 : null),
     recovery_priority_score: Number.isFinite(recoveryPriorityScore)
       ? roundScore(Math.max(0, Math.min(100, recoveryPriorityScore)))
       : null,
     recovery_has_impaye: Number(profile?.legacy?.has_impaye || 0) === 1,
     recovery_data_known: recoveryDataKnown,
-    recovery_source: recoverySourceParts.length ? recoverySourceParts.join('|') : null
+    recovery_source: recoverySourceParts.length ? recoverySourceParts.join('|') : null,
+    // Historique du dernier passage de recouvrement (audit + affichage). Aucun impact sur
+    // le score : simple contexte pour le commercial.
+    recovery_previous_outcome: recovery.previous_outcome || null,
+    recovery_previous_visit_date: recovery.previous_visit_date || null,
+    recovery_previous_next_follow_up_date: recovery.previous_next_follow_up_date || null,
+    recovery_previous_return_reason: recovery.previous_return_reason || null,
+    recovery_outcome_adjusted_amount: Number.isFinite(Number(recovery.outcome_adjusted_amount))
+      ? roundScore(Math.max(0, Number(recovery.outcome_adjusted_amount)))
+      : null
   }
 }
+
+// Descripteur du score de recouvrement expose dans les diagnostics : permet a l'UI
+// d'afficher la formule exacte. Le score est DETERMINISTE, sans distance et SANS le
+// montant prevu aujourd'hui (valeur distincte).
+const RECOVERY_SCORE_DESCRIPTOR = Object.freeze({
+  deterministic: true,
+  population_relative: false,
+  includes_distance: false,
+  includes_expected_collection: false,
+  range: [0, 100],
+  weights: { ...RECOVERY_SCORE_WEIGHTS },
+  components: {
+    debt_amount: 'Palier fixe sur la dette echue (ou reelle) en DT',
+    delay_and_missed_cadence: 'Pire signal entre jours de retard et cycles de paiement manques',
+    payment_behavior: 'Capacite et regularite de paiement historique (0..1)',
+    unpaid_signal: 'Presence d au moins un paiement impaye connu'
+  }
+})
 
 async function fetchCoverageCommercialCapacityProfiles(commercialCodes = [], startDate, options = {}) {
   const normalizedCodes = [...new Set(
@@ -3910,7 +4176,9 @@ function buildCoveragePlannerEmptyResponse(planningContext) {
       ca_issues: [],
       invalid_gps_clients: [],
       input_duplicate_clients_removed: [],
-      ...(recoveryEligibilityDiagnostic ? { recovery_eligibility: recoveryEligibilityDiagnostic } : {})
+      ...(recoveryEligibilityDiagnostic
+        ? { recovery_eligibility: recoveryEligibilityDiagnostic, recovery_score: RECOVERY_SCORE_DESCRIPTOR }
+        : {})
     },
     depot: SHARED_DEPOT_ORIGIN,
     client_scope: buildCoverageClientScopePayload(
@@ -3919,6 +4187,17 @@ function buildCoveragePlannerEmptyResponse(planningContext) {
     ),
     capacity_precheck: buildCoverageCapacityPrecheck(planningContext),
     request_context: buildCoverageRequestContext(planningContext, planningContext.strictCa),
+    ...(planningContext?.planningMode === COVERAGE_PLANNING_MODE_RECOVERY
+      ? (() => {
+          const integrity = buildRecoveryPlanIntegrityReport({
+            blocks: [],
+            summary: {},
+            planningContext,
+            eligibilityDiagnostic: recoveryEligibilityDiagnostic
+          })
+          return { plan_integrity: integrity, result_status: integrity.result_status, plan_validatable: false }
+        })()
+      : {}),
     ...(planningContext?.planningMode === COVERAGE_PLANNING_MODE_RECOVERY
       ? {
           collection_target_context: normalizeRecoveryCollectionTargetContext(
@@ -3949,6 +4228,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     fetchCoverageCommercialCapacityProfiles: fetchCoverageCommercialCapacityProfilesImpl = fetchCoverageCommercialCapacityProfiles,
     fetchCoverageValidatedVisitCapacityProfiles: fetchCoverageValidatedVisitCapacityProfilesImpl = fetchCoverageValidatedVisitCapacityProfiles,
     loadRecoveryProfiles: loadRecoveryProfilesImpl = loadRecoveryProfiles,
+    loadRecoveryOutcomeAdjustments: loadRecoveryOutcomeAdjustmentsImpl = loadRecoveryOutcomeAdjustments,
     recoveryQueryRows = buildCoverageRecoveryQueryRows(queryAsync),
     loadCoveragePurchasePredictionProfiles: loadCoveragePurchasePredictionProfilesImpl = loadCoveragePurchasePredictionProfiles,
     fetchLoggedAiPredictions: fetchLoggedAiPredictionsImpl = fetchLoggedAiPredictions
@@ -3975,10 +4255,26 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     Math.min(60, Number.parseInt(rawBody.planning_horizon_days ?? rawBody.period_days ?? rawBody.planning_days, 10) || 14)
   )
   const visitFrequencyDays = normalizeCoverageWindowDays(rawBody.coverage_window_days ?? rawBody.visit_frequency_days)
-  const dailyMaxMode = normalizeDailyMaxMode(rawBody.daily_max_mode)
   const requestedManualMaxVisits = parseOptionalCoverageMaxVisits(rawBody.default_max_visits_per_slot)
   const requestedUserMinVisits = Math.max(0, Number.parseInt(rawBody.min_clients ?? rawBody.min_visits, 10) || 0)
   const requestedUserMaxVisits = Math.max(0, Number.parseInt(rawBody.max_clients ?? rawBody.max_visits, 10) || 0)
+
+  // min_clients est une preference, max_clients une limite haute STRICTE. Des bornes
+  // incoherentes (min > max) sont rejetees avant toute optimisation.
+  if (requestedUserMinVisits > 0 && requestedUserMaxVisits > 0 && requestedUserMinVisits > requestedUserMaxVisits) {
+    return {
+      invalidResponse: {
+        status: 'invalid_parameters',
+        message: `Parametres incoherents : min_clients (${requestedUserMinVisits}) ne peut pas etre superieur a max_clients (${requestedUserMaxVisits}).`
+      }
+    }
+  }
+
+  // En recouvrement, le maximum saisi est une limite dure : on force le mode strict des
+  // qu'un maximum est fourni pour qu'aucun block ne puisse le depasser.
+  const dailyMaxMode = (!isSalesCoverageMode && requestedUserMaxVisits > 0)
+    ? DAILY_MAX_MODE_STRICT
+    : normalizeDailyMaxMode(rawBody.daily_max_mode)
   const requestedMinDailyCaPerCommercial = Math.max(
     0,
     Number(rawBody.min_daily_ca_per_commercial ?? rawBody.min_daily_ca ?? rawBody.min_total_ca ?? 0) || 0
@@ -4072,17 +4368,45 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
   let eligibleRecoveryProfiles = []
 
   if (!isSalesCoverageMode) {
-    const loadedRecoveryProfiles = await loadRecoveryProfilesImpl({
-      clientIds: clients.map(client => client.client_id),
-      referenceDate: startDate,
-      queryRows: recoveryQueryRows,
-      clientRows: clients,
-    })
-    const recoveryClassification = classifyRecoveryProfilesForPeriod({
-      profiles: loadedRecoveryProfiles,
-      startDate,
-      endDate: planningEndDate
-    })
+    // Couche d'ajustement : encaissements DECLARES en visite de recouvrement non encore
+    // reconcilies dans `paiements`. Le solde vivant (entetecommercials/paiements) reste la
+    // base ; on ne repart jamais de l'instantane du plan valide precedent.
+    let outcomeAdjustmentsByClientCode = null
+    try {
+      outcomeAdjustmentsByClientCode = await runCoveragePerfStage(
+        perfTracker,
+        'load_recovery_outcome_adjustments',
+        async () => loadRecoveryOutcomeAdjustmentsImpl(recoveryQueryRows, {
+          clientCodes: clients
+            .map(client => client.client_code ?? client.nbr_client ?? client.code)
+            .filter(Boolean),
+          referenceDate: startDate
+        })
+      )
+    } catch (error) {
+      outcomeAdjustmentsByClientCode = null
+    }
+
+    const loadedRecoveryProfiles = await runCoveragePerfStage(
+      perfTracker,
+      'load_recovery_profiles',
+      async () => loadRecoveryProfilesImpl({
+        clientIds: clients.map(client => client.client_id),
+        referenceDate: startDate,
+        queryRows: recoveryQueryRows,
+        clientRows: clients,
+        outcomeAdjustmentsByClientCode
+      })
+    )
+    const recoveryClassification = await runCoveragePerfStage(
+      perfTracker,
+      'classify_recovery_profiles',
+      async () => classifyRecoveryProfilesForPeriod({
+        profiles: loadedRecoveryProfiles,
+        startDate,
+        endDate: planningEndDate
+      })
+    )
     const eligibleRecoveryClientIds = new Set(
       recoveryClassification.eligibleProfiles
         .map(profile => String(profile?.client_id || '').trim())
@@ -4091,10 +4415,21 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
 
     planningClients = clients.filter(client => eligibleRecoveryClientIds.has(String(client?.client_id || '').trim()))
     eligibleRecoveryProfiles = recoveryClassification.eligibleProfiles
+    const clientsWithPositiveCredit = loadedRecoveryProfiles.filter(
+      profile => Number(profile?.credit?.total_balance || 0) > 0
+    ).length
+    const eligibleExpectedCollectionTotal = roundScore(
+      recoveryClassification.eligibleProfiles.reduce(
+        (sum, profile) => sum + Math.max(0, Number(profile?.recovery?.expected_collection_amount || 0)),
+        0
+      )
+    )
     recoveryEligibilityDiagnostic = {
       population_before_filtering: clients.length,
+      clients_with_positive_credit: clientsWithPositiveCredit,
       eligible_count: recoveryClassification.eligibleCount,
       excluded_count: recoveryClassification.excludedCount,
+      expected_collection_total_eligible: eligibleExpectedCollectionTotal,
       reasonCounts: {
         ...(recoveryClassification.reasonCounts || {})
       }
@@ -4624,7 +4959,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
                 exactClientCodes,
                 modelVersion: process.env.AI_MODEL_VERSION || 'unknown',
                 datasetCutoff: process.env.AI_DATASET_CUTOFF || '',
-                scoreVersion: process.env.AI_SCORE_VERSION || 'computePriorityScore',
+                scoreVersion: process.env.AI_SCORE_VERSION || 'computePriorityScore-v2-deterministic',
                 requestContext: {
                   planning_mode: planningMode,
                   prediction_date: date
@@ -4763,12 +5098,25 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
           ...(clientRestriction.estimated_stop_minutes_by_commercial_date || {})
         },
         recovery_total_balance: recoveryContext.recovery_total_balance,
+        recovery_total_credit_balance: recoveryContext.recovery_total_credit_balance,
         recovery_due_amount: recoveryContext.recovery_due_amount,
+        recovery_due_credit_balance: recoveryContext.recovery_due_credit_balance,
         recovery_days_past_due: recoveryContext.recovery_days_past_due,
+        recovery_usual_payment_amount: recoveryContext.recovery_usual_payment_amount,
+        recovery_payment_cadence_available: recoveryContext.recovery_payment_cadence_available,
+        recovery_payment_cadence_days: recoveryContext.recovery_payment_cadence_days,
+        recovery_invoice_due_date: recoveryContext.recovery_invoice_due_date,
+        recovery_cadence_expected_payment_date: recoveryContext.recovery_cadence_expected_payment_date,
         recovery_expected_next_payment_date: recoveryContext.recovery_expected_next_payment_date,
+        recovery_expected_next_payment_date_source: recoveryContext.recovery_expected_next_payment_date_source,
         recovery_days_since_expected_payment: recoveryContext.recovery_days_since_expected_payment,
+        recovery_missed_payment_cycles: recoveryContext.recovery_missed_payment_cycles,
         recovery_payment_behavior_score: recoveryContext.recovery_payment_behavior_score,
         recovery_expected_collection_amount: recoveryContext.recovery_expected_collection_amount,
+        recovery_expected_collection_today: recoveryContext.recovery_expected_collection_today,
+        recovery_expected_collection_confidence: recoveryContext.recovery_expected_collection_confidence,
+        recovery_expected_collection_reason: recoveryContext.recovery_expected_collection_reason,
+        recovery_remaining_balance_after_expected_payment: recoveryContext.recovery_remaining_balance_after_expected_payment,
         recovery_priority_score: recoveryContext.recovery_priority_score,
         recovery_has_impaye: recoveryContext.recovery_has_impaye,
         recovery_data_known: recoveryContext.recovery_data_known,
@@ -5605,6 +5953,10 @@ async function buildCoverageClientHistorySnapshot(activeClients = [], startDate 
       ]
 
       if (startDate) {
+        // La table `doc_quantities` est bornee a la MEME fenetre (type + non annule + 365 j)
+        // que la requete externe : tout document exclu ici l'est aussi dehors, donc son
+        // `total_quantity` n'etait de toute facon jamais utilise. Resultat identique, mais on
+        // n'agrege plus toute la table `lignecommercials` (all-time -> 365 j).
         queryPromises.push(queryAsync(
           `
             SELECT
@@ -5617,6 +5969,12 @@ async function buildCoverageClientHistorySnapshot(activeClients = [], startDate 
                 l.entetecommercial_code AS doc_code,
                 SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))) AS total_quantity
               FROM lignecommercials l
+              JOIN entetecommercials e2 ON e2.code = l.entetecommercial_code
+              WHERE e2.deleted_at IS NULL
+                AND e2.type IN ('facture', 'bl', 'blf')
+                AND ${buildCoverageNonCancelledDocumentSqlCondition('e2.annule')}
+                AND DATE(e2.date) <= ?
+                AND DATE(e2.date) >= DATE_SUB(?, INTERVAL ${COVERAGE_HISTORY_METRICS_WINDOW_DAYS} DAY)
               GROUP BY l.entetecommercial_code
             ) doc_quantities ON doc_quantities.doc_code = e.code
             WHERE e.deleted_at IS NULL
@@ -5628,7 +5986,7 @@ async function buildCoverageClientHistorySnapshot(activeClients = [], startDate 
               ${docHistoryFilter.sql}
             GROUP BY TRIM(e.client_code)
           `,
-          [startDate, startDate, ...docHistoryFilter.params]
+          [startDate, startDate, startDate, startDate, ...docHistoryFilter.params]
         ))
       }
 
@@ -6398,6 +6756,9 @@ async function resolveValidatedStopsWithClientIdentity(stops, options = {}) {
 async function ensureValidatedTourneeIdentityColumns(connection = null) {
   await ensureTableColumn('tournees', 'client_id', 'BIGINT UNSIGNED DEFAULT NULL', connection)
   await ensureTableIndex('tournees', 'tournees_client_id_idx', 'INDEX `tournees_client_id_idx` (`client_id`)', connection)
+  // Instantane fige du plan de recouvrement (montants attendus + score) au moment de la
+  // validation, pour la consultation ulterieure sans regeneration.
+  await ensureTableColumn('tournees', 'recovery_snapshot', 'TEXT DEFAULT NULL', connection)
 }
 
 function buildValidatedLoadingCode(date, commercialCode) {
@@ -7115,6 +7476,136 @@ async function saveValidatedTourneePlan({
   }
 }
 
+// Referentiel des tournees de recouvrement validees (dans la table `tournees`, pas de
+// systeme parallele). Distinct de la couverture de vente pour pouvoir consulter plus tard
+// uniquement les tournees de recouvrement.
+const RECOVERY_VALIDATED_TOUR_FREQUENCE = 'recouvrement_ia'
+const RECOVERY_VALIDATED_TOUR_CATEGORIE = 'recovery_ia'
+const RECOVERY_VALIDATED_TOUR_TYPE_CLIENT = 'recovery_plan'
+const RECOVERY_VALIDATED_TOUR_CODE_PREFIX = 'recouvrement'
+
+// Tournees vente validees depuis le "Dashboard actuel" (mode_tournee=vente,
+// /api/tournees/plan/validate) : meme table `tournees`, distinguees par ce `frequence`.
+const DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE = 'plan_route_vente'
+
+function isRecoveryCoveragePlanningMode(rawValue) {
+  return String(rawValue || '').trim().toLowerCase() === 'recovery_coverage'
+}
+
+function toFiniteOrNull(value) {
+  if (value === null || value === undefined || value === '') return null
+  const parsed = Number(value)
+  return Number.isFinite(parsed) ? parsed : null
+}
+
+// Fige le plan de recouvrement valide : montants attendus + score par client, ordre de
+// visite, total collecte, statut min/max. Stocke le meme JSON sur chaque ligne de la
+// tournee (colonne tournees.recovery_snapshot).
+function buildValidatedRecoverySnapshot({
+  stops = [],
+  planRelaxed = false,
+  minRelaxedReason = null,
+  resultStatus = null,
+  maxClients = null,
+  minClients = null
+} = {}) {
+  const clients = (Array.isArray(stops) ? stops : []).map((stop, index) => {
+    const expectedToday = toFiniteOrNull(
+      stop?.recovery_expected_collection_today ?? stop?.expected_collection_amount ?? stop?.recovery_expected_collection_amount
+    )
+    return {
+      client_code: String(stop?.client_code ?? '').trim(),
+      client_id: stop?.client_id == null ? null : String(stop.client_id),
+      rang: Number(stop?.rang) || index + 1,
+      // Montant PREVU aujourd'hui fige (estimation). null = non estimable.
+      expected_collection_today: expectedToday,
+      // Alias retro-compatible.
+      expected_collection_amount: expectedToday,
+      expected_collection_confidence: stop?.recovery_expected_collection_confidence
+        ?? stop?.expected_collection_confidence ?? 'not_estimable',
+      expected_collection_reason: stop?.recovery_expected_collection_reason
+        ?? stop?.expected_collection_reason ?? 'insufficient_payment_history',
+      remaining_balance_after_expected_payment: toFiniteOrNull(
+        stop?.recovery_remaining_balance_after_expected_payment ?? stop?.remaining_balance_after_expected_payment
+      ),
+      usual_payment_amount: toFiniteOrNull(stop?.recovery_usual_payment_amount ?? stop?.usual_payment_amount),
+      recovery_priority_score: toFiniteOrNull(
+        stop?.recovery_priority_score ?? stop?.score_ia ?? stop?.priority_score
+      ),
+      score_components: (stop?.score_components && typeof stop.score_components === 'object')
+        ? stop.score_components
+        : null,
+      total_balance: toFiniteOrNull(stop?.recovery_total_balance ?? stop?.total_balance),
+      due_amount: toFiniteOrNull(stop?.recovery_due_amount ?? stop?.due_amount),
+      days_overdue: toFiniteOrNull(stop?.recovery_days_past_due ?? stop?.days_overdue),
+      payment_cadence_days: toFiniteOrNull(stop?.recovery_payment_cadence_days ?? stop?.payment_cadence_days),
+      expected_next_payment_date: stop?.recovery_expected_next_payment_date ?? stop?.expected_next_payment_date ?? null,
+      days_since_expected_payment: toFiniteOrNull(
+        stop?.recovery_days_since_expected_payment ?? stop?.days_since_expected_payment
+      )
+    }
+  })
+
+  const expectedCollectionTotal = Math.round(
+    clients.reduce((sum, client) => sum + Math.max(0, client.expected_collection_today || 0), 0) * 100
+  ) / 100
+
+  return {
+    schema_version: 1,
+    frozen_at: new Date().toISOString(),
+    result_status: resultStatus ? String(resultStatus).toUpperCase() : null,
+    min_clients_input: toFiniteOrNull(minClients),
+    max_clients_input: toFiniteOrNull(maxClients),
+    min_relaxed: Boolean(planRelaxed),
+    min_relaxed_reason: minRelaxedReason || null,
+    expected_collection_total: expectedCollectionTotal,
+    clients_count: clients.length,
+    clients
+  }
+}
+
+async function persistValidatedRecoverySnapshot({
+  tourneeCode,
+  stops = [],
+  planRelaxed = false,
+  minRelaxedReason = null,
+  resultStatus = null,
+  maxClients = null,
+  minClients = null,
+  queryExecutor = queryAsync,
+  ensureColumns = ensureValidatedTourneeIdentityColumns
+} = {}) {
+  const normalizedCode = String(tourneeCode || '').trim()
+  if (!normalizedCode) return false
+  try {
+    if (typeof ensureColumns === 'function') {
+      await ensureColumns()
+    }
+    const snapshot = buildValidatedRecoverySnapshot({
+      stops, planRelaxed, minRelaxedReason, resultStatus, maxClients, minClients
+    })
+    await queryExecutor(
+      'UPDATE tournees SET recovery_snapshot = ? WHERE frequence = ? AND code = ?',
+      [JSON.stringify(snapshot), RECOVERY_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+    )
+    return true
+  } catch (error) {
+    console.warn('[RECOVERY_VALIDATE] Instantane du plan non enregistre:', error.message)
+    return false
+  }
+}
+
+function parseValidatedRecoverySnapshot(rawValue) {
+  if (!rawValue) return null
+  if (typeof rawValue === 'object') return rawValue
+  try {
+    const parsed = JSON.parse(String(rawValue))
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch (error) {
+    return null
+  }
+}
+
 async function handleCoveragePlanValidationRoute(req, res, dependencyOverrides = {}) {
   const payload = req.body && typeof req.body === 'object' ? req.body : {}
   const commercialCode = String(payload.commercial_code || '').trim()
@@ -7122,7 +7613,34 @@ async function handleCoveragePlanValidationRoute(req, res, dependencyOverrides =
   const routeCode = String(payload.route_code || '').trim()
   const depotCode = String(payload.depot_code || '').trim()
   const depotName = String(payload.depot_name || '').trim()
-  const stops = payload.stops
+  const stops = Array.isArray(payload.stops) ? payload.stops : []
+  const isRecovery = isRecoveryCoveragePlanningMode(payload.planning_mode)
+
+  // Un plan invalide / infaisable, un maximum dur depasse, un doublon ou un total incoherent
+  // bloquent la validation AVANT toute ecriture. Un minimum relaxe (PARTIAL) n'est PAS
+  // bloquant : le plan reste executable, la relaxation est stockee pour information.
+  if (isRecovery) {
+    const gate = assertRecoveryTourValidationAllowed({
+      stops,
+      maxClients: payload.max_clients ?? payload.maximum_clients,
+      minClients: payload.min_clients ?? payload.minimum_clients,
+      claimedExpectedCollectionTotal: payload.expected_collection_total ?? payload.plan_expected_collection_total ?? null
+    })
+    if (!gate.allowed) {
+      return res.status(400).json({
+        status: 'invalid_plan',
+        error: gate.message,
+        reason: gate.code
+      })
+    }
+    if (parseBooleanFlag(payload.plan_infeasible, false) || String(payload.result_status || '').toUpperCase() === 'INFEASIBLE') {
+      return res.status(400).json({
+        status: 'invalid_plan',
+        error: 'Un plan infaisable ne peut pas etre valide.',
+        reason: 'plan_infeasible'
+      })
+    }
+  }
 
   try {
     const result = await saveValidatedTourneePlan({
@@ -7134,19 +7652,503 @@ async function handleCoveragePlanValidationRoute(req, res, dependencyOverrides =
       depotCode,
       depotName,
       stops,
-      frequence: 'couverture_ia',
-      categorieCode: 'coverage_ia',
-      typeClient: 'coverage_plan',
-      codePrefix: 'coverage',
+      frequence: isRecovery ? RECOVERY_VALIDATED_TOUR_FREQUENCE : 'couverture_ia',
+      categorieCode: isRecovery ? RECOVERY_VALIDATED_TOUR_CATEGORIE : 'coverage_ia',
+      typeClient: isRecovery ? RECOVERY_VALIDATED_TOUR_TYPE_CLIENT : 'coverage_plan',
+      codePrefix: isRecovery ? RECOVERY_VALIDATED_TOUR_CODE_PREFIX : 'coverage',
       predictionRunCode: payload.prediction_run_code,
-      logPrefix: 'COVERAGE_VALIDATE'
+      logPrefix: isRecovery ? 'RECOVERY_VALIDATE' : 'COVERAGE_VALIDATE'
     }, dependencyOverrides)
 
-    return res.json(result)
+    const recoveryQueryExecutor = typeof dependencyOverrides.queryAsync === 'function'
+      ? dependencyOverrides.queryAsync
+      : queryAsync
+
+    let recoverySnapshotStored = false
+    let recoveryLifecycleInitialized = false
+    if (isRecovery && result?.tournee_code) {
+      recoverySnapshotStored = await persistValidatedRecoverySnapshot({
+        tourneeCode: result.tournee_code,
+        stops,
+        planRelaxed: parseBooleanFlag(payload.plan_relaxed ?? payload.min_relaxed, false),
+        minRelaxedReason: payload.min_relaxed_reason || null,
+        resultStatus: payload.result_status || null,
+        maxClients: payload.max_clients ?? payload.maximum_clients ?? null,
+        minClients: payload.min_clients ?? payload.minimum_clients ?? null,
+        queryExecutor: recoveryQueryExecutor,
+        ensureColumns: typeof dependencyOverrides.ensureValidatedTourneeIdentityColumns === 'function'
+          ? dependencyOverrides.ensureValidatedTourneeIdentityColumns
+          : ensureValidatedTourneeIdentityColumns
+      })
+
+      // Cycle de vie : la tournee validee est immediatement en PLANNED (consultable, aucune
+      // confirmation supplementaire). On amorce un resultat OUTCOME_NOT_RECORDED par client.
+      // "Valider" NE VAUT PAS paiement : aucune ligne `paiements` n'est ecrite ici.
+      try {
+        await ensureRecoveryLifecycleTables(recoveryQueryExecutor)
+        await ensureRecoveryTourLifecycleRow(recoveryQueryExecutor, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate: payload.date
+        })
+        await seedRecoveryVisitOutcomes(recoveryQueryExecutor, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate: payload.date,
+          stops
+        })
+        recoveryLifecycleInitialized = true
+      } catch (lifecycleError) {
+        console.warn('[RECOVERY_VALIDATE] Cycle de vie non initialise:', lifecycleError.message)
+      }
+    }
+
+    return res.json({
+      ...result,
+      planning_mode: isRecovery ? 'recovery_coverage' : 'sales_coverage',
+      recovery_snapshot_stored: recoverySnapshotStored,
+      recovery_lifecycle_initialized: recoveryLifecycleInitialized,
+      recovery_tour_status: recoveryLifecycleInitialized ? 'PLANNED' : null,
+      // Rappel explicite : la validation ne represente aucun encaissement.
+      payment_recorded: false
+    })
   } catch (error) {
     const statusCode = error.statusCode || 500
     console.error('[COVERAGE_VALIDATE] Erreur validation plan de route:', error.message)
     return res.status(statusCode).json({ error: error.message || "Impossible d'enregistrer la tournee finale." })
+  }
+}
+
+// Liste des tournees de recouvrement validees (regroupees par code de tournee) avec
+// filtres date / commercial / code. Lecture directe de la table `tournees`.
+async function fetchValidatedRecoveryTours(filters = {}, queryExecutor = queryAsync) {
+  const whereClauses = ['t.deleted_at IS NULL', 't.frequence = ?']
+  const params = [RECOVERY_VALIDATED_TOUR_FREQUENCE]
+
+  const normalizedDate = normalizeDateOnly(filters.date)
+  if (normalizedDate) {
+    whereClauses.push('t.date_debut = ?')
+    params.push(normalizedDate)
+  }
+  const normalizedCommercial = String(filters.commercialCode || '').trim()
+  if (normalizedCommercial) {
+    whereClauses.push('t.code_layer = ?')
+    params.push(normalizedCommercial)
+  }
+  const normalizedCode = String(filters.tourneeCode || '').trim()
+  if (normalizedCode) {
+    whereClauses.push('t.code LIKE ?')
+    params.push(`%${normalizedCode}%`)
+  }
+
+  const rows = await queryExecutor(
+    `
+      SELECT
+        t.code AS tournee_code,
+        MAX(t.code_layer) AS commercial_code,
+        MAX(t.routing_code) AS route_code,
+        MAX(t.depot_code) AS depot_code,
+        MAX(t.libelle) AS libelle,
+        MIN(t.date_debut) AS planned_date,
+        MAX(t.code_jour) AS day_label,
+        COUNT(*) AS clients_count,
+        MAX(t.id) AS last_row_id
+      FROM tournees t
+      WHERE ${whereClauses.join(' AND ')}
+      GROUP BY t.code
+      ORDER BY planned_date DESC, commercial_code ASC, last_row_id DESC
+      LIMIT 200
+    `,
+    params
+  )
+
+  const summaries = (Array.isArray(rows) ? rows : []).map(row => ({
+    tournee_code: String(row.tournee_code || '').trim(),
+    date: normalizeDateOnly(row.planned_date),
+    commercial_code: row.commercial_code == null ? null : String(row.commercial_code).trim(),
+    route_code: row.route_code == null ? null : String(row.route_code).trim(),
+    depot_code: row.depot_code == null ? null : String(row.depot_code).trim(),
+    day_label: row.day_label == null ? null : String(row.day_label).trim(),
+    libelle: row.libelle == null ? null : String(row.libelle).trim(),
+    clients_count: Number(row.clients_count || 0),
+    // Cycle de vie : PLANNED tant que le commercial n'a pas demarre la tournee.
+    status: 'PLANNED'
+  }))
+
+  for (const summary of summaries) {
+    try {
+      const lifecycle = await loadRecoveryTourLifecycle(queryExecutor, summary.tournee_code)
+      if (lifecycle?.status) summary.status = lifecycle.status
+    } catch (error) {
+      // Table de cycle de vie pas encore creee : on reste sur PLANNED.
+    }
+  }
+
+  return summaries
+}
+
+// Detail d'une tournee de recouvrement validee : clients dans l'ordre de visite valide
+// (`rang` preserve).
+async function fetchValidatedRecoveryTourDetail(tourneeCode, queryExecutor = queryAsync) {
+  const normalizedCode = String(tourneeCode || '').trim()
+  if (!normalizedCode) {
+    const error = new Error('Le code de tournee est requis.')
+    error.statusCode = 400
+    throw error
+  }
+
+  let snapshotColumnAvailable = true
+  let stopRows
+  try {
+    stopRows = await queryExecutor(
+      `
+        SELECT
+          client_code,
+          client_id,
+          client AS client_name,
+          adresse,
+          latitude,
+          longitude,
+          rang,
+          date_debut AS tour_date,
+          code_layer AS commercial_code,
+          routing_code AS route_code,
+          depot_code,
+          libelle,
+          code_jour AS day_label,
+          recovery_snapshot
+        FROM tournees
+        WHERE deleted_at IS NULL
+          AND frequence = ?
+          AND code = ?
+        ORDER BY rang ASC, client_code ASC
+      `,
+      [RECOVERY_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+    )
+  } catch (error) {
+    // Colonne recovery_snapshot pas encore creee : on relit sans, la consultation reste
+    // possible sans l'instantane fige.
+    snapshotColumnAvailable = false
+    stopRows = await queryExecutor(
+      `
+        SELECT
+          client_code, client_id, client AS client_name, adresse, latitude, longitude, rang,
+          date_debut AS tour_date, code_layer AS commercial_code, routing_code AS route_code,
+          depot_code, libelle, code_jour AS day_label
+        FROM tournees
+        WHERE deleted_at IS NULL AND frequence = ? AND code = ?
+        ORDER BY rang ASC, client_code ASC
+      `,
+      [RECOVERY_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+    )
+  }
+
+  const rows = Array.isArray(stopRows) ? stopRows : []
+  if (rows.length === 0) {
+    const error = new Error(`Aucune tournee de recouvrement validee trouvee pour le code ${normalizedCode}.`)
+    error.statusCode = 404
+    throw error
+  }
+
+  const snapshot = snapshotColumnAvailable
+    ? parseValidatedRecoverySnapshot(rows.map(row => row.recovery_snapshot).find(Boolean))
+    : null
+  const snapshotByClientCode = new Map(
+    (Array.isArray(snapshot?.clients) ? snapshot.clients : [])
+      .map(client => [String(client?.client_code ?? '').trim(), client])
+      .filter(([code]) => code)
+  )
+
+  // Consultation = plan FIGE : on ne regenere pas, on ne reordonne pas. `rang` du plan
+  // valide et instantane financier tel quel.
+  const stops = rows.map((row, index) => {
+    const clientCode = String(row.client_code || '').trim()
+    const frozen = snapshotByClientCode.get(clientCode) || null
+    return {
+      rang: Number(row.rang) || index + 1,
+      client_id: row.client_id == null ? null : String(row.client_id),
+      client_code: clientCode,
+      client_name: String(row.client_name || row.client_code || `Client ${index + 1}`).trim(),
+      adresse: row.adresse == null ? null : String(row.adresse),
+      latitude: row.latitude == null ? null : Number(row.latitude),
+      longitude: row.longitude == null ? null : Number(row.longitude),
+      // Instantane financier fige tel quel (aucun recalcul).
+      expected_collection_today: frozen ? frozen.expected_collection_today ?? frozen.expected_collection_amount ?? null : null,
+      expected_collection_amount: frozen ? frozen.expected_collection_today ?? frozen.expected_collection_amount ?? null : null,
+      expected_collection_confidence: frozen ? frozen.expected_collection_confidence ?? 'not_estimable' : null,
+      expected_collection_reason: frozen ? frozen.expected_collection_reason ?? 'insufficient_payment_history' : null,
+      remaining_balance_after_expected_payment: frozen ? frozen.remaining_balance_after_expected_payment ?? null : null,
+      usual_payment_amount: frozen ? frozen.usual_payment_amount ?? null : null,
+      recovery_priority_score: frozen ? frozen.recovery_priority_score ?? null : null,
+      score_components: frozen ? frozen.score_components ?? null : null,
+      total_balance: frozen ? frozen.total_balance ?? null : null,
+      total_credit_balance: frozen ? frozen.total_balance ?? null : null,
+      due_amount: frozen ? frozen.due_amount ?? null : null,
+      due_credit_balance: frozen ? frozen.due_amount ?? null : null,
+      days_overdue: frozen ? frozen.days_overdue ?? null : null,
+      payment_cadence_days: frozen ? frozen.payment_cadence_days ?? null : null,
+      expected_next_payment_date: frozen ? frozen.expected_next_payment_date ?? null : null,
+      days_since_expected_payment: frozen ? frozen.days_since_expected_payment ?? null : null
+    }
+  })
+
+  // Cycle de vie + resultats REELS de visite (persistes). La consultation NE recalcule
+  // aucun paiement : elle affiche ce que le commercial a enregistre.
+  let lifecycleStatus = 'PLANNED'
+  let lifecycleRow = null
+  let outcomeByClientCode = new Map()
+  try {
+    lifecycleRow = await loadRecoveryTourLifecycle(queryExecutor, normalizedCode)
+    if (lifecycleRow?.status) lifecycleStatus = lifecycleRow.status
+    const outcomeRows = await loadRecoveryVisitOutcomes(queryExecutor, normalizedCode)
+    outcomeByClientCode = new Map(outcomeRows.map(row => [row.client_code, row]))
+  } catch (error) {
+    // Tables de cycle de vie pas encore creees : consultation en lecture seule figee.
+  }
+
+  stops.forEach(stop => {
+    const outcome = outcomeByClientCode.get(stop.client_code) || null
+    const plannedCollection = outcome?.planned_collection_amount
+      ?? stop.expected_collection_today
+      ?? null
+    const frozenTotalBalance = outcome?.frozen_total_balance ?? stop.total_balance ?? null
+    stop.planned_collection = plannedCollection
+    stop.visit_outcome = outcome?.outcome ?? OUTCOME_NOT_RECORDED
+    stop.amount_paid = outcome?.amount_paid ?? null
+    stop.remaining_balance = outcome?.remaining_balance
+      ?? (frozenTotalBalance == null ? null : frozenTotalBalance)
+    stop.next_follow_up_date = outcome?.next_follow_up_date ?? null
+    stop.promised_date = outcome?.promised_date ?? null
+    stop.return_reason = outcome?.return_reason
+      ?? (outcome ? null : 'visite_sans_resultat_enregistre')
+    stop.active_in_recovery = outcome ? outcome.active_in_recovery : true
+    stop.removed_from_tour = outcome ? outcome.removed_from_tour : false
+    stop.outcome_note = outcome?.note ?? null
+    stop.visit_date_actual = outcome?.visit_date_actual ?? null
+    // "Reviendra au prochain plan ?" : oui tant que le solde n'est pas regle.
+    stop.will_return_to_next_plan = stop.active_in_recovery && !stop.removed_from_tour
+  })
+
+  const clientsPendingOutcome = stops
+    .filter(stop => !stop.removed_from_tour && stop.visit_outcome === OUTCOME_NOT_RECORDED)
+    .map(stop => stop.client_code)
+
+  const first = rows[0]
+  return {
+    tournee_code: normalizedCode,
+    date: normalizeDateOnly(first.tour_date),
+    day_label: first.day_label == null ? null : String(first.day_label).trim(),
+    commercial_code: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+    route_code: first.route_code == null ? null : String(first.route_code).trim(),
+    depot_code: first.depot_code == null ? null : String(first.depot_code).trim(),
+    libelle: first.libelle == null ? null : String(first.libelle).trim(),
+    clients_count: stops.length,
+    frozen_snapshot_available: Boolean(snapshot),
+    result_status: snapshot?.result_status || null,
+    min_relaxed: Boolean(snapshot?.min_relaxed),
+    min_relaxed_reason: snapshot?.min_relaxed_reason || null,
+    min_clients_input: snapshot?.min_clients_input ?? null,
+    max_clients_input: snapshot?.max_clients_input ?? null,
+    expected_collection_total: snapshot?.expected_collection_total ?? null,
+    // Cycle de vie de la tournee.
+    lifecycle_status: lifecycleStatus,
+    started_at: lifecycleRow?.startedAt ?? null,
+    completed_at: lifecycleRow?.completedAt ?? null,
+    completed_with_missing_outcomes: Boolean(lifecycleRow?.completedWithMissingOutcomes),
+    outcomes_recorded_count: stops.filter(stop => stop.visit_outcome !== OUTCOME_NOT_RECORDED).length,
+    clients_pending_outcome: clientsPendingOutcome,
+    can_complete: lifecycleStatus !== 'COMPLETED' && clientsPendingOutcome.length === 0,
+    stops
+  }
+}
+
+// Liste des tournees vente validees depuis le "Dashboard actuel" (consultation ulterieure).
+async function fetchDashboardSalesValidatedTours(filters = {}, queryExecutor = queryAsync) {
+  const whereClauses = ['t.deleted_at IS NULL', 't.frequence = ?']
+  const params = [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE]
+
+  const normalizedDate = normalizeDateOnly(filters.date)
+  if (normalizedDate) {
+    whereClauses.push('t.date_debut = ?')
+    params.push(normalizedDate)
+  }
+  const normalizedCommercial = String(filters.commercialCode || '').trim()
+  if (normalizedCommercial) {
+    whereClauses.push('t.code_layer = ?')
+    params.push(normalizedCommercial)
+  }
+  const normalizedCode = String(filters.tourneeCode || '').trim()
+  if (normalizedCode) {
+    whereClauses.push('t.code LIKE ?')
+    params.push(`%${normalizedCode}%`)
+  }
+
+  const rows = await queryExecutor(
+    `
+      SELECT
+        t.code AS tournee_code,
+        MAX(t.code_layer) AS commercial_code,
+        MAX(t.routing_code) AS route_code,
+        MAX(t.depot_code) AS depot_code,
+        MAX(t.libelle) AS libelle,
+        MIN(t.date_debut) AS planned_date,
+        MAX(t.code_jour) AS day_label,
+        COUNT(*) AS clients_count,
+        MAX(t.id) AS last_row_id
+      FROM tournees t
+      WHERE ${whereClauses.join(' AND ')}
+      GROUP BY t.code
+      ORDER BY planned_date DESC, commercial_code ASC, last_row_id DESC
+      LIMIT 200
+    `,
+    params
+  )
+
+  const summaries = (Array.isArray(rows) ? rows : []).map(row => ({
+    tournee_code: String(row.tournee_code || '').trim(),
+    date: normalizeDateOnly(row.planned_date),
+    commercial_code: row.commercial_code == null ? null : String(row.commercial_code).trim(),
+    route_code: row.route_code == null ? null : String(row.route_code).trim(),
+    depot_code: row.depot_code == null ? null : String(row.depot_code).trim(),
+    day_label: row.day_label == null ? null : String(row.day_label).trim(),
+    libelle: row.libelle == null ? null : String(row.libelle).trim(),
+    clients_count: Number(row.clients_count || 0),
+    status: 'PLANNED'
+  }))
+
+  for (const summary of summaries) {
+    try {
+      const lifecycle = await loadDashboardSalesTourLifecycle(queryExecutor, summary.tournee_code)
+      if (lifecycle?.status) summary.status = lifecycle.status
+    } catch (error) {
+      // Table de cycle de vie pas encore creee : on reste sur PLANNED.
+    }
+  }
+
+  return summaries
+}
+
+// Detail d'une tournee vente validee : clients dans l'ordre de visite valide (`rang`), avec
+// les predictions figees a la validation et le resultat reel saisi sur le terrain.
+async function fetchDashboardSalesValidatedTourDetail(tourneeCode, queryExecutor = queryAsync) {
+  const normalizedCode = String(tourneeCode || '').trim()
+  if (!normalizedCode) {
+    const error = new Error('Le code de tournee est requis.')
+    error.statusCode = 400
+    throw error
+  }
+
+  const stopRows = await queryExecutor(
+    `
+      SELECT
+        client_code,
+        client_id,
+        client AS client_name,
+        adresse,
+        latitude,
+        longitude,
+        rang,
+        date_debut AS tour_date,
+        code_layer AS commercial_code,
+        routing_code AS route_code,
+        depot_code,
+        libelle,
+        code_jour AS day_label
+      FROM tournees
+      WHERE deleted_at IS NULL
+        AND frequence = ?
+        AND code = ?
+      ORDER BY rang ASC, client_code ASC
+    `,
+    [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+  )
+
+  const rows = Array.isArray(stopRows) ? stopRows : []
+  if (rows.length === 0) {
+    const error = new Error(`Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`)
+    error.statusCode = 404
+    throw error
+  }
+
+  let outcomeByClientCode = new Map()
+  let lifecycleRow = null
+  let lifecycleStatus = 'PLANNED'
+  try {
+    await ensureDashboardSalesLifecycleTables(queryExecutor)
+    lifecycleRow = await loadDashboardSalesTourLifecycle(queryExecutor, normalizedCode)
+    if (!lifecycleRow) {
+      // Tournee validee avant l'introduction de ce suivi (aucun cycle de vie/predictions
+      // figees a l'epoque) : on comble retroactivement en PLANNED pour que la consultation,
+      // la saisie de resultat et le cycle de vie restent utilisables sur les anciennes tournees.
+      const first = rows[0] || {}
+      await ensureDashboardSalesTourLifecycleRow(queryExecutor, {
+        tourneeCode: normalizedCode,
+        commercialCode: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+        plannedDate: normalizeDateOnly(first.tour_date)
+      })
+      await seedDashboardSalesVisitOutcomes(queryExecutor, {
+        tourneeCode: normalizedCode,
+        commercialCode: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+        plannedDate: normalizeDateOnly(first.tour_date),
+        stops: rows
+      })
+      lifecycleRow = await loadDashboardSalesTourLifecycle(queryExecutor, normalizedCode)
+    }
+    if (lifecycleRow?.status) lifecycleStatus = lifecycleRow.status
+    const outcomeRows = await loadDashboardSalesVisitOutcomes(queryExecutor, normalizedCode)
+    outcomeByClientCode = new Map(outcomeRows.map(row => [row.client_code, row]))
+  } catch (error) {
+    // Tables de cycle de vie pas encore creees : consultation en lecture seule figee.
+  }
+
+  const stops = rows.map((row, index) => {
+    const clientCode = String(row.client_code || '').trim()
+    const outcome = outcomeByClientCode.get(clientCode) || null
+    return {
+      rang: Number(row.rang) || index + 1,
+      client_id: row.client_id == null ? null : String(row.client_id),
+      client_code: clientCode,
+      client_name: String(row.client_name || row.client_code || `Client ${index + 1}`).trim(),
+      adresse: row.adresse == null ? null : String(row.adresse),
+      latitude: row.latitude == null ? null : Number(row.latitude),
+      longitude: row.longitude == null ? null : Number(row.longitude),
+      predicted_ca: outcome?.predicted_ca ?? null,
+      predicted_qte: outcome?.predicted_qte ?? null,
+      prob_achat: outcome?.prob_achat ?? null,
+      score_ia: outcome?.score_ia ?? null,
+      execution_status: outcome?.execution_status ?? 'pending',
+      purchase_made: outcome?.purchase_made ?? null,
+      actual_ca: outcome?.actual_ca ?? null,
+      actual_quantity: outcome?.actual_quantity ?? null,
+      no_purchase_reason: outcome?.no_purchase_reason ?? null,
+      non_visit_reason: outcome?.non_visit_reason ?? null,
+      outcome_note: outcome?.note ?? null,
+      visit_date_actual: outcome?.visit_date_actual ?? null
+    }
+  })
+
+  const clientsPendingOutcome = stops
+    .filter(stop => stop.execution_status === 'pending')
+    .map(stop => stop.client_code)
+
+  const first = rows[0]
+  return {
+    tournee_code: normalizedCode,
+    date: normalizeDateOnly(first.tour_date),
+    day_label: first.day_label == null ? null : String(first.day_label).trim(),
+    commercial_code: first.commercial_code == null ? null : String(first.commercial_code).trim(),
+    route_code: first.route_code == null ? null : String(first.route_code).trim(),
+    depot_code: first.depot_code == null ? null : String(first.depot_code).trim(),
+    libelle: first.libelle == null ? null : String(first.libelle).trim(),
+    clients_count: stops.length,
+    lifecycle_status: lifecycleStatus,
+    started_at: lifecycleRow?.startedAt ?? null,
+    completed_at: lifecycleRow?.completedAt ?? null,
+    completed_with_missing_outcomes: Boolean(lifecycleRow?.completedWithMissingOutcomes),
+    outcomes_recorded_count: stops.filter(stop => stop.execution_status !== 'pending').length,
+    clients_pending_outcome: clientsPendingOutcome,
+    can_complete: lifecycleStatus !== 'COMPLETED' && clientsPendingOutcome.length === 0,
+    stops
   }
 }
 
@@ -8404,7 +9406,7 @@ function runManualTraining(res) {
   })
 }
 
-app.post('/api/train-ia', (req, res) => {
+app.post('/api/train-ia', requireManager, (req, res) => {
   console.log("Lancement d'un reentrainement manuel IA...")
   runManualTraining(res)
 })
@@ -8455,7 +9457,7 @@ app.post('/api/ia/prediction-feedback/reconcile', async (req, res) => {
 
 app.get('/api/tournees/options', async (req, res) => {
   try {
-    const [routeRows, commerciaux, activeClientRows] = await Promise.all([
+    const [routeRows, commerciaux, activeClientRows, commercialRouteRows] = await Promise.all([
       queryAsync(`
         SELECT DISTINCT TRIM(routing_code) AS route
         FROM clients
@@ -8471,8 +9473,38 @@ app.get('/api/tournees/options', async (req, res) => {
         FROM clients
         WHERE deleted_at IS NULL
           AND isactif = '1'
+      `),
+      // Repartition ROUTE x COMMERCIAL reelle (nombre de clients actifs par couple) : sert
+      // a proposer/auto-selectionner la route qui correspond vraiment au commercial choisi,
+      // au lieu de laisser un couple route/commercial incompatible renvoyer silencieusement
+      // une liste vide (les deux filtres sont combines en ET cote /api/tournees/plan).
+      queryAsync(`
+        SELECT TRIM(user_code) AS commercial_code, TRIM(routing_code) AS route, COUNT(*) AS clients_count
+        FROM clients
+        WHERE deleted_at IS NULL
+          AND isactif = '1'
+          AND routing_code IS NOT NULL AND TRIM(routing_code) != ''
+          AND user_code IS NOT NULL AND TRIM(user_code) != ''
+        GROUP BY TRIM(user_code), TRIM(routing_code)
+        ORDER BY commercial_code ASC, clients_count DESC
       `)
     ])
+
+    const commercialRoutes = {}
+    for (const row of (commercialRouteRows || [])) {
+      const commercialCode = String(row?.commercial_code || '').trim()
+      const route = String(row?.route || '').trim()
+      const count = Number(row?.clients_count || 0)
+      if (!commercialCode || !route) continue
+      if (!commercialRoutes[commercialCode]) commercialRoutes[commercialCode] = []
+      commercialRoutes[commercialCode].push({ value: route, label: `Route ${route}`, clients_count: count })
+    }
+    // Deja trie par clients_count DESC via la requete SQL : le premier de chaque liste est
+    // la route dominante (= route reelle) du commercial.
+    const defaultRouteByCommercial = {}
+    for (const [commercialCode, routes] of Object.entries(commercialRoutes)) {
+      if (routes[0]) defaultRouteByCommercial[commercialCode] = routes[0].value
+    }
 
     res.json({
       routes: (routeRows || []).map(row => {
@@ -8483,6 +9515,10 @@ app.get('/api/tournees/options', async (req, res) => {
         }
       }).filter(option => option.value),
       commerciaux,
+      // Pour chaque commercial : les routes ou il a reellement des clients actifs, triees
+      // par nombre de clients desc. `default_route_by_commercial[code]` = la route dominante.
+      commercial_routes: commercialRoutes,
+      default_route_by_commercial: defaultRouteByCommercial,
       active_clients_count: Number(activeClientRows?.[0]?.active_clients_count || 0),
       coverage_defaults: {
         coverage_window_days: DEFAULT_COVERAGE_WINDOW_DAYS,
@@ -8501,11 +9537,140 @@ app.get('/api/tournees/options', async (req, res) => {
   }
 })
 
-app.post('/api/tournees/coverage-plan/validate', async (req, res) => {
+app.post('/api/tournees/coverage-plan/validate', requireManager, async (req, res) => {
   return handleCoveragePlanValidationRoute(req, res)
 })
 
-app.post('/api/tournees/plan/validate', async (req, res) => {
+// Consultation des tournees de recouvrement validees (apres validation d'une tournee de
+// recouvrement, le commercial peut la retrouver plus tard).
+app.get('/api/tournees/recovery-coverage/validated-tours', async (req, res) => {
+  try {
+    const tours = await fetchValidatedRecoveryTours({
+      date: req.query?.date,
+      commercialCode: req.query?.commercial_code,
+      tourneeCode: req.query?.tournee_code
+    })
+    return res.json({ status: 'success', tours })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture tournees de recouvrement validees:', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture des tournees de recouvrement validees.'
+    })
+  }
+})
+
+app.get('/api/tournees/recovery-coverage/validated-tours/:tourneeCode', async (req, res) => {
+  try {
+    const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', tour })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture detail tournee de recouvrement validee:', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture du detail de la tournee de recouvrement validee.'
+    })
+  }
+})
+
+function recoveryLifecycleErrorResponse(res, error, fallbackMessage) {
+  const statusCode = error.statusCode || 500
+  console.error('[RECOVERY_LIFECYCLE]', error.message)
+  return res.status(statusCode).json({
+    status: 'error',
+    message: error.message || fallbackMessage
+  })
+}
+
+// PLANNED -> IN_PROGRESS : le commercial demarre la tournee. Aucun paiement implique.
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
+  try {
+    await ensureRecoveryLifecycleTables(queryAsync)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const lifecycle = await startRecoveryTour(queryAsync, req.params?.tourneeCode, commercialCode)
+    const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', lifecycle, tour })
+  } catch (error) {
+    return recoveryLifecycleErrorResponse(res, error, 'Impossible de demarrer la tournee de recouvrement.')
+  }
+})
+
+// IN_PROGRESS -> COMPLETED : autorise uniquement si chaque client garde a un resultat reel.
+// `force=1` cloture quand meme, les clients sans resultat restant OUTCOME_NOT_RECORDED
+// (jamais consideres comme recouvres).
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+  try {
+    await ensureRecoveryLifecycleTables(queryAsync)
+    const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await completeRecoveryTour(queryAsync, req.params?.tourneeCode, { force, commercialCode })
+    const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    return res.json({
+      status: 'success',
+      lifecycle: result.lifecycle,
+      pending_clients: result.pendingClients,
+      tour
+    })
+  } catch (error) {
+    return recoveryLifecycleErrorResponse(res, error, 'Impossible de terminer la tournee de recouvrement.')
+  }
+})
+
+// Enregistre le resultat REEL de la visite d'un client. Le frontend envoie le resultat, le
+// backend le persiste. N'ecrit jamais dans `paiements`.
+app.put('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
+  try {
+    await ensureRecoveryLifecycleTables(queryAsync)
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const result = await recordRecoveryVisitOutcome(queryAsync, {
+      tourneeCode: req.params?.tourneeCode,
+      clientCode: req.params?.clientCode,
+      commercialCode: String(body.commercial_code || '').trim() || null,
+      outcome: body.outcome ?? body.visit_outcome,
+      amount_collected: body.amount_collected ?? body.amount_paid,
+      promised_date: body.promised_date,
+      next_follow_up_date: body.next_follow_up_date ?? body.follow_up_date ?? body.date_prochaine_visite,
+      note: body.note,
+      visit_date_actual: body.visit_date_actual,
+      delai_paiement: body.delai_paiement
+    })
+    const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    return res.json({
+      status: 'success',
+      outcome: result.outcome,
+      lifecycle: result.lifecycle,
+      payment_recorded_in_paiements: false,
+      tour
+    })
+  } catch (error) {
+    return recoveryLifecycleErrorResponse(res, error, "Impossible d'enregistrer le resultat de visite.")
+  }
+})
+
+// Retire un client de la tournee active (avant ou pendant l'execution).
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/remove', requireManager, async (req, res) => {
+  try {
+    await ensureRecoveryLifecycleTables(queryAsync)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const outcome = await removeRecoveryTourClient(queryAsync, req.params?.tourneeCode, req.params?.clientCode, commercialCode)
+    const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', outcome, tour })
+  } catch (error) {
+    return recoveryLifecycleErrorResponse(res, error, 'Impossible de retirer le client de la tournee.')
+  }
+})
+
+app.post('/api/tournees/plan/validate', requireManager, async (req, res) => {
   const payload = req.body || {}
   const commercialCode = String(payload.commercial_code || '').trim()
   const commercialLabel = String(payload.commercial_label || `Commercial ${commercialCode}`).trim()
@@ -8526,20 +9691,411 @@ app.post('/api/tournees/plan/validate', async (req, res) => {
       depotCode,
       depotName,
       stops,
-      frequence: modeTournee === 'recouvrement' ? 'plan_route_recouvrement' : 'plan_route_vente',
-      categorieCode: modeTournee === 'recouvrement' ? 'plan_route_recouvrement' : 'plan_route_vente',
-      typeClient: modeTournee === 'recouvrement' ? 'route_plan_recouvrement' : 'route_plan_vente',
-      codePrefix: modeTournee === 'recouvrement' ? 'recouvrement' : 'vente',
+      frequence: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_FREQUENCE : 'plan_route_vente',
+      categorieCode: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_CATEGORIE : 'plan_route_vente',
+      typeClient: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_TYPE_CLIENT : 'route_plan_vente',
+      codePrefix: modeTournee === 'recouvrement' ? RECOVERY_VALIDATED_TOUR_CODE_PREFIX : 'vente',
       predictionRunCode: payload.prediction_run_code,
       loadingProducts: modeTournee === 'recouvrement' ? null : loadingProducts,
       logPrefix: 'ROUTE_PLAN_VALIDATE'
     })
+
+    // Amorce le suivi terrain (consultation + resultat reel + comparaison IA) pour le
+    // "Dashboard actuel" vente.
+    if (modeTournee === 'vente' && result?.tournee_code) {
+      try {
+        const plannedDate = formatLocalDate(parseLocalDate(payload.date))
+        await ensureDashboardSalesLifecycleTables(queryAsync)
+        await ensureDashboardSalesTourLifecycleRow(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate
+        })
+        await seedDashboardSalesVisitOutcomes(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate,
+          stops: Array.isArray(stops) ? stops : []
+        })
+      } catch (seedError) {
+        console.warn('[ROUTE_PLAN_VALIDATE] Suivi dashboard vente non initialise:', seedError.message)
+      }
+    }
+
+    // Recouvrement : meme pool de tournees, meme cycle de vie et meme consultation que
+    // "Plan de Recouvrement" (CoveragePlanner / CoverageValidatedToursPanel). Une tournee
+    // de recouvrement pour un commercial+jour donne est unique, quelle que soit l'interface
+    // utilisee pour la valider (le meme tournee_code deterministe est reutilise).
+    if (modeTournee === 'recouvrement' && result?.tournee_code) {
+      try {
+        const plannedDate = formatLocalDate(parseLocalDate(payload.date))
+        await ensureRecoveryLifecycleTables(queryAsync)
+        await ensureRecoveryTourLifecycleRow(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate
+        })
+        await seedRecoveryVisitOutcomes(queryAsync, {
+          tourneeCode: result.tournee_code,
+          commercialCode,
+          plannedDate,
+          stops: Array.isArray(stops) ? stops : []
+        })
+        await persistValidatedRecoverySnapshot({
+          tourneeCode: result.tournee_code,
+          stops: Array.isArray(stops) ? stops : []
+        })
+      } catch (seedError) {
+        console.warn('[ROUTE_PLAN_VALIDATE] Suivi recouvrement non initialise:', seedError.message)
+      }
+    }
 
     return res.json(result)
   } catch (error) {
     const statusCode = error.statusCode || 500
     console.error('[ROUTE_PLAN_VALIDATE] Erreur validation plan de route:', error.message)
     return res.status(statusCode).json({ error: error.message || "Impossible d'enregistrer la tournee finale." })
+  }
+})
+
+// Consultation des tournees vente validees depuis le "Dashboard actuel" (apres validation,
+// le commercial peut la retrouver, saisir le resultat reel par client, puis la cloturer).
+app.get('/api/tournees/dashboard-sales/validated-tours', async (req, res) => {
+  try {
+    const tours = await fetchDashboardSalesValidatedTours({
+      date: req.query?.date,
+      commercialCode: req.query?.commercial_code,
+      tourneeCode: req.query?.tournee_code
+    })
+    return res.json({ status: 'success', tours })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture tournees vente validees (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture des tournees vente validees.'
+    })
+  }
+})
+
+app.get('/api/tournees/dashboard-sales/validated-tours/:tourneeCode', async (req, res) => {
+  try {
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', tour })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur lecture detail tournee vente validee (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la lecture du detail de la tournee vente validee.'
+    })
+  }
+})
+
+function dashboardSalesLifecycleErrorResponse(res, error, fallbackMessage) {
+  const statusCode = error.statusCode || 500
+  console.error('[DASHBOARD_SALES_LIFECYCLE]', error.message)
+  return res.status(statusCode).json({
+    status: 'error',
+    message: error.message || fallbackMessage
+  })
+}
+
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const lifecycle = await startDashboardSalesTour(queryAsync, req.params?.tourneeCode, commercialCode)
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', lifecycle, tour })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, 'Impossible de demarrer la tournee vente.')
+  }
+})
+
+app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    const ownedTour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial' && !isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+      return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const result = await recordDashboardSalesVisitOutcome(queryAsync, {
+      tourneeCode: req.params?.tourneeCode,
+      clientCode: req.params?.clientCode,
+      commercialCode: String(body.commercial_code || '').trim() || null,
+      execution_status: body.execution_status,
+      purchase_made: body.purchase_made,
+      actual_ca: body.actual_ca,
+      actual_quantity: body.actual_quantity,
+      no_purchase_reason: body.no_purchase_reason,
+      non_visit_reason: body.non_visit_reason,
+      note: body.note,
+      visit_date_actual: body.visit_date_actual
+    })
+
+    // Meilleur effort : si un feedback IA existe pour ce client/cette tournee, la saisie
+    // terrain (plus fiable que le rapprochement ERP automatique) met a jour l'achat reel.
+    try {
+      if (result.outcome?.execution_status === 'visited' && result.outcome.purchase_made !== null) {
+        await queryAsync(
+          `UPDATE ia_prediction_feedback
+           SET actual_purchase_flag = ?, actual_sale_amount = ?, actual_sale_qty = ?, actual_checked_at = CURRENT_TIMESTAMP
+           WHERE final_tournee_code = ? AND client_code = ?`,
+          [
+            result.outcome.purchase_made ? 1 : 0,
+            result.outcome.actual_ca,
+            result.outcome.actual_quantity,
+            req.params?.tourneeCode,
+            req.params?.clientCode
+          ]
+        )
+      }
+    } catch (feedbackError) {
+      console.warn('[DASHBOARD_SALES_LIFECYCLE] Mise a jour ia_prediction_feedback ignoree:', feedbackError.message)
+    }
+
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({ status: 'success', outcome: result.outcome, lifecycle: result.lifecycle, tour })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, "Impossible d'enregistrer le resultat de visite.")
+  }
+})
+
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+  try {
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
+    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await completeDashboardSalesTour(queryAsync, req.params?.tourneeCode, { force, commercialCode })
+
+    // Rattrapage best-effort : reconcilie automatiquement contre les ventes ERP les clients
+    // non saisis manuellement (le feedback existe si prediction_run_code etait renseigne).
+    try {
+      const tourForReconcile = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+      if (tourForReconcile?.date) {
+        await reconcilePredictionFeedbackActualSales({
+          feedbackDate: tourForReconcile.date,
+          onlyPending: true,
+          logPrefix: 'DASHBOARD_SALES_COMPLETE_RECONCILE'
+        })
+      }
+    } catch (reconcileError) {
+      console.warn('[DASHBOARD_SALES_LIFECYCLE] Reconciliation ventes ignoree:', reconcileError.message)
+    }
+
+    const tour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode)
+    return res.json({
+      status: 'success',
+      lifecycle: result.lifecycle,
+      pending_clients: result.pendingClients,
+      tour
+    })
+  } catch (error) {
+    return dashboardSalesLifecycleErrorResponse(res, error, 'Impossible de terminer la tournee vente.')
+  }
+})
+
+app.get('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/comparison', async (req, res) => {
+  try {
+    const normalizedCode = String(req.params?.tourneeCode || '').trim()
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    const outcomes = await loadDashboardSalesVisitOutcomes(queryAsync, normalizedCode)
+    if (!outcomes.length) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`
+      })
+    }
+    const comparison = buildDashboardSalesTourComparison(outcomes)
+    return res.json({ status: 'success', tournee_code: normalizedCode, ...comparison })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur comparaison prevision/reel dashboard vente:', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant le calcul de la comparaison prevision/reel.'
+    })
+  }
+})
+
+// Supprime (soft-delete) une tournee vente TERMINEE de la liste de consultation. Ne touche
+// jamais une tournee encore Planifiee/En cours (retrait volontaire uniquement, jamais un
+// nettoyage silencieux d'un plan actif).
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', requireManager, async (req, res) => {
+  try {
+    const normalizedCode = String(req.params?.tourneeCode || '').trim()
+    if (!normalizedCode) {
+      return res.status(400).json({ status: 'error', message: 'Le code de tournee est requis.' })
+    }
+    await ensureDashboardSalesLifecycleTables(queryAsync)
+    const lifecycle = await loadDashboardSalesTourLifecycle(queryAsync, normalizedCode)
+    // Absence de ligne de cycle de vie = tournee validee avant ce suivi (donc jamais
+    // "terminee" au sens de ce cycle) : on bloque par defaut, jamais uniquement quand un
+    // statut explicite PLANNED/IN_PROGRESS est trouve.
+    if (!lifecycle || lifecycle.status !== 'COMPLETED') {
+      return res.status(409).json({
+        status: 'error',
+        message: `La tournee ${normalizedCode} n'est pas terminee : seule une tournee terminee peut etre supprimee de la liste.`
+      })
+    }
+
+    const result = await queryAsync(
+      `UPDATE tournees SET deleted_at = CURRENT_TIMESTAMP
+       WHERE deleted_at IS NULL AND frequence = ? AND code = ?`,
+      [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE, normalizedCode]
+    )
+    if (!result?.affectedRows) {
+      return res.status(404).json({
+        status: 'error',
+        message: `Aucune tournee vente validee trouvee pour le code ${normalizedCode}.`
+      })
+    }
+
+    return res.json({ status: 'success', message: `Tournee ${normalizedCode} supprimee de la liste.` })
+  } catch (error) {
+    const statusCode = error.statusCode || 500
+    console.error('Erreur suppression tournee vente validee (dashboard):', error.message)
+    return res.status(statusCode).json({
+      status: 'error',
+      message: error.message || 'Erreur inattendue pendant la suppression de la tournee.'
+    })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Tournees vente validees UNIFIEES : une tournee validee depuis le dashboard OU
+// depuis le plan de tournee V2 est visible et pilotable via ces routes, avec un
+// champ `source_engine` ('dashboard' | 'plan_v2'). Aucune migration de tables :
+// la facade sales_tour_lifecycle_service lit les deux piles existantes.
+// ---------------------------------------------------------------------------
+const unifiedSalesTourDeps = () => ({
+  queryAsync,
+  fetchDashboardSalesValidatedTours,
+  fetchValidatedSalesTours,
+  fetchDashboardSalesValidatedTourDetail,
+  fetchValidatedSalesTourDetail,
+  startDashboardSalesTour,
+  markValidatedTourInProgress,
+  recordDashboardSalesVisitOutcome,
+  upsertSalesVisitFeedback,
+  completeDashboardSalesTour,
+  completeValidatedTour,
+  ensureDashboardSalesLifecycleTables,
+  loadDashboardSalesTourLifecycle,
+  loadDashboardSalesVisitOutcomes,
+  buildDashboardSalesTourComparison,
+  loadValidatedTourHeaderByCode,
+  loadSalesVisitFeedbackRecordsByTourneeCode,
+  buildValidatedTourComparison
+})
+
+function unifiedSalesTourError(res, error, fallbackMessage) {
+  const statusCode = error.statusCode || 500
+  console.error('[SALES_UNIFIED_TOURS]', error.message)
+  return res.status(statusCode).json({ status: 'error', message: error.message || fallbackMessage })
+}
+
+app.get('/api/tournees/sales/validated-tours', async (req, res) => {
+  try {
+    const tours = await unifiedSalesTours.listUnifiedSalesValidatedTours(unifiedSalesTourDeps(), {
+      date: req.query?.date,
+      commercialCode: req.query?.commercial_code,
+      tourneeCode: req.query?.tournee_code,
+      sourceEngine: req.query?.source_engine
+    })
+    return res.json({ status: 'success', tours })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la lecture des tournees vente validees.')
+  }
+})
+
+app.get('/api/tournees/sales/validated-tours/:tourneeCode', async (req, res) => {
+  try {
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la lecture du detail de la tournee vente validee.')
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
+  try {
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await unifiedSalesTours.startUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, commercialCode)
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Impossible de demarrer la tournee vente.')
+  }
+})
+
+app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
+  try {
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode).catch(() => null)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const result = await unifiedSalesTours.recordUnifiedSalesVisitOutcome(unifiedSalesTourDeps(), {
+      tourneeCode: req.params?.tourneeCode,
+      clientCode: req.params?.clientCode,
+      commercialCode: String(body.commercial_code || '').trim() || null,
+      execution_status: body.execution_status,
+      purchase_made: body.purchase_made,
+      actual_ca: body.actual_ca,
+      actual_quantity: body.actual_quantity,
+      no_purchase_reason: body.no_purchase_reason,
+      non_visit_reason: body.non_visit_reason,
+      note: body.note,
+      visit_date_actual: body.visit_date_actual
+    })
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, "Impossible d'enregistrer le resultat de visite.")
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+  try {
+    const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await unifiedSalesTours.completeUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, { force, commercialCode })
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Impossible de cloturer la tournee vente.')
+  }
+})
+
+app.get('/api/tournees/sales/validated-tours/:tourneeCode/comparison', async (req, res) => {
+  try {
+    const comparison = await unifiedSalesTours.getUnifiedSalesTourComparison(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...comparison })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant le calcul de la comparaison prevision/reel.')
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/delete', requireManager, async (req, res) => {
+  try {
+    const result = await unifiedSalesTours.deleteUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la suppression de la tournee.')
   }
 })
 
@@ -8660,7 +10216,8 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
                   reasonCounts: {
                     ...(planningContext.recoveryEligibilityDiagnostic.reasonCounts || {})
                   }
-                }
+                },
+                recovery_score: RECOVERY_SCORE_DESCRIPTOR
               }
             : {})
         },
@@ -8672,6 +10229,23 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
         ),
         capacity_precheck: capacityPrecheck,
         request_context: buildCoverageRequestContext(planningContext, false),
+        ...(planningContext?.planningMode === COVERAGE_PLANNING_MODE_RECOVERY
+          ? (() => {
+              const integrity = buildRecoveryPlanIntegrityReport({
+                blocks: [],
+                summary: {},
+                planningContext,
+                eligibilityDiagnostic: planningContext?.recoveryEligibilityDiagnostic || null
+              })
+              integrity.result_status = 'INFEASIBLE'
+              integrity.validatable = false
+              integrity.blocking_reasons = [
+                ...integrity.blocking_reasons,
+                { code: 'no_available_slot', message: 'Aucun creneau disponible pour planifier la tournee.' }
+              ]
+              return { plan_integrity: integrity, result_status: 'INFEASIBLE', plan_validatable: false }
+            })()
+          : {}),
         ...(recoveryCollectionTargetContext
           ? { collection_target_context: recoveryCollectionTargetContext }
           : {}),
@@ -8696,10 +10270,34 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
           optimizerResult?.functional_metadata?.collection_target_context || analysisResult?.collection_target_context || null
         )
       : null
+    // Validation d'integrite post-optimisation : max strict, min relaxe explicite, total
+    // collecte recalcule a partir des blocks finaux. Recouvrement uniquement.
+    const recoveryPlanIntegrity = planningContext?.planningMode === COVERAGE_PLANNING_MODE_RECOVERY
+      ? buildRecoveryPlanIntegrityReport({
+          blocks: decoratedBlocks,
+          summary: decoratedSummary,
+          planningContext,
+          eligibilityDiagnostic: planningContext?.recoveryEligibilityDiagnostic || null
+        })
+      : null
+    if (recoveryPlanIntegrity) {
+      decoratedSummary.expected_collection_total = recoveryPlanIntegrity.global_expected_collection_total
+      decoratedSummary.expected_collection_total_recomputed_from_final_blocks = true
+      decoratedSummary.plan_result_status = recoveryPlanIntegrity.result_status
+      decoratedSummary.plan_validatable = recoveryPlanIntegrity.validatable
+      decoratedSummary.min_status = recoveryPlanIntegrity.min_status
+    }
     return {
       ...optimizerResult,
       summary: decoratedSummary,
       blocks: decoratedBlocks,
+      ...(recoveryPlanIntegrity
+        ? {
+            plan_integrity: recoveryPlanIntegrity,
+            result_status: recoveryPlanIntegrity.result_status,
+            plan_validatable: recoveryPlanIntegrity.validatable
+          }
+        : {}),
       diagnostics: {
         ...optimizerDiagnostics,
         ...(planningContext?.recoveryEligibilityDiagnostic
@@ -8711,7 +10309,8 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
                 reasonCounts: {
                   ...(planningContext.recoveryEligibilityDiagnostic.reasonCounts || {})
                 }
-              }
+              },
+              recovery_score: RECOVERY_SCORE_DESCRIPTOR
             }
           : {})
       },
@@ -8904,7 +10503,7 @@ app.get('/api/tournees/next-best-visits/visit-feedback', async (req, res) => {
   }
 })
 
-app.post('/api/tournees/next-best-visits/validate', async (req, res) => {
+app.post('/api/tournees/next-best-visits/validate', requireManager, async (req, res) => {
   return handleNextBestVisitValidationRoute(req, res)
 })
 
@@ -8913,6 +10512,14 @@ app.put('/api/tournees/next-best-visits/visit-feedback/:plannedVisitId', async (
   const rawBody = req.body && typeof req.body === 'object' ? req.body : {}
 
   try {
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE visite planifiee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const [existing] = await fetchSalesVisitFeedbackRecords(queryAsync, { plannedVisitIds: [plannedVisitId] })
+      if (!isAuthorizedForCommercial(req.user, existing?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette visite ne vous appartient pas.' })
+      }
+    }
     const record = await upsertSalesVisitFeedback(queryAsync, rawBody, plannedVisitId, {
       updateOnly: true
     })
@@ -8978,7 +10585,7 @@ app.get('/api/tournees/next-best-visits/validated-tours/:tourneeCode', async (re
   }
 })
 
-app.post('/api/tournees/next-best-visits/validated-tours/:tourneeCode/complete', async (req, res) => {
+app.post('/api/tournees/next-best-visits/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
   try {
     const tour = await completeValidatedTour(queryAsync, req.params?.tourneeCode)
     return res.json({
@@ -9564,6 +11171,56 @@ function buildFutureSalesAiTransportFailureResponse() {
   }
 }
 
+// Classe un libelle de produit / sous-famille dans agro / chips / bur avec les memes
+// mots-cles que le rapprochement des ventes reelles (chemin "passe").
+function classifySalesProductCategory(productName) {
+  const upper = String(productName || '').toUpperCase()
+  if (upper.includes('CHIPS') || upper.includes('SNACK') || upper.includes('CHAMALLOW') || upper.includes('BISCUIT')) {
+    return 'chips'
+  }
+  if (upper.includes('BUR') || upper.includes('PAPIER')) {
+    return 'bur'
+  }
+  return 'agro'
+}
+
+// Repartit une quantite totale entre agro / chips / bur d'apres la composition REELLE du
+// panier predit (produits du client), et non un ratio fixe. Retombe sur 45/35/20 seulement
+// si le panier ne porte aucun produit exploitable.
+function splitPredictedBasketByCategory(produits = [], totalQuantity = 0) {
+  const total = Math.max(0, Math.round(Number(totalQuantity) || 0))
+  const list = Array.isArray(produits) ? produits : []
+  const weights = { agro: 0, chips: 0, bur: 0 }
+  let weightTotal = 0
+  for (const produit of list) {
+    const quantite = Math.max(0, Number(produit?.quantite) || 0)
+    if (quantite <= 0) continue
+    weights[classifySalesProductCategory(produit?.nom)] += quantite
+    weightTotal += quantite
+  }
+
+  let source = 'predicted_basket'
+  if (weightTotal <= 0) {
+    weights.agro = 0.45
+    weights.chips = 0.35
+    weights.bur = 0.20
+    weightTotal = 1
+    source = 'flat_default_ratio'
+  }
+
+  const agro = Math.floor(total * (weights.agro / weightTotal))
+  const chips = Math.floor(total * (weights.chips / weightTotal))
+  let bur = Math.floor(total * (weights.bur / weightTotal))
+  // Le reliquat d'arrondi va a la categorie dominante pour que la somme == total.
+  const remainder = total - (agro + chips + bur)
+  const split = { agro, chips, bur }
+  if (remainder > 0) {
+    const dominant = Object.entries(weights).sort((a, b) => b[1] - a[1])[0][0]
+    split[dominant] += remainder
+  }
+  return { ...split, category_split_source: source }
+}
+
 function normalizePredictionBasketProducts(rawDetails) {
   if (!rawDetails || typeof rawDetails !== 'object' || Array.isArray(rawDetails)) {
     return []
@@ -9684,6 +11341,46 @@ app.get('/api/tournees/plan', async (req, res) => {
   const isPast = requestDate < today
   const depotOrigin = await resolveDepotOrigin(route, commercial)
 
+  // Le commercial est la selection AUTORITAIRE. Route et Commercial sont deux filtres
+  // combines en ET : si la route demandee n'est pas la route REELLE (dominante) du
+  // commercial selectionne (ex. Route 1 + commercial2, qui est en realite sur Route 2 a
+  // 401 clients pres, la presence de 1 client isole sur Route 1 est du bruit, pas une
+  // vraie affectation), on ne renvoie plus une liste quasi-vide en accusant l'IA -> on
+  // abandonne le filtre route et on garde le commercial (source de verite), en le
+  // signalant dans la reponse (route_filter_dropped / requested_route / effective_route /
+  // dominant_route) pour que le front puisse realigner le select Route sur la vraie route
+  // du commercial. On compare a la route DOMINANTE (pas juste "existe-t-il 1 client"),
+  // pour ne pas se faire piloter par du bruit de donnees.
+  // Un commercial peut avoir de vrais clients sur PLUSIEURS routes (pas juste du bruit) :
+  // imposer route ET commercial en meme temps exclut alors une partie reelle de son
+  // portefeuille quelle que soit la route choisie. Des qu'un commercial est selectionne,
+  // Route devient donc purement informatif : on montre TOUS ses clients actifs, quelle que
+  // soit leur route. Route ne filtre reellement que quand AUCUN commercial n'est choisi
+  // (parcours par route, tous commerciaux confondus).
+  let effectiveRoute = route
+  let routeFilterDropped = false
+  let dominantRoute = null
+  if (route && commercial) {
+    const routeCountRows = await queryAsync(
+      `SELECT routing_code AS route, COUNT(*) AS c
+       FROM clients
+       WHERE deleted_at IS NULL AND isactif = '1' AND user_code = ?
+         AND routing_code IS NOT NULL AND routing_code <> ''
+       GROUP BY routing_code
+       ORDER BY c DESC`,
+      [commercial]
+    )
+    dominantRoute = resolveDominantRoute(routeCountRows)
+    routeFilterDropped = true
+    effectiveRoute = null
+  }
+  const routeFilterMeta = {
+    requested_route: route || null,
+    effective_route: effectiveRoute || null,
+    dominant_route: dominantRoute,
+    route_filter_dropped: routeFilterDropped
+  }
+
   let sqlClients = `
     SELECT
       c.id AS client_id,
@@ -9701,7 +11398,7 @@ app.get('/api/tournees/plan', async (req, res) => {
     WHERE c.deleted_at IS NULL AND c.isactif = '1'
   `
   const params = [dateReference]
-  if (route) { sqlClients += ' AND c.routing_code = ?'; params.push(route) }
+  if (effectiveRoute) { sqlClients += ' AND c.routing_code = ?'; params.push(effectiveRoute) }
   if (commercial) { sqlClients += ' AND c.user_code = ?'; params.push(commercial) }
 
   queryDb(sqlClients, params, async (err, clients) => {
@@ -9716,12 +11413,23 @@ app.get('/api/tournees/plan', async (req, res) => {
 
     if (modeTournee === 'recouvrement') {
       try {
+        let recoveryOutcomeAdjustments = null
+        try {
+          recoveryOutcomeAdjustments = await loadRecoveryOutcomeAdjustments(queryAsync, {
+            clientCodes: clients.map(clientRow => clientRow.nbr_client ?? clientRow.client_code).filter(Boolean),
+            referenceDate: dateReference
+          })
+        } catch (adjustmentError) {
+          recoveryOutcomeAdjustments = null
+        }
+
         const recoveryProfiles = await loadRecoveryProfiles({
           clientIds: clients.map(clientRow => clientRow.client_id),
           referenceDate: dateReference,
           connection: null,
           queryRows: buildCoverageRecoveryQueryRows(queryAsync),
           clientRows: clients,
+          outcomeAdjustmentsByClientCode: recoveryOutcomeAdjustments,
           logger: console
         })
 
@@ -9734,11 +11442,16 @@ app.get('/api/tournees/plan', async (req, res) => {
 
         tourneesFormattees = recoveryBuild.rows
 
-        const recoverySelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre)
+        // En recouvrement, le "seuil" saisi est un seuil d'ENCOURS (dette cumulee), pas un
+        // objectif de collecte : on cumule donc encours_credit.
+        const recoverySelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre, { accrualField: 'encours_credit' })
         tourneesFormattees = recoverySelection.selected
         return envoyerReponse(res, tourneesFormattees, dateReference, 0, 0, 0, depotOrigin, {
           mode: modeTournee,
+          ...routeFilterMeta,
           recovery_filter_mode: recoveryBuild.recoveryFilterMode,
+          recovery_strict_count: recoveryBuild.strict_count,
+          recovery_relaxed_count: recoveryBuild.relaxed_count,
           suggestions_ajout: recoverySelection.suggestions
         })
       } catch (errRecouvrement) {
@@ -9746,12 +11459,37 @@ app.get('/api/tournees/plan', async (req, res) => {
       }
     }
 
+    // Filtre de cadence : ne s'applique qu'a la branche FUTURE (prediction), jamais a la
+    // branche PASSEE (constat de ventes reelles deja survenues -- restreindre par cadence
+    // y masquerait des ventes reelles de clients "pas prevus dus").
+    const dueClients = !isPast
+      ? await filterClientsByCadenceDueStatus({
+        clients,
+        targetDateIso: datePrediction,
+        sourceContext: 'tournees_plan_future'
+      })
+      : clients
+
     if (isPast) {
       let aiPredictions = {}
       let predictionRunCode = null
       try {
+        // Cadre la prediction Python sur le portefeuille REELEMENT demande (route/commercial
+        // deja appliques cote SQL) au lieu de laisser l IA classer toute l entreprise et ne
+        // renvoyer que son top global : un commercial dont les clients ont des scores modestes
+        // face au reste de l'entreprise n'est plus efface (cf note dans api_ia.py).
+        const scopedClientCodes = (Array.isArray(clients) ? clients : [])
+          .map(row => String(row?.nbr_client || '').trim())
+          .filter(Boolean)
         const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          { date: datePrediction },
+          {
+            date: datePrediction,
+            client_codes: scopedClientCodes,
+            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
+            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
+            // ce que l'utilisateur a demande.
+            ...(topClients ? { max_clients: topClients } : {})
+          },
           {
             sourceContext: 'tournees_plan_past',
             sourceMode: modeTournee,
@@ -9868,7 +11606,13 @@ app.get('/api/tournees/plan', async (req, res) => {
           const habitScore = iaData ? (iaData.habit_score || 0) : 0
           const recencyScore = iaData ? (iaData.recency_score || 0) : 0
           const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-          const finalScore = computePriorityScore(chiffrePred, maxPredPast, probAchat, habitScore, recencyScore, distanceKm, maxDistance)
+          const finalScore = computeSalesVisitScore({
+            predicted_ca: chiffrePred,
+            purchase_probability: probAchat,
+            habit_score: habitScore,
+            recency_score: recencyScore,
+            distance_km: distanceKm
+          }, { objectiveMode: 'dashboard_today' }).score
 
           let produitsAAfficher = produitsReels
           if (iaData) {
@@ -9908,6 +11652,7 @@ app.get('/api/tournees/plan', async (req, res) => {
 
         envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
           mode: modeTournee,
+          ...routeFilterMeta,
           suggestions_ajout: pastSelection.suggestions,
           prediction_run_code: predictionRunCode
         })
@@ -9916,8 +11661,20 @@ app.get('/api/tournees/plan', async (req, res) => {
       let aiPredictions = {}
       let predictionRunCode = null
       try {
+        // Meme cadrage que la branche passee (voir note dans api_ia.py) + filtre de cadence
+        // dueClients calcule au-dessus : on ne demande a l'IA que les clients reellement dus.
+        const scopedClientCodes = (Array.isArray(dueClients) ? dueClients : [])
+          .map(row => String(row?.nbr_client || '').trim())
+          .filter(Boolean)
         const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          { date: datePrediction },
+          {
+            date: datePrediction,
+            client_codes: scopedClientCodes,
+            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
+            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
+            // ce que l'utilisateur a demande.
+            ...(topClients ? { max_clients: topClients } : {})
+          },
           {
             sourceContext: 'tournees_plan_future',
             sourceMode: modeTournee,
@@ -9960,7 +11717,7 @@ app.get('/api/tournees/plan', async (req, res) => {
         return Math.max(max, iaData ? (iaData.chiffre || 0) : 0)
       }, 0)
 
-      const tousLesClients = clients.map(c => {
+      const tousLesClients = dueClients.map(c => {
         const clientCodeStr = String(c.nbr_client || '').trim()
         const iaData = aiPredictions[clientCodeStr]
         const predictionBasket = buildSalesPredictionBasket(iaData)
@@ -9972,29 +11729,34 @@ app.get('/api/tournees/plan', async (req, res) => {
         const vnPreditIA = iaData ? iaData.chiffre : 0
         const caIfBuyIA = iaData ? (iaData.ca_if_buy || 0) : 0
         const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-        const scoreIA = iaData ? computePriorityScore(vnPreditIA, maxPredFuture, probAchat, habitScore, recencyScore, distanceKm, maxDistance) : 0
-        const hasValidPredictionBasket = iaData ? predictionBasket.totalQuantity > 0 : false
+        // Score VENTE unifie (meme fonction que le plan de tournee V2), mode
+        // "dashboard_today" = strictement les 2 composantes de l'ancien score.
+        const scoreIA = iaData
+          ? computeSalesVisitScore({
+            predicted_ca: vnPreditIA,
+            purchase_probability: probAchat,
+            habit_score: habitScore,
+            recency_score: recencyScore,
+            distance_km: distanceKm
+          }, { objectiveMode: 'dashboard_today' }).score
+          : 0
+        // La viabilite se juge sur le signal de prediction (proba/CA), PAS sur la capacite a
+        // repartir une quantite en unites entieres par produit : un client avec une vraie
+        // proba/CA predite mais dont la quantite arrondit a 0 (ou sans preference produit
+        // connue) reste un client viable a visiter, juste sans panier detaille (cf
+        // basket_allocation_status cote Python). Avant, il disparaissait entierement du
+        // dashboard alors que le plan de tournee V2 le montrait.
         const isViable = iaData
-          ? (hasValidPredictionBasket && (probAchat >= 8 || vnPreditIA >= 8 || caIfBuyIA >= 35 || qteRecoIA >= 1))
+          ? (probAchat >= 8 || vnPreditIA >= 8 || caIfBuyIA >= 35 || qteRecoIA >= 1)
           : false
 
-        let produits = predictionBasket.produits
-        let clientAgro = 0
-        let clientChips = 0
-        let clientBur = 0
-
-        if (iaData && hasValidPredictionBasket) {
-          clientAgro = Math.floor(qteRecoIA * 0.45)
-          clientChips = Math.floor(qteRecoIA * 0.35)
-          clientBur = Math.floor(qteRecoIA * 0.20)
-          const sommeDetails = clientAgro + clientChips + clientBur
-          if (sommeDetails < qteRecoIA) clientAgro += (qteRecoIA - sommeDetails)
-          else if (sommeDetails > qteRecoIA && clientAgro > 0) clientAgro -= (sommeDetails - qteRecoIA)
-        } else {
-          clientAgro = Math.floor(qteRecoIA * 0.45)
-          clientChips = Math.floor(qteRecoIA * 0.35)
-          clientBur = Math.floor(qteRecoIA * 0.20)
-        }
+        const produits = predictionBasket.produits
+        // Repartition agro/chips/bur d'apres la composition reelle du panier predit
+        // (plus un ratio fixe 45/35/20).
+        const categorySplit = splitPredictedBasketByCategory(produits, qteRecoIA)
+        const clientAgro = categorySplit.agro
+        const clientChips = categorySplit.chips
+        const clientBur = categorySplit.bur
 
         return {
           client_id: c.client_id,
@@ -10005,6 +11767,7 @@ app.get('/api/tournees/plan', async (req, res) => {
           score_ia: scoreIA,
           qte_reco: qteRecoIA,
           details: { agro: clientAgro, chips: clientChips, bur: clientBur },
+          category_split_source: categorySplit.category_split_source,
           produits,
           prob_achat: probAchat,
           ca_if_buy: caIfBuyIA,
@@ -10022,7 +11785,7 @@ app.get('/api/tournees/plan', async (req, res) => {
           is_viable: isViable,
           canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
         }
-      }).filter(t => t.chiffre_brut > 0 && t.qte_reco > 0 && t.is_viable)
+      }).filter(t => t.chiffre_brut > 0 && t.is_viable)
 
       tourneesFormattees = tousLesClients
         .sort((a, b) => b.score_ia - a.score_ia)
@@ -10044,6 +11807,13 @@ app.get('/api/tournees/plan', async (req, res) => {
 
       envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
         mode: modeTournee,
+        ...routeFilterMeta,
+        // Le dashboard ne montre que les clients dus a cette date (meme cadence que le plan
+        // de tournee) : ces compteurs expliquent l'ecart avec le nombre total de clients du
+        // portefeuille (route+commercial) si besoin de diagnostiquer.
+        cadence_filter_applied: true,
+        cadence_candidates_count: Array.isArray(clients) ? clients.length : 0,
+        cadence_due_clients_count: Array.isArray(dueClients) ? dueClients.length : 0,
         suggestions_ajout: futureSelection.suggestions,
         prediction_run_code: predictionRunCode
       })
@@ -10141,6 +11911,14 @@ module.exports = {
     buildSalesPredictionBasket,
     normalizeLoggedSalesPredictionEntry,
     normalizeLoggedSalesPredictions,
+    computePriorityScore,
+    resolveDominantRoute,
+    resolveSalesCadenceDueStatus,
+    filterClientsByCadenceDueStatus,
+    SALES_SCORE_WEIGHTS,
+    SALES_EXPECTED_CA_THRESHOLDS,
+    classifySalesProductCategory,
+    splitPredictedBasketByCategory,
     withTransaction,
     isV2ValidationLabEnabled,
     registerNextBestVisitValidationLabRoutes,
@@ -10148,6 +11926,23 @@ module.exports = {
     validateAndResolveValidatedTourneeStops,
     fetchValidatedSalesTours,
     fetchValidatedSalesTourDetail,
+    fetchValidatedRecoveryTours,
+    fetchValidatedRecoveryTourDetail,
+    buildValidatedRecoverySnapshot,
+    persistValidatedRecoverySnapshot,
+    ensureRecoveryLifecycleTables,
+    loadRecoveryTourLifecycle,
+    loadRecoveryVisitOutcomes,
+    startRecoveryTour,
+    completeRecoveryTour,
+    removeRecoveryTourClient,
+    recordRecoveryVisitOutcome,
+    loadRecoveryOutcomeAdjustments,
+    seedRecoveryVisitOutcomes,
+    ensureRecoveryTourLifecycleRow,
+    buildRecoveryPlanIntegrityReport,
+    assertRecoveryTourValidationAllowed,
+    RECOVERY_VALIDATED_TOUR_FREQUENCE,
     replaceOrCreateValidatedTourHeader,
     loadValidatedTourHeaderByCode,
     loadValidatedTourHeaderByBusinessKey,

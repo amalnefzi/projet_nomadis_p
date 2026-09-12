@@ -2,6 +2,9 @@
   "name": "optimisation_tournee_api",
   "version": "1.0.0",
   "main": "index.js",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "start": "node server.js",
     "pm2:start": "pm2 start ecosystem.config.cjs",
@@ -10,14 +13,21 @@
     "pm2:status": "pm2 status",
     "pm2:logs": "pm2 logs",
     "healthcheck": "node -e \"fetch('http://127.0.0.1:'+(process.env.PORT||5000)+'/health').then(r=>{if(!r.ok)process.exit(1);return r.json()}).then(j=>console.log(j)).catch(()=>process.exit(1))\"",
-    "test": "pytest tests/test_coverage_optimizer.py && node --test tests/coverage_capacity_policy.test.cjs tests/client_identity_resolution.test.cjs",
+    "test": "npm run test:python && npm run test:node",
+    "test:node": "cross-env SERVER_TOOLS_MODE=1 NODE_ENV=test DISABLE_AUTH_FOR_TESTS=1 node scripts/run_node_tests.cjs",
+    "test:node:ci": "cross-env SERVER_TOOLS_MODE=1 NODE_ENV=test DISABLE_AUTH_FOR_TESTS=1 COVERAGE_PURCHASE_CACHE_ENABLED=true COVERAGE_HISTORY_DISK_CACHE_ENABLED=true node scripts/run_node_tests.cjs --ci",
+    "test:python": "pytest tests --deselect tests/test_nomadis_feature_engineering.py::NomadisFeatureEngineeringParityTest::test_canonical_builder_matches_historical_csv_sample",
     "test:coverage-capacity": "node --test tests/coverage_capacity_policy.test.cjs",
     "test:coverage-optimizer": "pytest tests/test_coverage_optimizer.py",
     "test:client-identity": "node --test tests/client_identity_resolution.test.cjs",
     "coverage-history-cache:stats": "node scripts/coverage_cache_cli.cjs history stats",
     "coverage-history-cache:clear": "node scripts/coverage_cache_cli.cjs history clear",
     "coverage-purchase-cache:stats": "node scripts/coverage_cache_cli.cjs purchase stats",
-    "coverage-purchase-cache:clear": "node scripts/coverage_cache_cli.cjs purchase clear"
+    "coverage-purchase-cache:clear": "node scripts/coverage_cache_cli.cjs purchase clear",
+    "recovery:reconcile-debt": "node scripts/recovery_debt_reconciliation.cjs",
+    "recovery:backtest-estimate": "node scripts/recovery_estimate_backtest.cjs",
+    "sales:backtest-predictions": "node scripts/sales_prediction_backtest.cjs",
+    "sales:backtest": "node scripts/sales_backtest.cjs"
   },
   "keywords": [],
   "author": "",
@@ -25,14 +35,17 @@
   "description": "",
   "dependencies": {
     "axios": "^1.13.6",
+    "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
     "csv-parser": "^3.2.0",
     "dotenv": "^17.3.1",
     "express": "^5.2.1",
+    "jsonwebtoken": "^9.0.3",
     "mysql2": "^3.18.1",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {
+    "cross-env": "^10.1.0",
     "pm2": "^5.4.3"
   }
 }
