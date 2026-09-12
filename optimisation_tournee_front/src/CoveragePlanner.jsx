@@ -1066,17 +1066,36 @@ export default function CoveragePlanner() {
 
   return (
     <div style={{ display: 'grid', gap: 20 }}>
+      <div className="nomadis-segmented">
+        <button
+          type="button"
+          className={!showValidatedTours ? 'active' : ''}
+          onClick={() => setShowValidatedTours(false)}
+        >
+          Plan
+        </button>
+        <button
+          type="button"
+          className={showValidatedTours ? 'active' : ''}
+          onClick={() => setShowValidatedTours(true)}
+        >
+          Consulter les tournees validees
+        </button>
+      </div>
+
+      <div style={{ display: showValidatedTours ? 'none' : 'grid', gap: 20 }}>
       <section
         style={{
           background: '#ffffff',
-          border: '1px solid #d7e0ea',
-          borderRadius: 20,
+          border: '1px solid #eef0f4',
+          boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+          borderRadius: 16,
           padding: 24
         }}
       >
         <div style={{ marginBottom: 18 }}>
-          <h2 style={{ margin: 0, fontSize: 24, color: '#16324f' }}>Plan de Recouvrement</h2>
-          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6 }}>
+          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: '-0.01em', color: '#1e1b2e' }}>Plan de Recouvrement</h2>
+          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6, fontSize: 14 }}>
             La frequence de visite reste fixe a {DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS} jours. Les clients actifs sont charges automatiquement selon les commerciaux utilises, sans liste technique ni selection manuelle massive.
           </p>
         </div>
@@ -1089,62 +1108,62 @@ export default function CoveragePlanner() {
           }}
         >
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Date de debut</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Date de debut</span>
             <input
               type="date"
+              className="nomadis-filter-input"
               value={filters.start_date}
               onChange={event => setFilters(current => ({ ...current, start_date: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Periode (jours)</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Periode (jours)</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="1"
               max="60"
               value={filters.period_days}
               onChange={event => setFilters(current => ({ ...current, period_days: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Objectif de collecte sur la periode (DT)</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Objectif de collecte sur la periode (DT)</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               step="0.01"
               value={filters.target_collection_amount}
               placeholder="Optionnel"
               onChange={event => setFilters(current => ({ ...current, target_collection_amount: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Clients min / commercial / jour</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients min / commercial / jour</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               max="250"
               value={filters.min_clients}
               onChange={event => setFilters(current => ({ ...current, min_clients: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, color: '#516579' }}>Clients max / commercial / jour</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients max / commercial / jour</span>
             <input
               type="number"
+              className="nomadis-filter-input"
               min="0"
               max="250"
               value={filters.max_clients}
               placeholder="Auto si vide"
               onChange={event => setFilters(current => ({ ...current, max_clients: event.target.value }))}
-              style={{ border: '1px solid #c8d4df', borderRadius: 12, padding: '12px 14px' }}
             />
           </label>
 
@@ -1208,11 +1227,13 @@ export default function CoveragePlanner() {
             disabled={loading}
             style={{
               border: 'none',
-              borderRadius: 14,
-              padding: '14px 18px',
-              background: loading ? '#93c5fd' : '#2563eb',
+              borderRadius: 10,
+              padding: '13px 22px',
+              background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)',
               color: '#ffffff',
               fontWeight: 700,
+              fontSize: 14,
+              boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)',
               cursor: loading ? 'wait' : 'pointer'
             }}
           >
@@ -1760,36 +1781,21 @@ export default function CoveragePlanner() {
           </div>
         </section>
       ) : null}
+      </div>
 
-      <section
-        style={{
-          background: '#ffffff',
-          border: '1px solid #d7e0ea',
-          borderRadius: 20,
-          padding: 24
-        }}
-      >
-        <button
-          type="button"
-          onClick={() => setShowValidatedTours(current => !current)}
+      {showValidatedTours ? (
+        <section
           style={{
-            background: 'none',
-            border: 'none',
-            padding: 0,
-            cursor: 'pointer',
-            fontSize: 18,
-            fontWeight: 700,
-            color: '#16324f'
+            background: '#ffffff',
+            border: '1px solid #eef0f4',
+            boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)',
+            borderRadius: 16,
+            padding: 24
           }}
         >
-          {showValidatedTours ? '▾' : '▸'} Consulter une tournee de recouvrement validee
-        </button>
-        {showValidatedTours ? (
-          <div style={{ marginTop: 16 }}>
-            <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
-          </div>
-        ) : null}
-      </section>
+          <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+        </section>
+      ) : null}
     </div>
   )
 }

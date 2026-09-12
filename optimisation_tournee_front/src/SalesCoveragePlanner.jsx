@@ -553,20 +553,18 @@ export default function SalesCoveragePlanner() {
 
   return (
     <div className="sales-coverage-shell">
-      <div className="sales-coverage-form-actions" style={{ marginBottom: '20px' }}>
+      <div className="nomadis-segmented" style={{ marginBottom: '20px' }}>
         <button
           type="button"
-          className="sales-coverage-submit"
+          className={viewMode === 'generate' ? 'active' : ''}
           onClick={() => setViewMode('generate')}
-          disabled={viewMode === 'generate'}
         >
           Generer un plan
         </button>
         <button
           type="button"
-          className="sales-coverage-retry-button"
+          className={viewMode === 'validated' ? 'active' : ''}
           onClick={() => setViewMode('validated')}
-          disabled={viewMode === 'validated'}
         >
           Consulter les tournees validees
         </button>

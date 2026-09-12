@@ -18,12 +18,13 @@
 }
 
 .login-page {
+  position: relative;
   min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
   font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  background-color: #0b0c1c;
+  background-color: var(--clediss-navy-deep);
   background-image:
     radial-gradient(circle at 20% 30%, rgba(124, 58, 237, 0.45), transparent 42%),
     radial-gradient(circle at 80% 20%, rgba(214, 36, 159, 0.35), transparent 45%),
@@ -54,7 +55,7 @@
   width: 92px;
   height: 92px;
   border-radius: 50%;
-  background: conic-gradient(from 0deg, #7c3aed, #d6249f, #f59e0b, #7c3aed);
+  background: conic-gradient(from 0deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange), var(--clediss-purple));
   animation: loginRingSpin 6s linear infinite;
 }
 
@@ -62,7 +63,7 @@
   font-weight: 800;
   font-size: 19px;
   letter-spacing: 0.06em;
-  color: #1e1b2e;
+  color: var(--clediss-text-dark);
 }
 
 .login-brand-tagline {
@@ -74,7 +75,7 @@
   margin: 0 0 26px;
   font-size: 25px;
   font-weight: 700;
-  color: #1e1b2e;
+  color: var(--clediss-text-dark);
   text-align: center;
 }
 
@@ -123,7 +124,7 @@
   font-weight: 700;
   font-size: 16px;
   cursor: pointer;
-  background: linear-gradient(90deg, #7c3aed, #d6249f, #f59e0b, #d6249f, #7c3aed);
+  background: linear-gradient(90deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange), var(--clediss-magenta), var(--clediss-purple));
   background-size: 250% auto;
   background-position: 0% center;
   transition: transform 0.05s;
@@ -140,6 +141,17 @@
 .login-submit:disabled {
   opacity: 0.65;
   cursor: not-allowed;
+}
+
+.login-footer {
+  position: absolute;
+  bottom: 22px;
+  left: 0;
+  right: 0;
+  text-align: center;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.55);
+  letter-spacing: 0.02em;
 }
 
 @media (prefers-reduced-motion: reduce) {

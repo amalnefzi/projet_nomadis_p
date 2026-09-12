@@ -62,6 +62,10 @@ export default function Login() {
           {loading ? 'Connexion...' : 'Se connecter'}
         </button>
       </form>
+
+      <div className="login-footer">
+        © {new Date().getFullYear()} Clediss Solutions. Tous droits reserves. — Nomadis v0.1
+      </div>
     </div>
   )
 }

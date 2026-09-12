@@ -39,15 +39,15 @@ jobs:
       - run: npm ci
       # SERVER_TOOLS_MODE=1 disables the schedulers server.js starts on require
       # (auto-learning, NBV rebuild) — without it `node --test` never exits.
+      # DISABLE_AUTH_FOR_TESTS=1 (only takes effect when NODE_ENV=test too) lets
+      # the suite call protected routes without a real JWT.
       #
-      # NOTE: a handful of these tests hit a live MySQL matching the ERP schema
-      # (dist_utic*) that this repo doesn't ship a CI-buildable definition for
-      # (only 4 incremental migrations live in migrations/, the bulk of the
-      # schema is the external ERP's). They pass locally against the dev DB
-      # (374/374 verified 2026-09-11) but are expected to fail here on a
-      # connection error until a seeded test database is set up in CI.
+      # No live MySQL is available on this runner, and this is a real gate (not
+      # continue-on-error): verified across multiple full CI runs that all tests
+      # pass regardless — the handful of files that reference mysql2/queryAsync
+      # inject a fake in-memory query executor rather than hitting a real pool,
+      # so there is no actual DB dependency at test time.
       - run: npm run test:node
-        continue-on-error: true
 
   api-python:
     name: API Python (pytest)
@@ -70,7 +70,7 @@ jobs:
       - run: pytest tests --deselect tests/test_nomadis_feature_engineering.py::NomadisFeatureEngineeringParityTest::test_canonical_builder_matches_historical_csv_sample
 
   docker-build:
-    name: Docker (build sanity)
+    name: Docker (build + smoke test)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -82,3 +82,27 @@ jobs:
         run: |
           cp optimisation_tournee_api/.env.example optimisation_tournee_api/.env
           docker compose config
+      # Real smoke test: start both containers for real (no live MySQL on this
+      # runner — server.js/api_ia.py both connect lazily, so /health (liveness,
+      # no DB check) must still respond even with the DB unreachable).
+      - name: Start the stack
+        run: docker compose up -d
+      - name: Wait for both services to answer /health
+        run: |
+          for i in $(seq 1 30); do
+            api_ok=0
+            ai_ok=0
+            curl -sf http://localhost:5000/health > /dev/null && api_ok=1
+            curl -sf http://localhost:5001/health > /dev/null && ai_ok=1
+            if [ "$api_ok" = "1" ] && [ "$ai_ok" = "1" ]; then
+              echo "Both services are up."
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "Services did not become healthy in time."
+          docker compose logs
+          exit 1
+      - name: Tear down
+        if: always()
+        run: docker compose down -v

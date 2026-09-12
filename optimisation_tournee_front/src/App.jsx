@@ -760,40 +760,67 @@ function App() {
   }
 
   return (
-    <div style={{ padding: '20px 40px', fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-        <span style={{ color: '#64748b', fontWeight: 600 }}>
-          {auth.isManager ? 'Responsable' : 'Commercial'} {auth.code ? `(${auth.code})` : ''}
-        </span>
-        <button
-          type="button"
-          onClick={auth.logout}
-          style={{ padding: '6px 14px', borderRadius: '999px', border: '1px solid #cbd5e1', backgroundColor: 'white', cursor: 'pointer' }}
-        >
-          Se deconnecter
-        </button>
-      </div>
-      <div style={{ display: 'flex', gap: '12px', marginBottom: '24px', flexWrap: 'wrap' }}>
-        {plannerModules.map(module => (
-          <button
-            key={module.id}
-            onClick={() => setActiveModule(module.id)}
-            style={{
-              padding: '11px 18px',
+    <div style={{ fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
+      <div style={{
+        position: 'sticky',
+        top: 0,
+        zIndex: 20,
+        backgroundColor: 'rgba(255, 255, 255, 0.85)',
+        backdropFilter: 'blur(10px)',
+        WebkitBackdropFilter: 'blur(10px)',
+        borderBottom: '1px solid #e7e9f0',
+        boxShadow: '0 1px 0 rgba(16, 24, 40, 0.04)'
+      }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 40px' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <img src="/clediss-logo.jpg" alt="" style={{ width: '44px', height: '44px', borderRadius: '11px' }} />
+            <span style={{ fontWeight: 800, fontSize: '22px', letterSpacing: '0.03em', color: '#1e1b2e' }}>NOMADIS</span>
+          </div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
+            <span style={{
+              padding: '6px 14px',
               borderRadius: '999px',
-              border: activeModule === module.id ? 'none' : '1px solid #cbd5e1',
-              backgroundColor: activeModule === module.id
-                ? (module.id === 'dashboard' ? '#1a2b4c' : module.id === 'recovery' ? '#1c6dd0' : '#0f766e')
-                : 'white',
-              color: activeModule === module.id ? 'white' : '#334155',
-              fontWeight: '700'
-            }}
-          >
-            {module.label}
-          </button>
-        ))}
+              fontSize: '13px',
+              fontWeight: 700,
+              letterSpacing: '0.02em',
+              color: 'var(--clediss-purple)',
+              backgroundColor: 'rgba(124, 58, 237, 0.1)'
+            }}>
+              {auth.isManager ? 'RESPONSABLE' : 'COMMERCIAL'} {auth.code ? `· ${auth.code}` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={auth.logout}
+              style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: 'transparent', color: '#64748b', fontWeight: '600', fontSize: '14px', cursor: 'pointer' }}
+            >
+              Se deconnecter
+            </button>
+          </div>
+        </div>
+        <div style={{ display: 'flex', gap: '30px', padding: '0 40px', flexWrap: 'wrap' }}>
+          {plannerModules.map(module => (
+            <button
+              key={module.id}
+              onClick={() => setActiveModule(module.id)}
+              style={{
+                padding: '13px 2px',
+                background: 'none',
+                border: 'none',
+                borderBottom: activeModule === module.id ? '2.5px solid var(--clediss-purple)' : '2.5px solid transparent',
+                color: activeModule === module.id ? 'var(--clediss-purple)' : '#64748b',
+                fontWeight: activeModule === module.id ? '700' : '500',
+                fontSize: '15px',
+                cursor: 'pointer',
+                transition: 'color 0.15s, border-color 0.15s'
+              }}
+            >
+              {module.label}
+            </button>
+          ))}
+        </div>
       </div>
 
+      <div style={{ padding: '28px 40px' }}>
       <div style={{ display: activeModule === 'recovery' ? 'block' : 'none' }}>
         <CoveragePlanner api={API_URL} />
       </div>
@@ -808,28 +835,18 @@ function App() {
 
       <div style={{ display: activeModule === 'dashboard' ? 'block' : 'none' }}>
       {filtres.mode_tournee === 'vente' || filtres.mode_tournee === 'recouvrement' ? (
-        <div style={{ display: 'flex', gap: '12px', marginBottom: '16px' }}>
+        <div className="nomadis-segmented" style={{ marginBottom: '20px' }}>
           <button
             type="button"
+            className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'active' : ''}
             onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('plan') : setDashboardRecouvrementView('plan'))}
-            style={{
-              padding: '9px 16px', borderRadius: '999px', fontWeight: '700', cursor: 'pointer',
-              border: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'none' : '1px solid #cbd5e1',
-              backgroundColor: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? '#1a2b4c' : 'white',
-              color: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'white' : '#334155'
-            }}
           >
             Plan
           </button>
           <button
             type="button"
+            className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'active' : ''}
             onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('consultation') : setDashboardRecouvrementView('consultation'))}
-            style={{
-              padding: '9px 16px', borderRadius: '999px', fontWeight: '700', cursor: 'pointer',
-              border: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'none' : '1px solid #cbd5e1',
-              backgroundColor: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? '#1a2b4c' : 'white',
-              color: (filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'white' : '#334155'
-            }}
           >
             Consulter les tournees validees
           </button>
@@ -841,35 +858,6 @@ function App() {
           (filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation')
         ) ? 'none' : 'block'
       }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '30px' }}>
-        <div>
-          <h1 style={{ margin: 0, color: '#1a2b4c', fontSize: '28px' }}>Dashboard Optimisation - IA Nomadis</h1>
-          <p style={{ margin: '5px 0 0 0', color: '#6c757d' }}>Systeme intelligent de repartition et de chargement</p>
-          <p style={{ margin: '6px 0 0 0', color: '#20c997', fontSize: '12px', fontWeight: '600' }}>Mise a jour automatique quotidienne activee</p>
-        </div>
-
-        <button
-          onClick={entrainerIA}
-          disabled={isTraining || !auth.isManager}
-          title={auth.isManager ? undefined : 'Reserve au responsable.'}
-          style={{
-            padding: '10px 20px',
-            backgroundColor: isTraining ? '#fd7e14' : '#20c997',
-            color: 'white',
-            border: 'none',
-            borderRadius: '8px',
-            cursor: isTraining || !auth.isManager ? 'not-allowed' : 'pointer',
-            fontWeight: 'bold',
-            fontSize: '14px',
-            boxShadow: '0 4px 6px rgba(0,0,0,0.1)',
-            transition: '0.3s',
-            opacity: auth.isManager ? 1 : 0.5
-          }}
-        >
-          {isTraining ? 'Reentrainement manuel en cours...' : 'Forcer un reentrainement IA'}
-        </button>
-      </div>
-
       {routeAutoAligned && (
         <div style={{ backgroundColor: '#eef6ff', border: '1px solid #bcdcff', color: '#0958a5', borderRadius: '8px', padding: '10px 14px', marginBottom: '14px', fontSize: '13px' }}>
           Un commercial peut avoir des clients sur plusieurs routes : la route sert d'information,
@@ -878,30 +866,66 @@ function App() {
         </div>
       )}
 
-      <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)', marginBottom: '30px', flexWrap: 'wrap' }}>
+      <div style={{ backgroundColor: 'white', padding: '24px', borderRadius: '16px', border: '1px solid #eef0f4', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)', marginBottom: '30px' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '18px' }}>
+          <div>
+            <h2 style={{ margin: 0, color: '#1e1b2e', fontSize: '22px', fontWeight: 800, letterSpacing: '-0.01em' }}>Dashboard Optimisation - IA Nomadis</h2>
+            <p style={{ margin: '6px 0 0 0', color: '#6c757d', fontSize: '14px' }}>Systeme intelligent de repartition et de chargement</p>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '8px' }}>
+              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#22c55e', display: 'inline-block' }} />
+              <span style={{ color: '#4b5563', fontSize: '12px', fontWeight: '600' }}>Mise a jour automatique quotidienne activee</span>
+            </div>
+          </div>
+
+          <button
+            onClick={entrainerIA}
+            disabled={isTraining || !auth.isManager}
+            title={auth.isManager ? undefined : 'Reserve au responsable.'}
+            style={{
+              padding: '10px 18px',
+              background: isTraining ? '#fff7ed' : '#f9fafb',
+              color: isTraining ? '#c2410c' : '#475569',
+              border: '1.5px solid ' + (isTraining ? '#fed7aa' : '#e4e7ec'),
+              borderRadius: '10px',
+              cursor: isTraining || !auth.isManager ? 'not-allowed' : 'pointer',
+              fontWeight: '600',
+              fontSize: '14px',
+              transition: '0.15s',
+              opacity: auth.isManager ? 1 : 0.5,
+              whiteSpace: 'nowrap'
+            }}
+          >
+            {isTraining ? 'Reentrainement en cours...' : '⟳ Forcer un reentrainement IA'}
+          </button>
+        </div>
+
+        <div style={{ fontSize: '13px', fontWeight: 700, color: '#1e1b2e', marginBottom: '16px', textTransform: 'uppercase', letterSpacing: '0.04em', borderTop: '1px solid #eef0f4', paddingTop: '18px' }}>
+          Filtres de generation
+        </div>
+        <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Route / Depot</label>
-          <select value={filtres.route} onChange={e => handleChangeFiltre('route', e.target.value)} style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Route / Depot</label>
+          <select className="nomadis-filter-input" value={filtres.route} onChange={e => handleChangeFiltre('route', e.target.value)}>
             <option value="">-- Toutes --</option>
             {options.routes.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Commercial</label>
-          <select value={filtres.commercial} onChange={e => handleChangeFiltre('commercial', e.target.value)} style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Commercial</label>
+          <select className="nomadis-filter-input" value={filtres.commercial} onChange={e => handleChangeFiltre('commercial', e.target.value)}>
             <option value="">-- Tous --</option>
             {options.commerciaux.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Date precise</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Date precise</label>
           <input
             type="date"
+            className="nomadis-filter-input"
             value={filtres.date_precise}
             onChange={e => handleChangeFiltre('date_precise', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
           {periode && (
             <div style={{ marginTop: '6px', fontSize: '11px', color: '#6c757d' }}>
@@ -911,9 +935,10 @@ function App() {
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Nombre de clients</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Nombre de clients</label>
           <input
             type="number"
+            className="nomadis-filter-input"
             min={1}
             max={200}
             value={topClientsInput}
@@ -928,16 +953,16 @@ function App() {
               const next = Number.isFinite(parsed) ? Math.min(200, Math.max(1, parsed)) : ''
               setTopClientsInput(next === '' ? '' : String(next))
             }}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>
             {filtres.mode_tournee === 'recouvrement' ? 'Seuil encours (TND)' : 'Objectif CA (TND)'}
           </label>
           <input
             type="number"
+            className="nomadis-filter-input"
             min={0}
             step="0.1"
             value={targetChiffreInput}
@@ -948,16 +973,15 @@ function App() {
               setTargetChiffreInput(next)
             }}
             placeholder={filtres.mode_tournee === 'recouvrement' ? 'Ex: 5000 encours' : 'Ex: 10000000'}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           />
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Type de tournee</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Type de tournee</label>
           <select
+            className="nomadis-filter-input"
             value={filtres.mode_tournee}
             onChange={e => handleChangeFiltre('mode_tournee', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           >
             <option value="vente">Prediction de vente</option>
             <option value="recouvrement">Tournee de recouvrement</option>
@@ -965,11 +989,11 @@ function App() {
         </div>
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: 'bold', color: '#555', marginBottom: '6px' }}>Jour de la semaine</label>
+          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Jour de la semaine</label>
           <select
+            className="nomadis-filter-input"
             value={filtres.jour_semaine}
             onChange={e => handleChangeFiltre('jour_semaine', e.target.value)}
-            style={{ padding: '10px', borderRadius: '6px', border: '1px solid #ddd' }}
           >
             <option value="">-- Tous --</option>
             {joursSemaine.map(j => (
@@ -978,38 +1002,35 @@ function App() {
           </select>
         </div>
 
-        <button onClick={rechercherTournees} disabled={loading} style={{ padding: '10px 25px', backgroundColor: loading ? '#6c757d' : '#0d6efd', color: 'white', border: 'none', borderRadius: '6px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: 'bold', height: '40px', transition: '0.3s' }}>
+        <button onClick={rechercherTournees} disabled={loading} style={{ padding: '11px 26px', background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)', color: 'white', border: 'none', borderRadius: '10px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: '700', fontSize: '14px', height: '42px', boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)', transition: '0.2s' }}>
           {loading ? 'Recherche IA...' : "Analyser avec l'IA"}
         </button>
-
+        </div>
       </div>
 
       {erreur && <div style={{ padding: '15px', backgroundColor: '#f8d7da', color: '#721c24', borderRadius: '6px', marginBottom: '20px' }}>{erreur}</div>}
 
       {donneesTournee && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '20px', marginBottom: '30px' }}>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #0d6efd', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? 'Clients a visiter' : 'Clients VIP Detectes'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#1a2b4c' }}>{tourneesAffichees.length}</h2>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '18px', marginBottom: '30px' }}>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ background: 'var(--clediss-gradient-flat)' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Clients a visiter' : 'Clients VIP Detectes'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#1e1b2e' }}>{tourneesAffichees.length}</h2>
           </div>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #198754', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'Vente Predite (IA)'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#198754' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ backgroundColor: '#22c55e' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'Vente Predite (IA)'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#16a34a' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
             {isRecouvrementMode && (
-              <p style={{ margin: '4px 0 0 0', fontSize: '11px', color: '#6c757d' }}>
+              <p style={{ margin: '6px 0 0 0', fontSize: '11px', color: '#6c757d' }}>
                 Plafond si tous paient : {Math.round(collectePlafondTotal).toLocaleString()} TND
               </p>
             )}
           </div>
-          <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', borderLeft: '5px solid #dc3545', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-            <p style={{ margin: 0, fontSize: '13px', color: '#6c757d', fontWeight: 'bold', textTransform: 'uppercase' }}>
-              {isRecouvrementMode ? 'Encours moyen / client' : 'Charge IA Suggeree'}
-            </p>
-            <h2 style={{ margin: '10px 0 0 0', fontSize: '32px', color: '#dc3545' }}>
+          <div className="nomadis-stat-card">
+            <span className="nomadis-stat-accent" style={{ backgroundColor: '#f97316' }} />
+            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Encours moyen / client' : 'Charge IA Suggeree'}</p>
+            <h2 className="nomadis-stat-value" style={{ color: '#ea580c' }}>
               {isRecouvrementMode
                 ? `${montantMoyenRecouvrement.toLocaleString(undefined, { maximumFractionDigits: 1 })} `
                 : `${quantiteTotalCamion} `}
@@ -1020,8 +1041,8 @@ function App() {
       )}
 
       <div style={{ display: 'flex', gap: '30px', flexWrap: 'wrap' }}>
-        <div style={{ flex: '2', minWidth: '600px', backgroundColor: 'white', borderRadius: '10px', padding: '20px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
-          <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>
+        <div style={{ flex: '2', minWidth: '600px', backgroundColor: 'white', borderRadius: '16px', border: '1px solid #eef0f4', padding: '22px', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)' }}>
+          <h3 style={{ margin: '0 0 14px 0', color: '#1e1b2e', fontSize: '16px', fontWeight: 700, paddingBottom: '14px', borderBottom: '1px solid #eef0f4' }}>
             {isRecouvrementMode ? 'Liste des clients (tries par priorite de recouvrement)' : 'Liste des clients (tries par Intelligence IA)'}
           </h3>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '12px' }}>
@@ -1064,7 +1085,11 @@ function App() {
               </thead>
               <tbody>
                 {tournees.length === 0 ? (
-                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '20px', textAlign: 'center', color: '#888' }}>Aucune donnee. Verifiez l'IA.</td></tr>
+                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '48px 20px', textAlign: 'center' }}>
+                    <div style={{ fontSize: '32px', marginBottom: '8px', opacity: 0.5 }}>◌</div>
+                    <div style={{ color: '#475569', fontWeight: 600, fontSize: '14px' }}>Aucun resultat pour le moment</div>
+                    <div style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>Lance une analyse avec l'IA ou verifie tes filtres.</div>
+                  </td></tr>
                 ) : (
                   tourneesAffichees.map((row, idx) => {
                     let scoreColor = '#dc3545'
@@ -1456,7 +1481,7 @@ function App() {
                   style={{
                     flex: 1,
                     padding: '12px',
-                    backgroundColor: (validationDisabledReason || !auth.isManager) ? '#94a3b8' : '#0d6efd',
+                    background: (validationDisabledReason || !auth.isManager) ? '#94a3b8' : 'var(--clediss-gradient-flat)',
                     color: 'white',
                     border: 'none',
                     borderRadius: '6px',
@@ -1607,6 +1632,7 @@ function App() {
       {filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation' ? (
         <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
       ) : null}
+      </div>
       </div>
     </div>
   )
