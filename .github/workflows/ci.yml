@@ -2,8 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 jobs:
   front:
@@ -68,3 +68,17 @@ jobs:
       # not a regression — see tests/test_nomadis_feature_engineering.py). Needs a fixture
       # refresh, not a code fix.
       - run: pytest tests --deselect tests/test_nomadis_feature_engineering.py::NomadisFeatureEngineeringParityTest::test_canonical_builder_matches_historical_csv_sample
+
+  docker-build:
+    name: Docker (build sanity)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Node API image
+        run: docker build -t nomadis-api -f optimisation_tournee_api/Dockerfile optimisation_tournee_api
+      - name: Build Flask AI image
+        run: docker build -t nomadis-ai -f optimisation_tournee_api/Dockerfile.ai optimisation_tournee_api
+      - name: Validate docker-compose.yml
+        run: |
+          cp optimisation_tournee_api/.env.example optimisation_tournee_api/.env
+          docker compose config
