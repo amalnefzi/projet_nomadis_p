@@ -115,7 +115,8 @@ function App() {
   const [topClientsInput, setTopClientsInput] = useState('')
   const [targetChiffreInput, setTargetChiffreInput] = useState('')
   const [isTraining, setIsTraining] = useState(false)
-  const [options, setOptions] = useState({ routes: [], commerciaux: [] })
+  const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
+  const [routeAutoAligned, setRouteAutoAligned] = useState(null)
   const [donneesTournee, setDonneesTournee] = useState(null)
   const [editableTournees, setEditableTournees] = useState([])
   const [additionalSuggestions, setAdditionalSuggestions] = useState([])
@@ -153,21 +154,30 @@ function App() {
       if (!isMounted) return
       const r = Array.isArray(res.data?.routes) ? res.data.routes : []
       const c = Array.isArray(res.data?.commerciaux) ? res.data.commerciaux : []
-      setOptions({ routes: r, commerciaux: c })
+      // Route reellement rattachee a chaque commercial (route dominante de ses clients
+      // actifs) : sert a synchroniser automatiquement le select Route quand on change de
+      // commercial, pour ne plus jamais se retrouver avec une combinaison route/commercial
+      // incompatible qui renvoie silencieusement 0 client.
+      const defaultRouteByCommercial = res.data?.default_route_by_commercial && typeof res.data.default_route_by_commercial === 'object'
+        ? res.data.default_route_by_commercial
+        : {}
+      setOptions({ routes: r, commerciaux: c, defaultRouteByCommercial })
       setFiltres(prev => {
         let next = prev
-        if (r.length && !prev.route) {
-          next = { ...next, route: r[0]?.value || '' }
-        }
         if (c.length && !prev.commercial) {
           next = { ...next, commercial: c[0]?.value || '' }
+        }
+        const effectiveCommercial = next.commercial
+        const boundRoute = effectiveCommercial ? defaultRouteByCommercial[effectiveCommercial] : null
+        if (!prev.route) {
+          next = { ...next, route: boundRoute || r[0]?.value || '' }
         }
         return next
       })
     }).catch(error => {
       if (!isMounted) return
       console.error('Erreur chargement options tournees:', error)
-      setOptions({ routes: [], commerciaux: [] })
+      setOptions({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
       setErreur(error?.response?.data?.error || error?.message || 'Erreur chargement options tournees.')
     })
 
@@ -195,7 +205,15 @@ function App() {
     )
   }, [])
 
-  const handleChangeFiltre = (champ, valeur) => setFiltres(prev => ({ ...prev, [champ]: valeur }))
+  const handleChangeFiltre = (champ, valeur) => setFiltres(prev => {
+    if (champ !== 'commercial') return { ...prev, [champ]: valeur }
+    // Selectionner un commercial re-attache AUTOMATIQUEMENT le select Route a SA route
+    // reelle (celle ou il a effectivement des clients actifs), pour eviter de se retrouver
+    // avec une combinaison route/commercial incompatible.
+    const boundRoute = options.defaultRouteByCommercial?.[valeur]
+    setRouteAutoAligned(null)
+    return boundRoute ? { ...prev, commercial: valeur, route: boundRoute } : { ...prev, commercial: valeur }
+  })
 
   useEffect(() => {
     setTopClientsInput(filtres.top_clients === '' || filtres.top_clients == null ? '' : String(filtres.top_clients))
@@ -281,6 +299,24 @@ function App() {
       setAdditionalSuggestions(Array.isArray(res.data?.suggestions_ajout) ? res.data.suggestions_ajout : [])
       setManualOrderLocked(false)
       setClickedClient(null)
+      // Des qu'un commercial est choisi, le backend ignore le filtre Route (un commercial
+      // peut avoir de vrais clients sur plusieurs routes -> Route ne doit jamais en exclure
+      // certains) : tous les clients actifs du commercial sont inclus. On ne signale ce
+      // comportement que si la route affichee dans le formulaire n'est pas sa route
+      // dominante, pour informer sans donner l'impression d'une erreur.
+      if (res.data?.route_filter_dropped) {
+        const boundRoute = res.data?.dominant_route || options.defaultRouteByCommercial?.[filtres.commercial] || ''
+        if (boundRoute && boundRoute !== filtres.route) {
+          setRouteAutoAligned({
+            requestedRoute: res.data?.requested_route || filtres.route,
+            boundRoute
+          })
+        } else {
+          setRouteAutoAligned(null)
+        }
+      } else {
+        setRouteAutoAligned(null)
+      }
     } catch (error) {
       setErreur(getSalesPlanApiErrorMessage(error))
     } finally {
@@ -804,6 +840,14 @@ function App() {
           {isTraining ? 'Reentrainement manuel en cours...' : 'Forcer un reentrainement IA'}
         </button>
       </div>
+
+      {routeAutoAligned && (
+        <div style={{ backgroundColor: '#eef6ff', border: '1px solid #bcdcff', color: '#0958a5', borderRadius: '8px', padding: '10px 14px', marginBottom: '14px', fontSize: '13px' }}>
+          Un commercial peut avoir des clients sur plusieurs routes : la route sert d'information,
+          elle ne filtre plus ses clients. Tous les clients actifs de ce commercial sont inclus
+          (sa route principale est <b>Route {routeAutoAligned.boundRoute}</b>, le select affichait Route {routeAutoAligned.requestedRoute || '?'}).
+        </div>
+      )}
 
       <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)', marginBottom: '30px', flexWrap: 'wrap' }}>
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>

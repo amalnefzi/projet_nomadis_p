@@ -9,7 +9,6 @@ import {
   formatDecimal,
   formatDistanceKm,
   formatInteger,
-  formatNullableCurrency,
   todayIsoDate
 } from './coveragePlannerUtils'
 import CoverageTourClientTable from './CoverageTourClientTable'
@@ -95,20 +94,6 @@ function normalizeIntegerInput(value, {
   }
 
   return String(Math.max(min, Math.min(max, parsed)))
-}
-
-function normalizeDecimalInput(value, { allowEmpty = false } = {}) {
-  if (allowEmpty && String(value || '').trim() === '') {
-    return ''
-  }
-
-  const normalized = String(value || '').replace(',', '.').trim()
-  const parsed = Number(normalized)
-  if (!Number.isFinite(parsed) || parsed < 0) {
-    return allowEmpty ? '' : '0'
-  }
-
-  return String(parsed)
 }
 
 function normalizeTargetCollectionAmountInput(value) {

@@ -24,7 +24,9 @@ import {
 } from './productBasketDraft'
 
 const REQUEST_TIMEOUT_MS = 20000
-const LIST_ENDPOINT = `${API_URL}/api/tournees/dashboard-sales/validated-tours`
+// Endpoint UNIFIE : liste et pilote les tournees vente validees des DEUX moteurs
+// (dashboard + plan de tournee V2). Chaque tournee porte un champ `source_engine`.
+const LIST_ENDPOINT = `${API_URL}/api/tournees/sales/validated-tours`
 
 const PURCHASE_OUTCOME_LABELS = {
   pending: 'En attente',

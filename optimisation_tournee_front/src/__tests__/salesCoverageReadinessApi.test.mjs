@@ -6,6 +6,7 @@ import {
   normalizeSalesCoverageReadinessStartDate,
   retrySalesCoverageReadiness
 } from '../salesCoverageReadinessApi.js'
+import { todayIsoDate } from '../coveragePlannerUtils.js'
 
 test('readiness retry posts exactly one request with the selected start date', async () => {
   const calls = []
@@ -67,5 +68,5 @@ test('readiness fetch reuses the same normalized date parameter', async () => {
 
 test('readiness date normalization falls back to today when start date is absent', () => {
   assert.equal(normalizeSalesCoverageReadinessStartDate('2026-08-29T13:00:00Z'), '2026-08-29')
-  assert.equal(normalizeSalesCoverageReadinessStartDate(''), '2026-08-24')
+  assert.equal(normalizeSalesCoverageReadinessStartDate(''), todayIsoDate())
 })

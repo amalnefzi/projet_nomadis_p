@@ -35,6 +35,7 @@ from nomadis_model_strategy import (
     build_historical_baselines,
     extract_precision_score,
     load_strategy,
+    resolve_effective_target_choice,
     resolve_target_choice,
     resolve_target_constant,
 )
@@ -841,7 +842,7 @@ def ensure_prediction_logging_tables(connection):
     _prediction_logging_tables_ready = True
 
 
-def log_prediction_snapshot(request_payload, response_payload):
+def log_prediction_snapshot(request_payload, response_payload, source_context='api_predict'):
     response_meta = response_payload.get('meta') if isinstance(response_payload.get('meta'), dict) else {}
     predictions = response_payload.get('predictions') if isinstance(response_payload.get('predictions'), dict) else {}
     commercials = request_payload.get('commercials', [])
@@ -893,7 +894,7 @@ def log_prediction_snapshot(request_payload, response_payload):
                 """,
                 (
                     run_code,
-                    'api_predict',
+                    source_context,
                     None,
                     request_date,
                     safe_json_dumps(request_payload),
@@ -973,15 +974,44 @@ def log_prediction_snapshot(request_payload, response_payload):
         connection.close()
 
 
-def finalize_prediction_response(request_payload, response_payload, status_code=200):
+def finalize_prediction_response(request_payload, response_payload, status_code=200, source_context='api_predict'):
     payload = dict(response_payload or {})
     try:
-        payload['prediction_run_code'] = log_prediction_snapshot(request_payload or {}, payload)
+        payload['prediction_run_code'] = log_prediction_snapshot(request_payload or {}, payload, source_context=source_context)
     except Exception as logging_error:
         print(f"[AI_LOG] Logging prediction impossible: {logging_error}")
         payload['prediction_run_code'] = None
 
     return jsonify(payload), status_code
+
+
+def build_batch_logging_predictions(batch_rows):
+    """Adapte les lignes plates de /api/predict-client-batch au format dict attendu par
+    log_prediction_snapshot (memes colonnes ia_prediction_items que /api/predict)."""
+    logging_predictions = {}
+    for row in batch_rows or []:
+        if row.get('purchase_probability') is None:
+            continue
+        client_code = str(row.get('client_code', '')).strip()
+        if not client_code:
+            continue
+        logging_predictions[client_code] = {
+            'score': row.get('score', 0) or 0,
+            'confidence': row.get('model_confidence', 0) or 0,
+            'vip': row.get('vip', 0) or 0,
+            'qte': row.get('recommended_quantity', 0) or 0,
+            'chiffre': row.get('predicted_ca', 0) or 0,
+            'ca_if_buy': row.get('predicted_ca_if_buy', 0) or 0,
+            'qte_if_buy': row.get('predicted_quantity_if_buy', 0) or 0,
+            'prix_moyen': 0,
+            'prob_achat': row.get('purchase_probability', 0) or 0,
+            'habit_score': row.get('habit_score', 0) or 0,
+            'recency_score': row.get('recency_score', 0) or 0,
+            'details': {},
+            'commercial_scores': {},
+            'best_commercial': '',
+        }
+    return logging_predictions
 
 
 def normalize_request_client_codes(raw_values):
@@ -1022,10 +1052,20 @@ def build_prediction_coverage_meta(*, requested_count, returned_count, known_cou
 
 
 def build_scored_prediction_candidates(data):
-    if model_achat is None or model_ca is None or model_qte is None or model_price is None or not feature_columns or df_master.empty:
+    models_ready = not (
+        model_achat is None or model_ca is None or model_qte is None or model_price is None
+    )
+    if not feature_columns or df_master.empty:
         raise RuntimeError(
-            "Modeles IA ou historique complet non charges. "
-            "Lancez train_auto.py pour regenerer les artefacts XGBoost."
+            "Historique complet ou schema de features non charge. "
+            "Lancez train_auto.py pour regenerer les artefacts."
+        )
+    allow_baseline_fallback = str(os.environ.get('AI_ALLOW_BASELINE_FALLBACK', '1')).strip().lower() not in {'0', 'false', 'no', 'off'}
+    degraded_mode = not models_ready
+    if degraded_mode and not allow_baseline_fallback:
+        raise RuntimeError(
+            "Modeles IA non charges. Lancez train_auto.py pour regenerer les artefacts XGBoost "
+            "(ou AI_ALLOW_BASELINE_FALLBACK=1 pour servir les baselines historiques)."
         )
 
     feature_lookup_started_at = time.perf_counter()
@@ -1071,6 +1111,24 @@ def build_scored_prediction_candidates(data):
         f"candidats={history_meta.get('history_candidates_count', 0)})."
     )
 
+    # Cadrage optionnel par client_codes explicites (ex. le portefeuille reel d'UN
+    # commercial). Sans ca, base_filter + selected_limit classent TOUS les candidats de
+    # l'entreprise (potentiellement des centaines/milliers) et ne renvoient que le top
+    # global (ex. top 20) : un commercial dont TOUS les clients ont des scores modestes
+    # face au reste de l'entreprise se retrouve alors avec AUCUNE prediction retournee,
+    # meme si le modele produit bien des valeurs (faibles mais reelles) pour ses clients.
+    # /api/predict-client-batch (moteur V2) n'a jamais ce probleme car il requete des
+    # codes clients explicites. En passant client_codes ici, /api/predict (dashboard)
+    # adopte le meme cadrage : le classement/selected_limit se fait alors SUR le
+    # portefeuille demande, pas sur toute l'entreprise.
+    requested_client_codes_scope = normalize_request_client_codes(data.get('client_codes', []))
+    if requested_client_codes_scope:
+        scope_set = set(requested_client_codes_scope)
+        clients_du_jour = clients_du_jour[
+            clients_du_jour['client_code'].astype(str).str.strip().isin(scope_set)
+        ].reset_index(drop=True)
+        history_meta = {**history_meta, 'history_candidates_count': int(len(clients_du_jour))}
+
     clients_du_jour['day_of_month'] = day_of_month
     clients_du_jour['week_of_month'] = week_of_month
     clients_du_jour['days_to_month_end'] = days_to_month_end
@@ -1098,22 +1156,37 @@ def build_scored_prediction_candidates(data):
 
     feature_lookup_ms = round((time.perf_counter() - feature_lookup_started_at) * 1000, 2)
     prediction_compute_started_at = time.perf_counter()
-    X_pred = build_features(clients_du_jour)
     historical_baselines = build_historical_baselines(clients_du_jour)
-    achat_prob = np.clip(model_achat.predict_proba(X_pred)[:, 1], 0, 1)
-    pred_ca_if_buy_model = np.maximum(0.0, np.expm1(model_ca.predict(X_pred)))
-    pred_qte_if_buy_model = np.maximum(0.0, np.expm1(model_qte.predict(X_pred)))
-    pred_price_if_buy_model = np.maximum(0.0, np.expm1(model_price.predict(X_pred)))
+    if degraded_mode:
+        # Mode degrade : aucun modele charge. On sert les baselines historiques + la proba
+        # d'achat historique. prediction_source='baseline_fallback', meta.degraded_mode=True.
+        row_count = len(clients_du_jour)
+        achat_prob = np.zeros(row_count, dtype=float)  # remplace par Prob_hist plus bas
+        pred_ca_if_buy_model = historical_baselines['ca_if_buy']
+        pred_qte_if_buy_model = historical_baselines['qte_if_buy']
+        pred_price_if_buy_model = historical_baselines['price_if_buy']
+    else:
+        X_pred = build_features(clients_du_jour)
+        achat_prob = np.clip(model_achat.predict_proba(X_pred)[:, 1], 0, 1)
+        pred_ca_if_buy_model = np.maximum(0.0, np.expm1(model_ca.predict(X_pred)))
+        pred_qte_if_buy_model = np.maximum(0.0, np.expm1(model_qte.predict(X_pred)))
+        pred_price_if_buy_model = np.maximum(0.0, np.expm1(model_price.predict(X_pred)))
 
-    ca_choice = resolve_target_choice(model_strategy, 'ca_if_buy')
-    qte_choice = resolve_target_choice(model_strategy, 'qte_if_buy')
-    price_choice = resolve_target_choice(model_strategy, 'price_if_buy')
+    # Garde-fou applique au service : si model_strategy.json dit "model" mais que le R2
+    # hors-echantillon du modele est < 0 (pire qu'une moyenne), on sert la constante meme
+    # si le fichier n'a pas ete regenere depuis l'ajout du garde-fou a l'entrainement.
+    if degraded_mode:
+        ca_choice = qte_choice = price_choice = 'baseline_history'
+    else:
+        ca_choice = resolve_effective_target_choice(model_strategy, 'ca_if_buy')
+        qte_choice = resolve_effective_target_choice(model_strategy, 'qte_if_buy')
+        price_choice = resolve_effective_target_choice(model_strategy, 'price_if_buy')
 
     def _resolve_prediction(choice, target_name, model_pred, baseline_pred):
         if choice == 'model':
             return model_pred
         if choice == 'constant':
-            # model ET baseline etaient pires que la moyenne : on sert la constante.
+            # model (et/ou baseline) pire que la moyenne : on sert la constante.
             constant_value = resolve_target_constant(model_strategy, target_name, default=float(np.mean(baseline_pred)) if len(baseline_pred) else 0.0)
             return np.full(np.shape(model_pred), constant_value)
         return baseline_pred
@@ -1135,6 +1208,9 @@ def build_scored_prediction_candidates(data):
     clients_du_jour['Habit_score'] = clients_du_jour.apply(compute_habit_score, axis=1)
     clients_du_jour['Recency_score'] = clients_du_jour.apply(compute_recency_score, axis=1)
     clients_du_jour['Prob_hist'] = clients_du_jour.apply(build_purchase_probability, axis=1)
+    if degraded_mode:
+        # Sans modele, la proba historique EST la proba de reference.
+        clients_du_jour['Prob_modele'] = clients_du_jour['Prob_hist']
     clients_du_jour['Prob_achat'] = clients_du_jour.apply(
         lambda row: stabilize_purchase_probability(
             row['Prob_modele'],
@@ -1161,7 +1237,8 @@ def build_scored_prediction_candidates(data):
         axis=1
     )
     budget_meta = estimate_daily_budget(target_date)
-    clients_du_jour, budget_meta = apply_daily_budget_controls(clients_du_jour, budget_meta)
+    # Indicateur de rapprochement historique uniquement : ne modifie AUCUNE valeur par client.
+    budget_meta = build_budget_reconciliation_meta(clients_du_jour, budget_meta)
 
     max_vn = clients_du_jour['Vn_predit'].max()
 
@@ -1235,6 +1312,8 @@ def build_scored_prediction_candidates(data):
         "selected_limit": selected_limit,
         "selected_commercials": selected_commercials,
         "budget_meta": budget_meta,
+        "degraded_mode": degraded_mode,
+        "prediction_source": "baseline_fallback" if degraded_mode else "xgboost_date_specific",
         "strategy_meta": {
             "ca_if_buy": ca_choice,
             "qte_if_buy": qte_choice,
@@ -1284,8 +1363,6 @@ def build_dashboard_prediction_output(filtered_clients, selected_limit, selected
     for _, row in filtered_head.iterrows():
         code_str = str(row['client_code']).strip()
         allocated_quantity = int(allocated_quantities_by_client.get(code_str, 0) or 0)
-        if allocated_quantity <= 0:
-            continue
 
         if 'client_code' in effective_prefs.columns and not effective_prefs.empty:
             df_prefs_filtered = effective_prefs[effective_prefs['client_code'] == code_str]
@@ -1307,13 +1384,28 @@ def build_dashboard_prediction_output(filtered_clients, selected_limit, selected
             for produit, qte in product_weights.items()
             if pd.notna(qte) and float(qte) > 0
         }
-        if not product_weights:
-            continue
 
-        details_qte, total_qte = rebalance_quantities(allocated_quantity, product_weights)
-        if total_qte <= 0:
-            continue
-        prix_moyen = float(row['Vn_predit']) / float(total_qte)
+        # La prediction CA/proba (Vn_predit, Prob_achat, ...) est toujours servie, meme si la
+        # repartition en UNITES ENTIERES par produit echoue (quantite arrondie a 0, ou aucune
+        # preference produit connue pour ce client). Avant, ces deux cas faisaient disparaitre
+        # le client ENTIER du dashboard (y compris son CA predit, qui reste une info valide),
+        # alors que /api/predict-client-batch (plan de tournee V2) ne connait pas ce probleme.
+        # basket_allocation_status documente pourquoi le panier detaille est absent.
+        basket_allocation_status = 'allocated'
+        details_qte = {}
+        total_qte = 0
+        prix_moyen = 0.0
+        if allocated_quantity <= 0:
+            basket_allocation_status = 'quantity_rounds_to_zero'
+        elif not product_weights:
+            basket_allocation_status = 'no_product_preferences'
+        else:
+            details_qte, total_qte = rebalance_quantities(allocated_quantity, product_weights)
+            if total_qte > 0:
+                prix_moyen = float(row['Vn_predit']) / float(total_qte)
+            else:
+                basket_allocation_status = 'quantity_rounds_to_zero'
+
         commercial_scores = commercial_scores_by_client.get(code_str, {})
         best_commercial = next(iter(commercial_scores), str(row.get('home_commercial', '')).strip())
 
@@ -1333,6 +1425,7 @@ def build_dashboard_prediction_output(filtered_clients, selected_limit, selected
             "recency_score": round(float(row['Recency_score']), 1),
             "cadence_score": round(float(row['Cadence_score']), 1),
             "basket_fit_score": round(float(row['Basket_fit_score']), 1),
+            "basket_allocation_status": basket_allocation_status,
             "commercial_scores": commercial_scores,
             "best_commercial": best_commercial
         }
@@ -1343,7 +1436,7 @@ def build_dashboard_prediction_output(filtered_clients, selected_limit, selected
     }
 
 
-def build_batch_prediction_rows(scored_clients, requested_client_codes):
+def build_batch_prediction_rows(scored_clients, requested_client_codes, scored_source="xgboost_date_specific_batch"):
     requested_codes = normalize_request_client_codes(requested_client_codes)
     if not requested_codes:
         return []
@@ -1395,7 +1488,7 @@ def build_batch_prediction_rows(scored_clients, requested_client_codes):
             "model_confidence": round(float(row['Confidence']), 1) if pd.notna(row['Confidence']) else None,
             "score": round(float(row['Score']), 1) if pd.notna(row['Score']) else None,
             "vip": int(row['VIP']) if pd.notna(row['VIP']) else None,
-            "prediction_source": "xgboost_date_specific_batch",
+            "prediction_source": scored_source,
             "predicted_ca_if_buy": round(float(row['Pred_ca_if_buy']), 2) if pd.notna(row['Pred_ca_if_buy']) else None,
             "predicted_quantity_if_buy": round(float(row['Pred_qte_if_buy']), 2) if pd.notna(row['Pred_qte_if_buy']) else None,
             "probability_model_only": round(float(row['Prob_modele']), 1) if pd.notna(row['Prob_modele']) else None,
@@ -1603,6 +1696,24 @@ def build_purchase_probability(row):
     return round(prob * 100, 1)
 
 
+# Poids accorde a la proba modele selon qu'elle est calibree (isotonic) ou brute.
+# Un modele calibre est une vraie frequence -> on lui fait davantage confiance et on
+# relache le plafond ; un modele brut (scale_pos_weight non recalibre) est gonfle -> on
+# reste conservateur.
+PURCHASE_TRUST_CALIBRATED = {'model_weight': 0.95, 'hist_weight': 0.03, 'habit_weight': 0.01, 'recency_weight': 0.01, 'cap_multiplier': 2.5}
+PURCHASE_TRUST_RAW = {'model_weight': 0.88, 'hist_weight': 0.07, 'habit_weight': 0.03, 'recency_weight': 0.02, 'cap_multiplier': 2.0}
+
+
+def _purchase_calibration_applied():
+    if not isinstance(model_strategy, dict):
+        return False
+    purchase = model_strategy.get('purchase')
+    if not isinstance(purchase, dict):
+        return False
+    calibration = purchase.get('calibration')
+    return bool(isinstance(calibration, dict) and calibration.get('applied'))
+
+
 def stabilize_purchase_probability(model_prob_pct, hist_prob_pct, habit_score, recency_score, ca_if_buy):
     model_prob_pct = float(model_prob_pct) if pd.notna(model_prob_pct) else 0.0
     hist_prob_pct = float(hist_prob_pct) if pd.notna(hist_prob_pct) else 0.0
@@ -1610,11 +1721,13 @@ def stabilize_purchase_probability(model_prob_pct, hist_prob_pct, habit_score, r
     recency_score = float(recency_score) if pd.notna(recency_score) else 0.0
     ca_if_buy = float(ca_if_buy) if pd.notna(ca_if_buy) else 0.0
 
+    trust = PURCHASE_TRUST_CALIBRATED if _purchase_calibration_applied() else PURCHASE_TRUST_RAW
+
     blended = (
-        (0.88 * model_prob_pct) +
-        (0.07 * hist_prob_pct) +
-        (0.03 * habit_score) +
-        (0.02 * recency_score)
+        (trust['model_weight'] * model_prob_pct) +
+        (trust['hist_weight'] * hist_prob_pct) +
+        (trust['habit_weight'] * habit_score) +
+        (trust['recency_weight'] * recency_score)
     )
 
     if model_prob_pct >= 6 and hist_prob_pct >= 18 and ca_if_buy >= 80:
@@ -1622,7 +1735,7 @@ def stabilize_purchase_probability(model_prob_pct, hist_prob_pct, habit_score, r
     elif model_prob_pct >= 3 and hist_prob_pct >= 12 and ca_if_buy >= 30:
         blended += 1.0
 
-    max_allowed = max(2.0, model_prob_pct * 2.0)
+    max_allowed = max(2.0, model_prob_pct * trust['cap_multiplier'])
     blended = min(blended, max_allowed)
     return round(float(np.clip(blended, 0, 85)), 1)
 
@@ -1865,59 +1978,47 @@ def estimate_daily_budget(target_date):
     return budget_meta
 
 
-def apply_daily_budget_controls(predictions, budget_meta):
-    if predictions.empty:
-        budget_meta['probability_scale'] = 1.0
-        budget_meta['volume_scale'] = 1.0
-        return predictions, budget_meta
-
-    adjusted = predictions.copy()
-    raw_expected_buyers = float(adjusted['Prob_achat'].clip(0, 100).sum() / 100.0)
-    prob_scale = 1.0
-
-    expected_buyers = float(budget_meta.get('expected_buyers_estimate', 0) or 0)
-    if expected_buyers > 0:
-        buyer_cap = max(1.0, expected_buyers * 1.15)
-        if raw_expected_buyers > buyer_cap:
-            prob_scale = buyer_cap / max(raw_expected_buyers, 1e-9)
-            adjusted['Prob_achat'] = np.round(np.clip(adjusted['Prob_achat'] * prob_scale, 0, 85), 1)
-
-    adjusted['Vn_predit'] = adjusted['Pred_ca_if_buy'] * (adjusted['Prob_achat'] / 100.0)
-    adjusted['Qte_predite'] = adjusted.apply(
-        lambda row: blend_expected_quantity(
-            row['Prob_achat'] / 100.0,
-            row['Pred_ca_if_buy'],
-            row['Pred_qte_if_buy'],
-            row['Prix_pred'],
-            row.get('avg_price_hist', np.nan)
-        ),
-        axis=1
-    )
-
-    raw_total_ca = float(adjusted['Vn_predit'].sum())
-    raw_total_qte = float(adjusted['Qte_predite'].sum())
+def build_budget_reconciliation_meta(predictions, budget_meta):
+    """Rapproche la prediction du jour de l'ancre historique SANS jamais modifier les
+    valeurs par client. Le CA / la proba / la quantite par client restent la sortie
+    modele calibree. On expose seulement un indicateur de controle (ratio vs ancre) pour
+    que l'appelant puisse afficher un avertissement si la prediction s'ecarte beaucoup de
+    l'historique ; c'est a l'humain de decider, pas au moteur de rescaler en silence."""
+    anchor_available = str(budget_meta.get('budget_reason')) == 'ok'
     expected_total_ca = float(budget_meta.get('expected_total_ca', 0) or 0)
     expected_total_qte = float(budget_meta.get('expected_total_qte', 0) or 0)
+    expected_buyers = float(budget_meta.get('expected_buyers_estimate', 0) or 0)
 
-    ca_scale = (expected_total_ca * 1.10 / raw_total_ca) if expected_total_ca > 0 and raw_total_ca > (expected_total_ca * 1.10) else 1.0
-    qte_scale = (expected_total_qte * 1.10 / raw_total_qte) if expected_total_qte > 0 and raw_total_qte > (expected_total_qte * 1.10) else 1.0
-    volume_scale = min(1.0, ca_scale, qte_scale)
+    if predictions is None or predictions.empty:
+        predicted_total_ca = 0.0
+        predicted_total_qte = 0.0
+        predicted_expected_buyers = 0.0
+    else:
+        predicted_total_ca = float(predictions['Vn_predit'].sum())
+        predicted_total_qte = float(predictions['Qte_predite'].sum())
+        predicted_expected_buyers = float(predictions['Prob_achat'].clip(0, 100).sum() / 100.0)
 
-    if volume_scale < 1.0:
-        adjusted['Vn_predit'] = adjusted['Vn_predit'] * volume_scale
-        adjusted['Qte_predite'] = adjusted['Qte_predite'] * volume_scale
+    def _ratio(pred, anchor):
+        if not anchor_available or anchor <= 0:
+            return None
+        return round(pred / anchor, 3)
 
-    budget_meta.update({
-        'probability_scale': round(float(prob_scale), 4),
-        'volume_scale': round(float(volume_scale), 4),
-        'raw_expected_buyers': round(raw_expected_buyers, 2),
-        'scaled_expected_buyers': round(float(adjusted['Prob_achat'].clip(0, 100).sum() / 100.0), 2),
-        'raw_total_ca_pred': round(raw_total_ca, 2),
-        'scaled_total_ca_pred': round(float(adjusted['Vn_predit'].sum()), 2),
-        'raw_total_qte_pred': round(raw_total_qte, 2),
-        'scaled_total_qte_pred': round(float(adjusted['Qte_predite'].sum()), 2)
-    })
-    return adjusted, budget_meta
+    reconciliation = {
+        'anchor_available': anchor_available,
+        'anchor_reason': budget_meta.get('budget_reason'),
+        'predicted_total_ca': round(predicted_total_ca, 2),
+        'predicted_total_qte': round(predicted_total_qte, 2),
+        'predicted_expected_buyers': round(predicted_expected_buyers, 2),
+        'anchor_total_ca': round(expected_total_ca, 2) if anchor_available else None,
+        'anchor_total_qte': round(expected_total_qte, 2) if anchor_available else None,
+        'anchor_expected_buyers': round(expected_buyers, 2) if anchor_available else None,
+        'ca_ratio_vs_anchor': _ratio(predicted_total_ca, expected_total_ca),
+        'qte_ratio_vs_anchor': _ratio(predicted_total_qte, expected_total_qte),
+        'buyers_ratio_vs_anchor': _ratio(predicted_expected_buyers, expected_buyers),
+        'scaling_applied': False,
+    }
+    budget_meta['budget_reconciliation'] = reconciliation
+    return budget_meta
 
 
 def select_prediction_candidates(target_date, jour_semaine):
@@ -2211,21 +2312,17 @@ def predict_tournee():
                 "budget_trusted_max_date": budget_meta.get('budget_trusted_max_date'),
                 "expected_total_ca": float(budget_meta.get('expected_total_ca', 0) or 0),
                 "expected_total_qte": float(budget_meta.get('expected_total_qte', 0) or 0),
-                "probability_scale": float(budget_meta.get('probability_scale', 1.0) or 1.0),
-                "volume_scale": float(budget_meta.get('volume_scale', 1.0) or 1.0),
-                "raw_expected_buyers": float(budget_meta.get('raw_expected_buyers', 0) or 0),
-                "scaled_expected_buyers": float(budget_meta.get('scaled_expected_buyers', 0) or 0),
-                "raw_total_ca_pred": float(budget_meta.get('raw_total_ca_pred', 0) or 0),
-                "scaled_total_ca_pred": float(budget_meta.get('scaled_total_ca_pred', 0) or 0),
-                "raw_total_qte_pred": float(budget_meta.get('raw_total_qte_pred', 0) or 0),
-                "scaled_total_qte_pred": float(budget_meta.get('scaled_total_qte_pred', 0) or 0),
+                "budget_reconciliation": budget_meta.get('budget_reconciliation'),
+                "target_resolution": scoring_result.get('strategy_meta'),
+                "degraded_mode": bool(scoring_result.get('degraded_mode')),
+                "prediction_source": scoring_result.get('prediction_source'),
                 "prediction_date_specific": True,
                 **coverage_meta
             }
         })
 
     except Exception as e:
-        status_code = 503 if "non charges" in str(e) else 500
+        status_code = 503 if "non charge" in str(e) else 500
         return finalize_prediction_response(data, {"status": "error", "message": str(e)}, status_code)
 
 
@@ -2243,7 +2340,8 @@ def predict_client_batch():
         filtered_clients = scoring_result['filtered_clients']
         history_meta = scoring_result['history_meta']
 
-        batch_rows = build_batch_prediction_rows(clients_du_jour, requested_client_codes)
+        batch_source = 'baseline_fallback_batch' if scoring_result.get('degraded_mode') else 'xgboost_date_specific_batch'
+        batch_rows = build_batch_prediction_rows(clients_du_jour, requested_client_codes, scored_source=batch_source)
         known_count = sum(1 for row in batch_rows if row.get('purchase_probability') is not None)
         null_count = len(batch_rows) - known_count
         coverage_meta = build_prediction_coverage_meta(
@@ -2253,6 +2351,7 @@ def predict_client_batch():
             null_count=null_count,
             selection_limit=None
         )
+        budget_meta = scoring_result.get('budget_meta') or {}
         scoring_timings = scoring_result.get('timings') or {}
         serialization_started_at = time.perf_counter()
         response_payload = {
@@ -2278,15 +2377,38 @@ def predict_client_batch():
                 "prediction_compute_ms": float(scoring_timings.get('prediction_compute_ms', 0.0) or 0.0),
                 "artifacts_total_load_ms": float((artifacts_load_metrics or {}).get('total_ms', 0.0) or 0.0),
                 "artifacts_loaded_at": (artifacts_load_metrics or {}).get('loaded_at'),
+                "budget_reconciliation": budget_meta.get('budget_reconciliation'),
+                "target_resolution": scoring_result.get('strategy_meta'),
+                "degraded_mode": bool(scoring_result.get('degraded_mode')),
+                "prediction_source": scoring_result.get('prediction_source'),
                 **coverage_meta
             }
         }
+
+        # Piste d'audit : /api/predict-client-batch loggue desormais dans ia_prediction_*
+        # (comme /api/predict) pour alimenter la boucle d'apprentissage V2.
+        try:
+            run_code = log_prediction_snapshot(
+                data,
+                {
+                    "status": "success",
+                    "predictions": build_batch_logging_predictions(batch_rows),
+                    "meta": response_payload["meta"],
+                },
+                source_context='api_predict_batch',
+            )
+        except Exception as logging_error:
+            print(f"[AI_LOG] Logging batch prediction impossible: {logging_error}")
+            run_code = None
+        response_payload["prediction_run_code"] = run_code
+        response_payload["meta"]["prediction_run_code"] = run_code
+
         response_payload["meta"]["serialization_ms"] = round((time.perf_counter() - serialization_started_at) * 1000, 2)
         response_payload["meta"]["batch_total_ms"] = round((time.perf_counter() - batch_started_at) * 1000, 2)
 
         return jsonify(response_payload), 200
     except Exception as error:
-        status_code = 503 if "non charges" in str(error) else 500
+        status_code = 503 if "non charge" in str(error) else 500
         return jsonify({
             "status": "error",
             "message": str(error)

@@ -20,6 +20,7 @@ from nomadis_model_strategy import (  # noqa: E402
     choose_strategy,
     compute_regression_metrics,
     load_strategy,
+    resolve_effective_target_choice,
     resolve_target_choice,
     resolve_target_constant,
 )
@@ -76,6 +77,40 @@ class ModelStrategyTest(unittest.TestCase):
             constant_value=42.5,
         )
         self.assertEqual(selection["selected"], "model")
+
+    def test_resolve_effective_target_choice_serve_guard_on_negative_r2(self):
+        strategy = {"targets": {
+            "ca_if_buy": {"selected": "model", "model_metrics": {"r2": 0.12}},
+            "qte_if_buy": {"selected": "model", "model_metrics": {"r2": -0.10}},
+            "price_if_buy": {"selected": "model", "model_metrics": {"r2": -0.28}},
+            "custom_floor": {"selected": "model", "model_metrics": {"r2": -0.4}, "serve_r2_floor": -1.0},
+            "already_baseline": {"selected": "baseline_history", "model_metrics": {"r2": -0.9}},
+        }}
+        self.assertEqual(resolve_effective_target_choice(strategy, "ca_if_buy"), "model")
+        self.assertEqual(resolve_effective_target_choice(strategy, "qte_if_buy"), "constant")
+        self.assertEqual(resolve_effective_target_choice(strategy, "price_if_buy"), "constant")
+        self.assertEqual(resolve_effective_target_choice(strategy, "custom_floor"), "model")
+        self.assertEqual(resolve_effective_target_choice(strategy, "already_baseline"), "baseline_history")
+
+    def test_build_budget_reconciliation_meta_never_mutates_predictions(self):
+        predictions = pd.DataFrame({
+            "Vn_predit": [100.0, 200.0],
+            "Qte_predite": [5.0, 8.0],
+            "Prob_achat": [40.0, 60.0],
+        })
+        snapshot = predictions.copy(deep=True)
+        meta = api_ia.build_budget_reconciliation_meta(predictions, {
+            "budget_reason": "ok",
+            "expected_total_ca": 60.0,
+            "expected_total_qte": 4.0,
+            "expected_buyers_estimate": 0.5,
+        })
+        pd.testing.assert_frame_equal(predictions, snapshot)
+        reconciliation = meta["budget_reconciliation"]
+        self.assertFalse(reconciliation["scaling_applied"])
+        self.assertTrue(reconciliation["anchor_available"])
+        self.assertEqual(reconciliation["predicted_total_ca"], 300.0)
+        self.assertEqual(reconciliation["ca_ratio_vs_anchor"], 5.0)
 
     def test_resolve_target_choice_and_constant_accept_constant(self):
         strategy = {"targets": {"qte_if_buy": {"selected": "constant", "constant_value": 7.25}}}
@@ -155,10 +190,11 @@ class ModelStrategyTest(unittest.TestCase):
                 "history_cutoff_date": "2026-08-22",
                 "history_candidates_count": 1,
             })), mock.patch.object(api_ia, "estimate_daily_budget", return_value={
+                "budget_reason": "ok",
                 "expected_buyers_estimate": 1,
                 "expected_total_ca": 40.0,
                 "expected_total_qte": 8.0,
-            }), mock.patch.object(api_ia, "apply_daily_budget_controls", side_effect=lambda frame, meta: (frame, meta)):
+            }):
                 result = api_ia.build_scored_prediction_candidates({"date": "2026-08-23"})
         finally:
             api_ia.model_strategy = original_strategy
@@ -176,6 +212,61 @@ class ModelStrategyTest(unittest.TestCase):
         self.assertAlmostEqual(float(scored["Pred_ca_if_buy"]), 50.0, places=4)
         self.assertAlmostEqual(float(scored["Pred_qte_if_buy"]), 7.0, places=4)
         self.assertAlmostEqual(float(scored["Prix_pred"]), 10.0, places=4)
+
+    def test_client_codes_scope_restricts_candidate_pool_before_ranking(self):
+        # Repro du bug reel : un commercial dont TOUS les clients ont des scores modestes
+        # face au reste de l'entreprise se retrouvait avec AUCUNE prediction, car
+        # /api/predict classait TOUS les candidats de l'entreprise et ne renvoyait que le
+        # top global. En passant client_codes, le classement se fait desormais SUR le
+        # portefeuille demande.
+        base_row = {column: 0.0 for column in api_ia.FEATURE_COLUMNS_BASE}
+        base_row.update({
+            "region": "GT", "delegation": "Ariana", "routing_code": "1", "home_commercial": "C01",
+            "avg_ca_per_order_90d": 50.0, "avg_qte_per_order_90d": 7.0, "avg_price_hist": 10.0,
+            "nbr_visites_hist": 8.0, "nbr_visites_jour": 4.0, "weekday_purchase_rate": 0.5,
+            "days_since_last_order": 7.0, "days_since_last_same_weekday_order": 7.0,
+            "recent_ca_trend": 0.1, "recent_qte_trend": 0.1, "avg_days_between_orders_5": 7.0,
+            "order_gap_ratio": 1.0, "jour_semaine": 0,
+        })
+        candidates = pd.DataFrame([
+            {**base_row, "client_code": "00158"},
+            {**base_row, "client_code": "00999"},
+        ])
+
+        original_model_achat = api_ia.model_achat
+        original_model_ca = api_ia.model_ca
+        original_model_qte = api_ia.model_qte
+        original_model_price = api_ia.model_price
+        original_feature_columns = api_ia.feature_columns
+        original_df_master = api_ia.df_master
+
+        api_ia.model_achat = _StaticClassifier(0.5)
+        api_ia.model_ca = _StaticRegressor(5.0)
+        api_ia.model_qte = _StaticRegressor(0.2)
+        api_ia.model_price = _StaticRegressor(1.5)
+        api_ia.feature_columns = list(api_ia.build_features(candidates).columns)
+        api_ia.df_master = candidates.copy()
+
+        try:
+            with mock.patch.object(api_ia, "select_prediction_candidates", return_value=(candidates.copy(), {
+                "history_source": "canonical_feature_store",
+                "history_cutoff_date": "2026-08-22",
+                "history_candidates_count": 2,
+            })), mock.patch.object(api_ia, "estimate_daily_budget", return_value={"budget_reason": "no_daily_history_before_target"}):
+                unscoped = api_ia.build_scored_prediction_candidates({"date": "2026-08-23"})
+                scoped = api_ia.build_scored_prediction_candidates({"date": "2026-08-23", "client_codes": ["00158"]})
+        finally:
+            api_ia.model_achat = original_model_achat
+            api_ia.model_ca = original_model_ca
+            api_ia.model_qte = original_model_qte
+            api_ia.model_price = original_model_price
+            api_ia.feature_columns = original_feature_columns
+            api_ia.df_master = original_df_master
+
+        self.assertEqual(len(unscoped["clients_du_jour"]), 2)
+        self.assertEqual(len(scoped["clients_du_jour"]), 1)
+        self.assertEqual(scoped["clients_du_jour"].iloc[0]["client_code"], "00158")
+        self.assertEqual(scoped["history_meta"]["history_candidates_count"], 1)
 
     def test_blend_expected_quantity_does_not_force_minimum_quantity(self):
         blended = blend_expected_quantity(

@@ -1,0 +1,11 @@
+node_modules
+__pycache__
+.pytest_cache
+.env
+logs
+*.log
+tests
+docs
+dataset_features_clients_jour.csv
+dist_utic*.sql
+.cache

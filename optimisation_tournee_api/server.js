@@ -82,6 +82,7 @@ const {
   computeCoverageFunctionalResultHash
 } = require('./coverage_functional_hash')
 const nextBestVisitService = require('./next_best_visit_service')
+const { buildCadenceProfiles } = require('./client_cadence_intelligence')
 const {
   clearNextBestVisitModelDependentCaches,
   generateNextBestVisitPlan,
@@ -132,6 +133,11 @@ const {
   recordDashboardSalesVisitOutcome,
   buildDashboardSalesTourComparison
 } = require('./dashboard_sales_tour_lifecycle_service')
+const {
+  computeSalesVisitScore,
+  SALES_SCORE_VERSION
+} = require('./sales_prediction_core')
+const unifiedSalesTours = require('./sales_tour_lifecycle_service')
 require('dotenv').config()
 
 const app = express()
@@ -140,7 +146,24 @@ const app = express()
 // axios serializes array params with brackets by default, so array query params
 // (e.g. planned_visit_ids[]=...) used across the Sales V2 feedback routes need 'extended'.
 app.set('query parser', 'extended')
-app.use(cors())
+
+// CORS allowlist: comma-separated origins in CORS_ORIGIN (e.g. "https://app.example.com,https://admin.example.com").
+// Falls back to the local Vite dev server when unset, so `npm run dev` keeps working out of the box.
+const DEFAULT_DEV_ORIGINS = ['http://localhost:5173', 'http://127.0.0.1:5173']
+const CORS_ALLOWED_ORIGINS = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((origin) => origin.trim())
+  .filter(Boolean)
+const corsOrigins = CORS_ALLOWED_ORIGINS.length > 0 ? CORS_ALLOWED_ORIGINS : DEFAULT_DEV_ORIGINS
+app.use(cors({
+  origin(origin, callback) {
+    // No Origin header (curl, server-to-server, same-origin) — allow.
+    // Disallowed origins get `false`, not an Error: cors() then just omits the
+    // Access-Control-Allow-Origin header, which is what makes the browser block the
+    // response client-side, instead of surfacing an ugly 500 from a thrown error.
+    callback(null, !origin || corsOrigins.includes(origin))
+  }
+}))
 app.use(express.json())
 
 // --- Health checks (liveness / readiness) for PM2, systemd, Docker et load balancers ---
@@ -197,10 +220,15 @@ const SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS = parsePositiveIntEnv(
   'SALES_V2_LEARNING_AUTO_STARTUP_DELAY_MS',
   DEFAULT_AUTO_LEARNING_STARTUP_DELAY_MS
 )
+// Mode "outillage" (scripts de backtest / diagnostics qui font `require('./server')`) :
+// on cree bien les tables support mais on NE demarre PAS les schedulers en arriere-plan
+// (setInterval d'apprentissage, rebuild de profils NBV) qui gardent l'event-loop vivant
+// et empechent le script de se terminer.
+const SERVER_TOOLS_MODE = parseBooleanEnv(process.env.SERVER_TOOLS_MODE, false)
 const NEXT_BEST_VISIT_DISABLE_STARTUP_BACKGROUND_WORK = parseBooleanEnv(
   process.env.NEXT_BEST_VISIT_DISABLE_STARTUP_BACKGROUND_WORK,
   false
-)
+) || SERVER_TOOLS_MODE
 const SHARED_DEPOT_ORIGIN = {
   latitude: Number(process.env.DEPOT_LATITUDE || 36.8065),
   longitude: Number(process.env.DEPOT_LONGITUDE || 10.1815),
@@ -364,7 +392,9 @@ function triggerDbBootstrap() {
       })
   }
 
-  startSalesLearningAutomaticCycleScheduler()
+  if (!SERVER_TOOLS_MODE) {
+    startSalesLearningAutomaticCycleScheduler()
+  }
 }
 
 function probeDbConnection() {
@@ -856,6 +886,94 @@ function interpolateThresholds(value, thresholds) {
 
 function roundScore(value) {
   return Math.round(value * 10) / 10
+}
+
+// Classe un client vis-a-vis d'UNE date cible donnee (pas d'horizon multi-jours), a partir
+// de son profil de cadence (client_cadence_intelligence.buildCadenceProfile) : le dashboard
+// vente ne doit montrer que les clients REELLEMENT dus ce jour-la (due_now / overdue), plus
+// les clients jamais achetes (exploration_needed) qu'on ne veut pas cacher indefiniment --
+// pas "tous les clients viables si on les visitait aujourd'hui" independamment de leur
+// rythme d'achat reel (c'est ce que faisait le dashboard avant, ce qui le rendait
+// incoherent avec le plan de tournee, qui LUI respecte deja la cadence).
+function resolveSalesCadenceDueStatus(profile = {}, targetDateIso) {
+  const purchaseCount = Number(profile.purchase_count || profile.history_depth || 0)
+  if (!purchaseCount) return 'exploration_needed'
+
+  const nextDueDate = profile.next_purchase_date_estimate || null
+  if (nextDueDate) {
+    if (nextDueDate === targetDateIso) return 'due_now'
+    if (nextDueDate < targetDateIso) return 'overdue'
+  }
+
+  const lastPurchaseDate = profile.last_purchase_date || null
+  const recommendedIntervalDays = Number(profile.recommended_visit_interval_days)
+  if (lastPurchaseDate && Number.isFinite(recommendedIntervalDays)) {
+    const dueByAge = addDaysIso(lastPurchaseDate, recommendedIntervalDays)
+    if (dueByAge && dueByAge <= targetDateIso) return 'overdue'
+  }
+
+  return 'not_due'
+}
+
+function addDaysIso(dateIso, days) {
+  const parsed = new Date(`${String(dateIso).slice(0, 10)}T00:00:00Z`)
+  if (Number.isNaN(parsed.getTime())) return null
+  parsed.setUTCDate(parsed.getUTCDate() + Math.round(Number(days) || 0))
+  return parsed.toISOString().slice(0, 10)
+}
+
+const SALES_CADENCE_DUE_STATUSES = new Set(['due_now', 'overdue', 'exploration_needed'])
+
+// Filtre une liste de clients (lignes SQL {client_id, nbr_client, ...}) aux seuls clients
+// dus a targetDateIso, en calculant leur profil de cadence a partir de l'historique reel.
+// Ne modifie jamais le tableau passe : retourne un nouveau tableau. best-effort : si
+// l'historique ne peut pas etre charge, on ne filtre rien (fail-open, jamais fail-closed
+// sur une fonctionnalite qui pourrait sinon cacher tous les clients).
+async function filterClientsByCadenceDueStatus({ clients = [], targetDateIso, sourceContext = '' } = {}) {
+  if (!Array.isArray(clients) || clients.length === 0) return clients
+  try {
+    const [salesHistoryByClientId, visitHistoryByClientId] = await Promise.all([
+      nextBestVisitService.__testables.fetchSalesHistoryForClients({
+        queryAsync,
+        activeClients: clients,
+        referenceDate: targetDateIso
+      }),
+      nextBestVisitService.__testables.fetchVisitHistoryForClients({
+        queryAsync,
+        activeClients: clients,
+        referenceDate: targetDateIso
+      })
+    ])
+    const profiles = buildCadenceProfiles({
+      clients,
+      salesHistoryByClientId,
+      visitHistoryByClientId,
+      referenceDate: targetDateIso
+    })
+    const dueClientIds = new Set()
+    profiles.forEach(profile => {
+      const status = resolveSalesCadenceDueStatus(profile, targetDateIso)
+      if (SALES_CADENCE_DUE_STATUSES.has(status)) dueClientIds.add(String(profile.client_id || ''))
+    })
+    return clients.filter(row => dueClientIds.has(String(row.client_id || '')))
+  } catch (error) {
+    console.error(`[SALES_CADENCE_GATE${sourceContext ? `:${sourceContext}` : ''}] Filtrage par cadence ignore (fail-open):`, error.message)
+    return clients
+  }
+}
+
+// Route dominante (= reelle) d'un commercial, a partir de la repartition ROUTE x nombre de
+// clients (`routeCounts` = lignes {route, c}, triees ou non). Purement informatif : depuis
+// que Route est ignore des qu'un Commercial est choisi (un commercial peut avoir de vrais
+// clients sur plusieurs routes, cf note plus bas dans la route /api/tournees/plan), cette
+// fonction ne sert plus qu'a renseigner `dominant_route` dans la reponse. Fonction pure,
+// testee isolement.
+function resolveDominantRoute(routeCounts = []) {
+  const rows = (Array.isArray(routeCounts) ? routeCounts : [])
+    .map(entry => ({ route: String(entry?.route ?? '').trim(), count: Number(entry?.c ?? entry?.count ?? 0) }))
+    .filter(entry => entry.route)
+    .sort((a, b) => b.count - a.count)
+  return rows[0]?.route ?? null
 }
 
 function normalizeClientKeys(rawValue) {
@@ -9305,7 +9423,7 @@ app.post('/api/ia/prediction-feedback/reconcile', async (req, res) => {
 
 app.get('/api/tournees/options', async (req, res) => {
   try {
-    const [routeRows, commerciaux, activeClientRows] = await Promise.all([
+    const [routeRows, commerciaux, activeClientRows, commercialRouteRows] = await Promise.all([
       queryAsync(`
         SELECT DISTINCT TRIM(routing_code) AS route
         FROM clients
@@ -9321,8 +9439,38 @@ app.get('/api/tournees/options', async (req, res) => {
         FROM clients
         WHERE deleted_at IS NULL
           AND isactif = '1'
+      `),
+      // Repartition ROUTE x COMMERCIAL reelle (nombre de clients actifs par couple) : sert
+      // a proposer/auto-selectionner la route qui correspond vraiment au commercial choisi,
+      // au lieu de laisser un couple route/commercial incompatible renvoyer silencieusement
+      // une liste vide (les deux filtres sont combines en ET cote /api/tournees/plan).
+      queryAsync(`
+        SELECT TRIM(user_code) AS commercial_code, TRIM(routing_code) AS route, COUNT(*) AS clients_count
+        FROM clients
+        WHERE deleted_at IS NULL
+          AND isactif = '1'
+          AND routing_code IS NOT NULL AND TRIM(routing_code) != ''
+          AND user_code IS NOT NULL AND TRIM(user_code) != ''
+        GROUP BY TRIM(user_code), TRIM(routing_code)
+        ORDER BY commercial_code ASC, clients_count DESC
       `)
     ])
+
+    const commercialRoutes = {}
+    for (const row of (commercialRouteRows || [])) {
+      const commercialCode = String(row?.commercial_code || '').trim()
+      const route = String(row?.route || '').trim()
+      const count = Number(row?.clients_count || 0)
+      if (!commercialCode || !route) continue
+      if (!commercialRoutes[commercialCode]) commercialRoutes[commercialCode] = []
+      commercialRoutes[commercialCode].push({ value: route, label: `Route ${route}`, clients_count: count })
+    }
+    // Deja trie par clients_count DESC via la requete SQL : le premier de chaque liste est
+    // la route dominante (= route reelle) du commercial.
+    const defaultRouteByCommercial = {}
+    for (const [commercialCode, routes] of Object.entries(commercialRoutes)) {
+      if (routes[0]) defaultRouteByCommercial[commercialCode] = routes[0].value
+    }
 
     res.json({
       routes: (routeRows || []).map(row => {
@@ -9333,6 +9481,10 @@ app.get('/api/tournees/options', async (req, res) => {
         }
       }).filter(option => option.value),
       commerciaux,
+      // Pour chaque commercial : les routes ou il a reellement des clients actifs, triees
+      // par nombre de clients desc. `default_route_by_commercial[code]` = la route dominante.
+      commercial_routes: commercialRoutes,
+      default_route_by_commercial: defaultRouteByCommercial,
       active_clients_count: Number(activeClientRows?.[0]?.active_clients_count || 0),
       coverage_defaults: {
         coverage_window_days: DEFAULT_COVERAGE_WINDOW_DAYS,
@@ -9769,6 +9921,126 @@ app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', as
       status: 'error',
       message: error.message || 'Erreur inattendue pendant la suppression de la tournee.'
     })
+  }
+})
+
+// ---------------------------------------------------------------------------
+// Tournees vente validees UNIFIEES : une tournee validee depuis le dashboard OU
+// depuis le plan de tournee V2 est visible et pilotable via ces routes, avec un
+// champ `source_engine` ('dashboard' | 'plan_v2'). Aucune migration de tables :
+// la facade sales_tour_lifecycle_service lit les deux piles existantes.
+// ---------------------------------------------------------------------------
+const unifiedSalesTourDeps = () => ({
+  queryAsync,
+  fetchDashboardSalesValidatedTours,
+  fetchValidatedSalesTours,
+  fetchDashboardSalesValidatedTourDetail,
+  fetchValidatedSalesTourDetail,
+  startDashboardSalesTour,
+  markValidatedTourInProgress,
+  recordDashboardSalesVisitOutcome,
+  upsertSalesVisitFeedback,
+  completeDashboardSalesTour,
+  completeValidatedTour,
+  ensureDashboardSalesLifecycleTables,
+  loadDashboardSalesTourLifecycle,
+  loadDashboardSalesVisitOutcomes,
+  buildDashboardSalesTourComparison,
+  loadValidatedTourHeaderByCode,
+  loadSalesVisitFeedbackRecordsByTourneeCode,
+  buildValidatedTourComparison
+})
+
+function unifiedSalesTourError(res, error, fallbackMessage) {
+  const statusCode = error.statusCode || 500
+  console.error('[SALES_UNIFIED_TOURS]', error.message)
+  return res.status(statusCode).json({ status: 'error', message: error.message || fallbackMessage })
+}
+
+app.get('/api/tournees/sales/validated-tours', async (req, res) => {
+  try {
+    const tours = await unifiedSalesTours.listUnifiedSalesValidatedTours(unifiedSalesTourDeps(), {
+      date: req.query?.date,
+      commercialCode: req.query?.commercial_code,
+      tourneeCode: req.query?.tournee_code,
+      sourceEngine: req.query?.source_engine
+    })
+    return res.json({ status: 'success', tours })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la lecture des tournees vente validees.')
+  }
+})
+
+app.get('/api/tournees/sales/validated-tours/:tourneeCode', async (req, res) => {
+  try {
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la lecture du detail de la tournee vente validee.')
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', async (req, res) => {
+  try {
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await unifiedSalesTours.startUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, commercialCode)
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Impossible de demarrer la tournee vente.')
+  }
+})
+
+app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
+  try {
+    const body = req.body && typeof req.body === 'object' ? req.body : {}
+    const result = await unifiedSalesTours.recordUnifiedSalesVisitOutcome(unifiedSalesTourDeps(), {
+      tourneeCode: req.params?.tourneeCode,
+      clientCode: req.params?.clientCode,
+      commercialCode: String(body.commercial_code || '').trim() || null,
+      execution_status: body.execution_status,
+      purchase_made: body.purchase_made,
+      actual_ca: body.actual_ca,
+      actual_quantity: body.actual_quantity,
+      no_purchase_reason: body.no_purchase_reason,
+      non_visit_reason: body.non_visit_reason,
+      note: body.note,
+      visit_date_actual: body.visit_date_actual
+    })
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, "Impossible d'enregistrer le resultat de visite.")
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', async (req, res) => {
+  try {
+    const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
+    const commercialCode = String(req.body?.commercial_code || '').trim() || null
+    const result = await unifiedSalesTours.completeUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, { force, commercialCode })
+    const tour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result, tour })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Impossible de cloturer la tournee vente.')
+  }
+})
+
+app.get('/api/tournees/sales/validated-tours/:tourneeCode/comparison', async (req, res) => {
+  try {
+    const comparison = await unifiedSalesTours.getUnifiedSalesTourComparison(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...comparison })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant le calcul de la comparaison prevision/reel.')
+  }
+})
+
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/delete', async (req, res) => {
+  try {
+    const result = await unifiedSalesTours.deleteUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode)
+    return res.json({ status: 'success', ...result })
+  } catch (error) {
+    return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la suppression de la tournee.')
   }
 })
 
@@ -11006,6 +11278,46 @@ app.get('/api/tournees/plan', async (req, res) => {
   const isPast = requestDate < today
   const depotOrigin = await resolveDepotOrigin(route, commercial)
 
+  // Le commercial est la selection AUTORITAIRE. Route et Commercial sont deux filtres
+  // combines en ET : si la route demandee n'est pas la route REELLE (dominante) du
+  // commercial selectionne (ex. Route 1 + commercial2, qui est en realite sur Route 2 a
+  // 401 clients pres, la presence de 1 client isole sur Route 1 est du bruit, pas une
+  // vraie affectation), on ne renvoie plus une liste quasi-vide en accusant l'IA -> on
+  // abandonne le filtre route et on garde le commercial (source de verite), en le
+  // signalant dans la reponse (route_filter_dropped / requested_route / effective_route /
+  // dominant_route) pour que le front puisse realigner le select Route sur la vraie route
+  // du commercial. On compare a la route DOMINANTE (pas juste "existe-t-il 1 client"),
+  // pour ne pas se faire piloter par du bruit de donnees.
+  // Un commercial peut avoir de vrais clients sur PLUSIEURS routes (pas juste du bruit) :
+  // imposer route ET commercial en meme temps exclut alors une partie reelle de son
+  // portefeuille quelle que soit la route choisie. Des qu'un commercial est selectionne,
+  // Route devient donc purement informatif : on montre TOUS ses clients actifs, quelle que
+  // soit leur route. Route ne filtre reellement que quand AUCUN commercial n'est choisi
+  // (parcours par route, tous commerciaux confondus).
+  let effectiveRoute = route
+  let routeFilterDropped = false
+  let dominantRoute = null
+  if (route && commercial) {
+    const routeCountRows = await queryAsync(
+      `SELECT routing_code AS route, COUNT(*) AS c
+       FROM clients
+       WHERE deleted_at IS NULL AND isactif = '1' AND user_code = ?
+         AND routing_code IS NOT NULL AND routing_code <> ''
+       GROUP BY routing_code
+       ORDER BY c DESC`,
+      [commercial]
+    )
+    dominantRoute = resolveDominantRoute(routeCountRows)
+    routeFilterDropped = true
+    effectiveRoute = null
+  }
+  const routeFilterMeta = {
+    requested_route: route || null,
+    effective_route: effectiveRoute || null,
+    dominant_route: dominantRoute,
+    route_filter_dropped: routeFilterDropped
+  }
+
   let sqlClients = `
     SELECT
       c.id AS client_id,
@@ -11023,7 +11335,7 @@ app.get('/api/tournees/plan', async (req, res) => {
     WHERE c.deleted_at IS NULL AND c.isactif = '1'
   `
   const params = [dateReference]
-  if (route) { sqlClients += ' AND c.routing_code = ?'; params.push(route) }
+  if (effectiveRoute) { sqlClients += ' AND c.routing_code = ?'; params.push(effectiveRoute) }
   if (commercial) { sqlClients += ' AND c.user_code = ?'; params.push(commercial) }
 
   queryDb(sqlClients, params, async (err, clients) => {
@@ -11073,6 +11385,7 @@ app.get('/api/tournees/plan', async (req, res) => {
         tourneesFormattees = recoverySelection.selected
         return envoyerReponse(res, tourneesFormattees, dateReference, 0, 0, 0, depotOrigin, {
           mode: modeTournee,
+          ...routeFilterMeta,
           recovery_filter_mode: recoveryBuild.recoveryFilterMode,
           recovery_strict_count: recoveryBuild.strict_count,
           recovery_relaxed_count: recoveryBuild.relaxed_count,
@@ -11083,12 +11396,37 @@ app.get('/api/tournees/plan', async (req, res) => {
       }
     }
 
+    // Filtre de cadence : ne s'applique qu'a la branche FUTURE (prediction), jamais a la
+    // branche PASSEE (constat de ventes reelles deja survenues -- restreindre par cadence
+    // y masquerait des ventes reelles de clients "pas prevus dus").
+    const dueClients = !isPast
+      ? await filterClientsByCadenceDueStatus({
+        clients,
+        targetDateIso: datePrediction,
+        sourceContext: 'tournees_plan_future'
+      })
+      : clients
+
     if (isPast) {
       let aiPredictions = {}
       let predictionRunCode = null
       try {
+        // Cadre la prediction Python sur le portefeuille REELEMENT demande (route/commercial
+        // deja appliques cote SQL) au lieu de laisser l IA classer toute l entreprise et ne
+        // renvoyer que son top global : un commercial dont les clients ont des scores modestes
+        // face au reste de l'entreprise n'est plus efface (cf note dans api_ia.py).
+        const scopedClientCodes = (Array.isArray(clients) ? clients : [])
+          .map(row => String(row?.nbr_client || '').trim())
+          .filter(Boolean)
         const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          { date: datePrediction },
+          {
+            date: datePrediction,
+            client_codes: scopedClientCodes,
+            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
+            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
+            // ce que l'utilisateur a demande.
+            ...(topClients ? { max_clients: topClients } : {})
+          },
           {
             sourceContext: 'tournees_plan_past',
             sourceMode: modeTournee,
@@ -11205,7 +11543,13 @@ app.get('/api/tournees/plan', async (req, res) => {
           const habitScore = iaData ? (iaData.habit_score || 0) : 0
           const recencyScore = iaData ? (iaData.recency_score || 0) : 0
           const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-          const finalScore = computePriorityScore(chiffrePred, maxPredPast, probAchat, habitScore, recencyScore, distanceKm, maxDistance)
+          const finalScore = computeSalesVisitScore({
+            predicted_ca: chiffrePred,
+            purchase_probability: probAchat,
+            habit_score: habitScore,
+            recency_score: recencyScore,
+            distance_km: distanceKm
+          }, { objectiveMode: 'dashboard_today' }).score
 
           let produitsAAfficher = produitsReels
           if (iaData) {
@@ -11245,6 +11589,7 @@ app.get('/api/tournees/plan', async (req, res) => {
 
         envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
           mode: modeTournee,
+          ...routeFilterMeta,
           suggestions_ajout: pastSelection.suggestions,
           prediction_run_code: predictionRunCode
         })
@@ -11253,8 +11598,20 @@ app.get('/api/tournees/plan', async (req, res) => {
       let aiPredictions = {}
       let predictionRunCode = null
       try {
+        // Meme cadrage que la branche passee (voir note dans api_ia.py) + filtre de cadence
+        // dueClients calcule au-dessus : on ne demande a l'IA que les clients reellement dus.
+        const scopedClientCodes = (Array.isArray(dueClients) ? dueClients : [])
+          .map(row => String(row?.nbr_client || '').trim())
+          .filter(Boolean)
         const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          { date: datePrediction },
+          {
+            date: datePrediction,
+            client_codes: scopedClientCodes,
+            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
+            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
+            // ce que l'utilisateur a demande.
+            ...(topClients ? { max_clients: topClients } : {})
+          },
           {
             sourceContext: 'tournees_plan_future',
             sourceMode: modeTournee,
@@ -11297,7 +11654,7 @@ app.get('/api/tournees/plan', async (req, res) => {
         return Math.max(max, iaData ? (iaData.chiffre || 0) : 0)
       }, 0)
 
-      const tousLesClients = clients.map(c => {
+      const tousLesClients = dueClients.map(c => {
         const clientCodeStr = String(c.nbr_client || '').trim()
         const iaData = aiPredictions[clientCodeStr]
         const predictionBasket = buildSalesPredictionBasket(iaData)
@@ -11309,10 +11666,25 @@ app.get('/api/tournees/plan', async (req, res) => {
         const vnPreditIA = iaData ? iaData.chiffre : 0
         const caIfBuyIA = iaData ? (iaData.ca_if_buy || 0) : 0
         const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-        const scoreIA = iaData ? computePriorityScore(vnPreditIA, maxPredFuture, probAchat, habitScore, recencyScore, distanceKm, maxDistance) : 0
-        const hasValidPredictionBasket = iaData ? predictionBasket.totalQuantity > 0 : false
+        // Score VENTE unifie (meme fonction que le plan de tournee V2), mode
+        // "dashboard_today" = strictement les 2 composantes de l'ancien score.
+        const scoreIA = iaData
+          ? computeSalesVisitScore({
+            predicted_ca: vnPreditIA,
+            purchase_probability: probAchat,
+            habit_score: habitScore,
+            recency_score: recencyScore,
+            distance_km: distanceKm
+          }, { objectiveMode: 'dashboard_today' }).score
+          : 0
+        // La viabilite se juge sur le signal de prediction (proba/CA), PAS sur la capacite a
+        // repartir une quantite en unites entieres par produit : un client avec une vraie
+        // proba/CA predite mais dont la quantite arrondit a 0 (ou sans preference produit
+        // connue) reste un client viable a visiter, juste sans panier detaille (cf
+        // basket_allocation_status cote Python). Avant, il disparaissait entierement du
+        // dashboard alors que le plan de tournee V2 le montrait.
         const isViable = iaData
-          ? (hasValidPredictionBasket && (probAchat >= 8 || vnPreditIA >= 8 || caIfBuyIA >= 35 || qteRecoIA >= 1))
+          ? (probAchat >= 8 || vnPreditIA >= 8 || caIfBuyIA >= 35 || qteRecoIA >= 1)
           : false
 
         const produits = predictionBasket.produits
@@ -11350,7 +11722,7 @@ app.get('/api/tournees/plan', async (req, res) => {
           is_viable: isViable,
           canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
         }
-      }).filter(t => t.chiffre_brut > 0 && t.qte_reco > 0 && t.is_viable)
+      }).filter(t => t.chiffre_brut > 0 && t.is_viable)
 
       tourneesFormattees = tousLesClients
         .sort((a, b) => b.score_ia - a.score_ia)
@@ -11372,6 +11744,13 @@ app.get('/api/tournees/plan', async (req, res) => {
 
       envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
         mode: modeTournee,
+        ...routeFilterMeta,
+        // Le dashboard ne montre que les clients dus a cette date (meme cadence que le plan
+        // de tournee) : ces compteurs expliquent l'ecart avec le nombre total de clients du
+        // portefeuille (route+commercial) si besoin de diagnostiquer.
+        cadence_filter_applied: true,
+        cadence_candidates_count: Array.isArray(clients) ? clients.length : 0,
+        cadence_due_clients_count: Array.isArray(dueClients) ? dueClients.length : 0,
         suggestions_ajout: futureSelection.suggestions,
         prediction_run_code: predictionRunCode
       })
@@ -11470,6 +11849,9 @@ module.exports = {
     normalizeLoggedSalesPredictionEntry,
     normalizeLoggedSalesPredictions,
     computePriorityScore,
+    resolveDominantRoute,
+    resolveSalesCadenceDueStatus,
+    filterClientsByCadenceDueStatus,
     SALES_SCORE_WEIGHTS,
     SALES_EXPECTED_CA_THRESHOLDS,
     classifySalesProductCategory,

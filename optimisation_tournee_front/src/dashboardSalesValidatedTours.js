@@ -52,7 +52,11 @@ export function normalizeDashboardSalesValidatedTourSummaries(tours = [], commer
         routeCode: normalizeText(tour?.route_code),
         depotCode: normalizeText(tour?.depot_code),
         clientsCount: Number(tour?.clients_count || 0),
-        status: normalizeText(tour?.status) || 'PLANNED'
+        status: normalizeText(tour?.status) || 'PLANNED',
+        sourceEngine: normalizeText(tour?.source_engine),
+        sourceEngineLabel: tour?.source_engine === 'plan_v2'
+          ? 'Plan de tournee vente'
+          : (tour?.source_engine === 'dashboard' ? 'Dashboard vente' : null)
       }
     })
     .filter(tour => tour.tourneeCode)
@@ -81,7 +85,11 @@ export function buildDashboardSalesValidatedTourHeaderModel(tour = {}, commercia
     completedWithMissingOutcomes: Boolean(tour?.completed_with_missing_outcomes),
     outcomesRecordedCount: Number(tour?.outcomes_recorded_count || 0),
     clientsPendingOutcome: Array.isArray(tour?.clients_pending_outcome) ? tour.clients_pending_outcome : [],
-    canComplete: Boolean(tour?.can_complete)
+    canComplete: Boolean(tour?.can_complete),
+    sourceEngine: normalizeText(tour?.source_engine),
+    sourceEngineLabel: tour?.source_engine === 'plan_v2'
+      ? 'Plan de tournee vente'
+      : (tour?.source_engine === 'dashboard' ? 'Dashboard vente' : null)
   }
 }
 

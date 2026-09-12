@@ -1456,17 +1456,10 @@ function summarizeZoneResolution(visits = []) {
 }
 
 function computeOpportunityScoring(opportunities = [], objectiveMode = DEFAULT_OBJECTIVE_MODE) {
-  const maxPredictedCa = opportunities.reduce((maxValue, opportunity) => Math.max(maxValue, Number(opportunity.predicted_ca || 0) || 0), 0)
-  const maxRecommendedQuantity = opportunities.reduce((maxValue, opportunity) => Math.max(maxValue, Number(opportunity.recommended_quantity || 0) || 0), 0)
-
+  // Score deterministe, jamais relatif a la population : plus aucun max* de contexte.
+  // Le meme client / jour donne le meme score que dans le dashboard vente.
   return opportunities.map(opportunity => {
-    const scored = computeOpportunityScore(opportunity, {
-      objectiveMode,
-      maxPredictedCa,
-      maxRecommendedQuantity,
-      maxDetourKm: 35,
-      maxVisitMinutes: 90
-    })
+    const scored = computeOpportunityScore(opportunity, { objectiveMode })
     return {
       ...opportunity,
       visit_opportunity_score: scored.visit_opportunity_score,

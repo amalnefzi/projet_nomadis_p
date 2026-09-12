@@ -68,15 +68,11 @@ export default function SalesTourClientTable({ rows = [] }) {
               <td>
                 <div className="sales-client-ident">
                   <strong>{formatSalesClientValue(row.estimatedQuantity)}</strong>
-                  <span>Estimation interne du modele</span>
-                  <span>Si achat : {formatSalesClientValue(row.estimatedQuantityIfBuy)}</span>
                 </div>
               </td>
               <td>
                 <div className="sales-client-ident">
                   <strong>{formatNullableCurrency(row.expectedVisitValue)}</strong>
-                  <span>Valeur attendue de visite</span>
-                  <span>CA estime si achat : {formatNullableCurrency(row.estimatedCaIfBuy)}</span>
                 </div>
               </td>
             </tr>

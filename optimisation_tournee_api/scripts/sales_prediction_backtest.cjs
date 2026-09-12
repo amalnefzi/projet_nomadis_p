@@ -17,6 +17,8 @@
 //   node scripts/sales_prediction_backtest.cjs --from=2026-07-01 --to=2026-08-31 --out=sales_backtest.csv
 // ---------------------------------------------------------------------------
 
+process.env.SERVER_TOOLS_MODE = process.env.SERVER_TOOLS_MODE || '1'
+
 const fs = require('node:fs')
 const path = require('node:path')
 const { __testables: server } = require('../server')
@@ -202,4 +204,7 @@ async function main() {
 
 main()
   .catch(e => { process.stderr.write(`${e?.stack || e}\n`); process.exitCode = 1 })
-  .finally(async () => { if (typeof closeOpenHandles === 'function') await closeOpenHandles() })
+  .finally(async () => {
+    if (typeof closeOpenHandles === 'function') await closeOpenHandles()
+    process.exit(process.exitCode || 0)
+  })

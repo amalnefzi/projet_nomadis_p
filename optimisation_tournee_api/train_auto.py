@@ -323,18 +323,21 @@ strategy_payload = {
             "baseline_name": "historical_avg_ca_per_order_90d_fallback_vente_avg_3_then_vente_last",
             "model_metrics": ca_model_metrics,
             "baseline_metrics": ca_baseline_metrics,
+            "serve_r2_floor": 0.0,
         },
         "qte_if_buy": {
             **qte_strategy,
             "baseline_name": "historical_avg_qte_per_order_90d_fallback_qte_avg_3_then_qte_last",
             "model_metrics": qte_model_metrics,
             "baseline_metrics": qte_baseline_metrics,
+            "serve_r2_floor": 0.0,
         },
         "price_if_buy": {
             **price_strategy,
             "baseline_name": "historical_avg_price_hist_fallback_ca_over_qte",
             "model_metrics": price_model_metrics,
             "baseline_metrics": price_baseline_metrics,
+            "serve_r2_floor": 0.0,
         },
     },
     "expected": {

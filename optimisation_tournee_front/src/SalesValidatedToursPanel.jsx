@@ -140,7 +140,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setComparisonState({ loading: false, error: null, data: null })
     try {
       const response = await axios.get(
-        `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(tourneeCode)}`,
+        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(tourneeCode)}`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
       setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
@@ -157,7 +157,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
   const runSearch = useCallback(async () => {
     setSearchState({ loading: true, error: null, hasSearched: true })
     try {
-      const response = await axios.get(`${API_URL}/api/tournees/next-best-visits/validated-tours`, {
+      const response = await axios.get(`${API_URL}/api/tournees/sales/validated-tours`, {
         timeout: REQUEST_TIMEOUT_MS,
         params: buildValidatedToursSearchParams(filters)
       })
@@ -206,7 +206,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setActionState({ busy: true, error: null, message: null })
     try {
       const response = await axios.post(
-        `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete`,
+        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete`,
         {},
         { timeout: REQUEST_TIMEOUT_MS }
       )
@@ -226,7 +226,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setComparisonState({ loading: true, error: null, data: null })
     try {
       const response = await axios.get(
-        `${API_URL}/api/tournees/next-best-visits/validated-tours/${encodeURIComponent(selectedTourneeCode)}/comparison`,
+        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/comparison`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
       setComparisonState({ loading: false, error: null, data: response.data || null })
@@ -288,7 +288,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setActionState({ busy: true, error: null, message: null })
     try {
       await axios.put(
-        `${API_URL}/api/tournees/next-best-visits/visit-feedback/${encodeURIComponent(row.plannedVisitId)}`,
+        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/clients/${encodeURIComponent(row.clientCode)}/outcome`,
         payload,
         { timeout: REQUEST_TIMEOUT_MS }
       )

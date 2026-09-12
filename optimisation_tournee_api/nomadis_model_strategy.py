@@ -188,6 +188,48 @@ def resolve_target_choice(strategy, target_name):
     return selected if selected in {"model", "baseline_history", "constant"} else "model"
 
 
+def _extract_target_model_r2(target_entry):
+    if not isinstance(target_entry, dict):
+        return None
+    model_metrics = target_entry.get("model_metrics")
+    if not isinstance(model_metrics, dict):
+        return None
+    r2 = model_metrics.get("r2")
+    try:
+        r2 = float(r2)
+    except (TypeError, ValueError):
+        return None
+    return r2 if np.isfinite(r2) else None
+
+
+def resolve_effective_target_choice(strategy, target_name, serve_r2_floor=None):
+    """Comme resolve_target_choice, mais avec un garde-fou applique AU MOMENT DU SERVICE :
+    si la strategie dit "model" alors que le R2 hors-echantillon du modele est < seuil
+    (par defaut 0.0 => pire qu'une simple moyenne), on retombe sur "constant". Cela
+    protege meme quand model_strategy.json est perime (genere avant l'ajout du garde-fou
+    a l'entrainement). Ne change jamais un choix "baseline_history" ou "constant" deja pose."""
+    choice = resolve_target_choice(strategy, target_name)
+    if choice != "model":
+        return choice
+
+    targets = strategy.get("targets") if isinstance(strategy, dict) else {}
+    target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
+
+    floor = serve_r2_floor
+    if floor is None and isinstance(target_entry, dict):
+        try:
+            floor = float(target_entry.get("serve_r2_floor"))
+        except (TypeError, ValueError):
+            floor = None
+    if floor is None:
+        floor = 0.0
+
+    model_r2 = _extract_target_model_r2(target_entry)
+    if model_r2 is not None and model_r2 < float(floor):
+        return "constant"
+    return "model"
+
+
 def resolve_target_constant(strategy, target_name, default=0.0):
     targets = strategy.get("targets") if isinstance(strategy, dict) else {}
     target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
