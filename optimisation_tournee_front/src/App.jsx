@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import './App.css'
 import CoveragePlanner from './CoveragePlanner'
 import SalesCoveragePlanner from './SalesCoveragePlanner'
@@ -28,6 +28,8 @@ import {
   formatDurationSeconds
 } from './tourRouteUtils'
 import { filterVisibleDashboardRows } from './dashboardRows.js'
+import { useAuth } from './useAuth.js'
+import Login from './Login.jsx'
 
 const JOURS_TO_INDEX = {
   Dimanche: 0,
@@ -109,6 +111,7 @@ function getClientSelectionKey(row) {
 }
 
 function App() {
+  const auth = useAuth()
   const [activeModule, setActiveModule] = useState('dashboard')
   const [loading, setLoading] = useState(false)
   const [erreur, setErreur] = useState(null)
@@ -148,9 +151,17 @@ function App() {
   })
 
   useEffect(() => {
+    // Cet effet ne tourne qu'au montage ([] deps) : sans la garde ci-dessous, il partirait
+    // AVANT la connexion (les hooks s'executent meme quand le rendu courant est <Login/>),
+    // echouerait en 401 faute de token, et ne se relancerait jamais apres coup -> listes
+    // Commercial/Route restent vides pour toujours meme une fois connecte.
+    if (!auth.isAuthenticated) {
+      return undefined
+    }
+
     let isMounted = true
 
-    axios.get(`${API_URL}/api/tournees/options`).then(res => {
+    apiClient.get(`${API_URL}/api/tournees/options`).then(res => {
       if (!isMounted) return
       const r = Array.isArray(res.data?.routes) ? res.data.routes : []
       const c = Array.isArray(res.data?.commerciaux) ? res.data.commerciaux : []
@@ -184,7 +195,7 @@ function App() {
     return () => {
       isMounted = false
     }
-  }, [])
+  }, [auth.isAuthenticated])
 
   useEffect(() => {
     if (!navigator.geolocation) return
@@ -264,7 +275,7 @@ function App() {
           isValidationModalOpen,
           manualOrderLocked
         },
-        requestPlan: () => axios.get(`${API_URL}/api/tournees/plan`, {
+        requestPlan: () => apiClient.get(`${API_URL}/api/tournees/plan`, {
           params: {
             date_precise: effectiveDatePrecise,
             date_debut: periode?.date_debut,
@@ -328,7 +339,7 @@ function App() {
     if (window.confirm("Le systeme se met a jour automatiquement. Voulez-vous lancer un reentrainement manuel maintenant ?")) {
       setIsTraining(true)
       try {
-        const res = await axios.post(`${API_URL}/api/train-ia`)
+        const res = await apiClient.post(`${API_URL}/api/train-ia`)
         alert(res.data.message)
       } catch (err) {
         alert(err?.response?.data?.message || "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide.")
@@ -721,7 +732,7 @@ function App() {
         stops
       }
 
-      const response = await axios.post(`${API_URL}/api/tournees/plan/validate`, payload, {
+      const response = await apiClient.post(`${API_URL}/api/tournees/plan/validate`, payload, {
         timeout: 20000
       })
 
@@ -744,8 +755,24 @@ function App() {
     }
   }
 
+  if (!auth.isAuthenticated) {
+    return <Login />
+  }
+
   return (
     <div style={{ padding: '20px 40px', fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+        <span style={{ color: '#64748b', fontWeight: 600 }}>
+          {auth.isManager ? 'Responsable' : 'Commercial'} {auth.code ? `(${auth.code})` : ''}
+        </span>
+        <button
+          type="button"
+          onClick={auth.logout}
+          style={{ padding: '6px 14px', borderRadius: '999px', border: '1px solid #cbd5e1', backgroundColor: 'white', cursor: 'pointer' }}
+        >
+          Se deconnecter
+        </button>
+      </div>
       <div style={{ display: 'flex', gap: '12px', marginBottom: '24px', flexWrap: 'wrap' }}>
         {plannerModules.map(module => (
           <button
@@ -823,18 +850,20 @@ function App() {
 
         <button
           onClick={entrainerIA}
-          disabled={isTraining}
+          disabled={isTraining || !auth.isManager}
+          title={auth.isManager ? undefined : 'Reserve au responsable.'}
           style={{
             padding: '10px 20px',
             backgroundColor: isTraining ? '#fd7e14' : '#20c997',
             color: 'white',
             border: 'none',
             borderRadius: '8px',
-            cursor: isTraining ? 'wait' : 'pointer',
+            cursor: isTraining || !auth.isManager ? 'not-allowed' : 'pointer',
             fontWeight: 'bold',
             fontSize: '14px',
             boxShadow: '0 4px 6px rgba(0,0,0,0.1)',
-            transition: '0.3s'
+            transition: '0.3s',
+            opacity: auth.isManager ? 1 : 0.5
           }}
         >
           {isTraining ? 'Reentrainement manuel en cours...' : 'Forcer un reentrainement IA'}
@@ -1052,27 +1081,48 @@ function App() {
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid #e9ecef' }}>
                           {isRecouvrementMode ? (
                             <div>
-                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                              {row.expected_collection_confidence === 'not_estimable' ? (
                                 <div
                                   style={{
-                                    minWidth: '96px',
+                                    display: 'inline-block',
                                     padding: '6px 8px',
                                     borderRadius: '6px',
-                                    border: '1px solid #e4e7ec',
-                                    backgroundColor: '#f8fafc',
+                                    border: '1px solid #f3d9a8',
+                                    backgroundColor: '#fff8ec',
                                     fontWeight: '700',
-                                    color: '#0d6efd',
-                                    textAlign: 'right'
+                                    color: '#a15c00'
                                   }}
                                 >
-                                  {Number(row.collecte_prevue || row.chiffre_brut || row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                                  Non estimable
                                 </div>
-                                <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
-                              </div>
+                              ) : (
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                  <div
+                                    style={{
+                                      minWidth: '96px',
+                                      padding: '6px 8px',
+                                      borderRadius: '6px',
+                                      border: '1px solid #e4e7ec',
+                                      backgroundColor: '#f8fafc',
+                                      fontWeight: '700',
+                                      color: '#0d6efd',
+                                      textAlign: 'right'
+                                    }}
+                                  >
+                                    {Number(row.collecte_prevue || row.chiffre_brut || row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
+                                  </div>
+                                  <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
+                                </div>
+                              )}
                               <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
                                 Encours: {(Number(row.encours_credit || 0)).toFixed(1)} TND
                                 {Number(row.is_due_today || 0) === 1 ? ' - Echeance atteinte' : ''}
                               </div>
+                              {row.expected_collection_confidence === 'not_estimable' ? (
+                                <div style={{ fontSize: '11px', color: '#a15c00', marginTop: '2px' }}>
+                                  Verifier le montant sur place (historique insuffisant)
+                                </div>
+                              ) : null}
                             </div>
                           ) : (
                             <>
@@ -1401,19 +1451,19 @@ function App() {
                 <button
                   type="button"
                   onClick={openValidationModal}
-                  disabled={Boolean(validationDisabledReason)}
-                  title={validationDisabledReason || 'Enregistrer ce plan de route dans la base'}
+                  disabled={Boolean(validationDisabledReason) || !auth.isManager}
+                  title={validationDisabledReason || (auth.isManager ? 'Enregistrer ce plan de route dans la base' : 'Reserve au responsable.')}
                   style={{
                     flex: 1,
                     padding: '12px',
-                    backgroundColor: validationDisabledReason ? '#94a3b8' : '#0d6efd',
+                    backgroundColor: (validationDisabledReason || !auth.isManager) ? '#94a3b8' : '#0d6efd',
                     color: 'white',
                     border: 'none',
                     borderRadius: '6px',
                     fontWeight: 'bold',
-                    cursor: validationDisabledReason ? 'not-allowed' : 'pointer',
+                    cursor: (validationDisabledReason || !auth.isManager) ? 'not-allowed' : 'pointer',
                     transition: '0.2s',
-                    opacity: validationDisabledReason && !validationLoading ? 0.8 : 1
+                    opacity: (validationDisabledReason || !auth.isManager) && !validationLoading ? 0.8 : 1
                   }}
                 >
                   {validationLoading ? 'Validation en cours...' : 'Valider le Plan de Route'}

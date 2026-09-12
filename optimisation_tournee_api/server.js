@@ -138,6 +138,13 @@ const {
   SALES_SCORE_VERSION
 } = require('./sales_prediction_core')
 const unifiedSalesTours = require('./sales_tour_lifecycle_service')
+const {
+  authenticateUser,
+  signAppToken,
+  isAuthorizedForCommercial,
+  verifyJwt,
+  requireManager
+} = require('./auth_service')
 require('dotenv').config()
 
 const app = express()
@@ -206,6 +213,33 @@ app.get(['/health/ready', '/readyz'], async (req, res) => {
     timestamp: new Date().toISOString()
   })
 })
+
+// --- Authentification ---
+// Route publique, enregistree AVANT le middleware verifyJwt ci-dessous : Express essaie
+// les routes dans l'ordre de declaration, donc /api/auth/login n'est jamais intercepte
+// par le middleware qui protege le reste de /api (pas besoin d'une liste d'exclusion).
+app.post('/api/auth/login', async (req, res) => {
+  try {
+    const { login, password } = req.body || {}
+    const user = await authenticateUser(queryAsync, login, password)
+    if (!user) {
+      return res.status(401).json({ status: 'error', message: 'Identifiants invalides.' })
+    }
+    res.json({
+      status: 'ok',
+      token: signAppToken(user),
+      role: user.role,
+      code: user.code,
+      commercial_code: user.commercial_code
+    })
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message })
+  }
+})
+
+// Toute route /api/* declaree APRES ce middleware exige un JWT valide (req.user rempli).
+// /health*, ci-dessus, et /api/auth/login restent ouverts.
+app.use('/api', verifyJwt)
 
 const apiDir = __dirname
 const SALES_V2_AUTO_LEARNING_ENABLED = parseBooleanEnv(
@@ -9372,7 +9406,7 @@ function runManualTraining(res) {
   })
 }
 
-app.post('/api/train-ia', (req, res) => {
+app.post('/api/train-ia', requireManager, (req, res) => {
   console.log("Lancement d'un reentrainement manuel IA...")
   runManualTraining(res)
 })
@@ -9503,7 +9537,7 @@ app.get('/api/tournees/options', async (req, res) => {
   }
 })
 
-app.post('/api/tournees/coverage-plan/validate', async (req, res) => {
+app.post('/api/tournees/coverage-plan/validate', requireManager, async (req, res) => {
   return handleCoveragePlanValidationRoute(req, res)
 })
 
@@ -9551,7 +9585,7 @@ function recoveryLifecycleErrorResponse(res, error, fallbackMessage) {
 }
 
 // PLANNED -> IN_PROGRESS : le commercial demarre la tournee. Aucun paiement implique.
-app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/start', async (req, res) => {
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
@@ -9566,7 +9600,7 @@ app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/start', a
 // IN_PROGRESS -> COMPLETED : autorise uniquement si chaque client garde a un resultat reel.
 // `force=1` cloture quand meme, les clients sans resultat restant OUTCOME_NOT_RECORDED
 // (jamais consideres comme recouvres).
-app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete', async (req, res) => {
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
     const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
@@ -9589,6 +9623,14 @@ app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete'
 app.put('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const result = await recordRecoveryVisitOutcome(queryAsync, {
       tourneeCode: req.params?.tourneeCode,
@@ -9616,7 +9658,7 @@ app.put('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:c
 })
 
 // Retire un client de la tournee active (avant ou pendant l'execution).
-app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/remove', async (req, res) => {
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/remove', requireManager, async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
@@ -9628,7 +9670,7 @@ app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:
   }
 })
 
-app.post('/api/tournees/plan/validate', async (req, res) => {
+app.post('/api/tournees/plan/validate', requireManager, async (req, res) => {
   const payload = req.body || {}
   const commercialCode = String(payload.commercial_code || '').trim()
   const commercialLabel = String(payload.commercial_label || `Commercial ${commercialCode}`).trim()
@@ -9759,7 +9801,7 @@ function dashboardSalesLifecycleErrorResponse(res, error, fallbackMessage) {
   })
 }
 
-app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/start', async (req, res) => {
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
   try {
     await ensureDashboardSalesLifecycleTables(queryAsync)
     // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
@@ -9777,7 +9819,12 @@ app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:cli
   try {
     await ensureDashboardSalesLifecycleTables(queryAsync)
     // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
-    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const ownedTour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial' && !isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+      return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+    }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const result = await recordDashboardSalesVisitOutcome(queryAsync, {
       tourneeCode: req.params?.tourneeCode,
@@ -9821,7 +9868,7 @@ app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:cli
   }
 })
 
-app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', async (req, res) => {
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
   try {
     await ensureDashboardSalesLifecycleTables(queryAsync)
     // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
@@ -9883,7 +9930,7 @@ app.get('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/comparison',
 // Supprime (soft-delete) une tournee vente TERMINEE de la liste de consultation. Ne touche
 // jamais une tournee encore Planifiee/En cours (retrait volontaire uniquement, jamais un
 // nettoyage silencieux d'un plan actif).
-app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', async (req, res) => {
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', requireManager, async (req, res) => {
   try {
     const normalizedCode = String(req.params?.tourneeCode || '').trim()
     if (!normalizedCode) {
@@ -9980,7 +10027,7 @@ app.get('/api/tournees/sales/validated-tours/:tourneeCode', async (req, res) => 
   }
 })
 
-app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', async (req, res) => {
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', requireManager, async (req, res) => {
   try {
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
     const result = await unifiedSalesTours.startUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, commercialCode)
@@ -9993,6 +10040,14 @@ app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', async (req, r
 
 app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
   try {
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode).catch(() => null)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const result = await unifiedSalesTours.recordUnifiedSalesVisitOutcome(unifiedSalesTourDeps(), {
       tourneeCode: req.params?.tourneeCode,
@@ -10014,7 +10069,7 @@ app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/ou
   }
 })
 
-app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', async (req, res) => {
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
   try {
     const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
@@ -10035,7 +10090,7 @@ app.get('/api/tournees/sales/validated-tours/:tourneeCode/comparison', async (re
   }
 })
 
-app.post('/api/tournees/sales/validated-tours/:tourneeCode/delete', async (req, res) => {
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/delete', requireManager, async (req, res) => {
   try {
     const result = await unifiedSalesTours.deleteUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode)
     return res.json({ status: 'success', ...result })
@@ -10448,7 +10503,7 @@ app.get('/api/tournees/next-best-visits/visit-feedback', async (req, res) => {
   }
 })
 
-app.post('/api/tournees/next-best-visits/validate', async (req, res) => {
+app.post('/api/tournees/next-best-visits/validate', requireManager, async (req, res) => {
   return handleNextBestVisitValidationRoute(req, res)
 })
 
@@ -10457,6 +10512,14 @@ app.put('/api/tournees/next-best-visits/visit-feedback/:plannedVisitId', async (
   const rawBody = req.body && typeof req.body === 'object' ? req.body : {}
 
   try {
+    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
+    // le faire que sur SA PROPRE visite planifiee (le manager, lui, peut agir pour n'importe qui).
+    if (req.user.role === 'commercial') {
+      const [existing] = await fetchSalesVisitFeedbackRecords(queryAsync, { plannedVisitIds: [plannedVisitId] })
+      if (!isAuthorizedForCommercial(req.user, existing?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette visite ne vous appartient pas.' })
+      }
+    }
     const record = await upsertSalesVisitFeedback(queryAsync, rawBody, plannedVisitId, {
       updateOnly: true
     })
@@ -10522,7 +10585,7 @@ app.get('/api/tournees/next-best-visits/validated-tours/:tourneeCode', async (re
   }
 })
 
-app.post('/api/tournees/next-best-visits/validated-tours/:tourneeCode/complete', async (req, res) => {
+app.post('/api/tournees/next-best-visits/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
   try {
     const tour = await completeValidatedTour(queryAsync, req.params?.tourneeCode)
     return res.json({

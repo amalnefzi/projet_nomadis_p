@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import './CoveragePlanner.css'
 import {
   DEFAULT_COVERAGE_PERIOD_DAYS,
@@ -31,6 +31,7 @@ import {
   formatDurationSeconds
 } from './tourRouteUtils'
 import { API_URL } from './apiConfig'
+import { useAuth } from './useAuth.js'
 
 const REQUEST_TIMEOUT_MS = 240000
 const OPTIONS_REQUEST_TIMEOUT_MS = 20000
@@ -761,6 +762,7 @@ function CommercialMultiSelect({
 }
 
 export default function CoveragePlanner() {
+  const auth = useAuth()
   const [filters, setFilters] = useState({
     start_date: todayIsoDate(),
     period_days: String(DEFAULT_COVERAGE_PERIOD_DAYS),
@@ -842,7 +844,8 @@ export default function CoveragePlanner() {
   const validationBlockedByIntegrity = planIsInfeasible
   const validationButtonDisabled = selectedBlockValidationState.phase === 'validating' ||
     selectedBlockValidated ||
-    validationBlockedByIntegrity
+    validationBlockedByIntegrity ||
+    !auth.isManager
   // "Valider le plan" enregistre l'itineraire pour execution. Ce N'EST PAS un encaissement :
   // aucun paiement n'est enregistre a cette etape (cf. cycle de vie de la tournee).
   const validationButtonLabel = selectedBlockValidationState.phase === 'validating'
@@ -868,7 +871,7 @@ export default function CoveragePlanner() {
       setOptionsError(null)
 
       try {
-        const response = await axios.get(`${API_URL}/api/tournees/options`, {
+        const response = await apiClient.get(`${API_URL}/api/tournees/options`, {
           timeout: OPTIONS_REQUEST_TIMEOUT_MS,
           params: { t: Date.now() }
         })
@@ -927,7 +930,7 @@ export default function CoveragePlanner() {
         throw new Error('Choisis au moins un commercial.')
       }
 
-      const generationResponse = await axios.post(`${API_URL}/api/tournees/coverage-plan`, payload, {
+      const generationResponse = await apiClient.post(`${API_URL}/api/tournees/coverage-plan`, payload, {
         timeout: REQUEST_TIMEOUT_MS
       })
       const generationData = generationResponse.data
@@ -1006,7 +1009,7 @@ export default function CoveragePlanner() {
     }))
 
     try {
-      const response = await axios.post(
+      const response = await apiClient.post(
         `${API_URL}/api/tournees/coverage-plan/validate`,
         payload,
         {

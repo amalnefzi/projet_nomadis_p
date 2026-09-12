@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import {
   buildSalesVisitFeedbackDraft,
@@ -64,7 +64,7 @@ export default function SalesVisitFeedbackPanel({
       setLoading(true)
       setError(null)
       try {
-        const response = await axios.get(`${API_URL}/api/tournees/next-best-visits/visit-feedback`, {
+        const response = await apiClient.get(`${API_URL}/api/tournees/next-best-visits/visit-feedback`, {
           timeout: FEEDBACK_REQUEST_TIMEOUT_MS,
           params: {
             planned_visit_ids: plannedVisitIds
@@ -179,7 +179,7 @@ export default function SalesVisitFeedbackPanel({
     setError(null)
 
     try {
-      const response = await axios.put(
+      const response = await apiClient.put(
         `${API_URL}/api/tournees/next-best-visits/visit-feedback/${encodeURIComponent(plannedVisitId)}`,
         payload,
         {

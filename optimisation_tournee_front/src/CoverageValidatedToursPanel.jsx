@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
 import { buildGoogleMapsUrl, formatDistanceMeters, formatDurationSeconds } from './tourRouteUtils'
+import { useAuth } from './useAuth.js'
 import {
   buildRecoveryValidatedToursParams,
   buildRecoveryValidatedTourHeaderModel,
@@ -74,6 +75,7 @@ function newDraft() {
 }
 
 export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
+  const auth = useAuth()
   const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
   const [tours, setTours] = useState([])
@@ -91,7 +93,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     setSelectedTourneeCode(null)
     setDetailState({ loading: false, error: null, tour: null })
     try {
-      const response = await axios.get(LIST_ENDPOINT, {
+      const response = await apiClient.get(LIST_ENDPOINT, {
         timeout: REQUEST_TIMEOUT_MS,
         params: buildRecoveryValidatedToursParams(filters)
       })
@@ -123,7 +125,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     setDetailState({ loading: true, error: null, tour: null })
     setActionState({ busy: false, error: null, message: null })
     try {
-      const response = await axios.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
+      const response = await apiClient.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
       applyTourPayload(response.data?.tour || null)
     } catch (error) {
       setDetailState({
@@ -185,7 +187,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
   const handleStart = useCallback(() => {
     if (!selectedTourneeCode) return
     runAction(
-      () => axios.post(`${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/start`, { commercial_code: commercialCode }, { timeout: REQUEST_TIMEOUT_MS }),
+      () => apiClient.post(`${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/start`, { commercial_code: commercialCode }, { timeout: REQUEST_TIMEOUT_MS }),
       'Tournee demarree (statut : En cours).'
     )
   }, [selectedTourneeCode, commercialCode, runAction])
@@ -196,7 +198,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
       return
     }
     runAction(
-      () => axios.post(
+      () => apiClient.post(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/complete${force ? '?force=1' : ''}`,
         { commercial_code: commercialCode },
         { timeout: REQUEST_TIMEOUT_MS }
@@ -211,7 +213,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
       return
     }
     runAction(
-      () => axios.post(
+      () => apiClient.post(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/clients/${encodeURIComponent(clientCode)}/remove`,
         { commercial_code: commercialCode },
         { timeout: REQUEST_TIMEOUT_MS }
@@ -236,7 +238,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     }
     const payload = buildRecoveryOutcomePayload(draft, { commercialCode })
     runAction(
-      () => axios.put(
+      () => apiClient.put(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/clients/${encodeURIComponent(row.clientCode)}/outcome`,
         payload,
         { timeout: REQUEST_TIMEOUT_MS }
@@ -327,7 +329,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
 
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     {isPlanned ? (
-                      <button type="button" style={{ ...S.primaryBtn, ...(actionState.busy ? S.disabledBtn : {}) }} onClick={handleStart} disabled={actionState.busy}>
+                      <button type="button" style={{ ...S.primaryBtn, ...((actionState.busy || !auth.isManager) ? S.disabledBtn : {}) }} onClick={handleStart} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
                         Demarrer la tournee
                       </button>
                     ) : null}
@@ -335,15 +337,15 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
                       <>
                         <button
                           type="button"
-                          style={{ ...S.primaryBtn, ...((actionState.busy || !completeReady) ? S.disabledBtn : {}) }}
+                          style={{ ...S.primaryBtn, ...((actionState.busy || !completeReady || !auth.isManager) ? S.disabledBtn : {}) }}
                           onClick={() => handleComplete(false)}
-                          disabled={actionState.busy || !completeReady}
-                          title={completeReady ? '' : 'Chaque client garde doit avoir un resultat de visite enregistre.'}
+                          disabled={actionState.busy || !completeReady || !auth.isManager}
+                          title={!auth.isManager ? 'Reserve au responsable.' : (completeReady ? '' : 'Chaque client garde doit avoir un resultat de visite enregistre.')}
                         >
                           Terminer la tournee
                         </button>
                         {!completeReady ? (
-                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy}>
+                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
                             Terminer quand meme ({progress.pending} sans resultat)
                           </button>
                         ) : null}
@@ -454,7 +456,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
                                         Enregistrer
                                       </button>
                                       {!row.outcomeRecorded ? (
-                                        <button type="button" style={S.dangerBtn} onClick={() => handleRemoveClient(row.clientCode)} disabled={actionState.busy}>
+                                        <button type="button" style={S.dangerBtn} onClick={() => handleRemoveClient(row.clientCode)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
                                           Supprimer ce client
                                         </button>
                                       ) : null}

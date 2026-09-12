@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap.jsx'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
@@ -12,6 +12,7 @@ import {
   normalizeValidatedTourSummaries
 } from './salesValidatedTours.js'
 import { buildSalesVisitFeedbackPayload } from './salesCoverageDetails.js'
+import { useAuth } from './useAuth.js'
 import {
   addBasketDraftLine,
   buildActualProductsPayload,
@@ -120,6 +121,7 @@ function validateOutcomeDraft(draft = {}) {
 }
 
 export default function SalesValidatedToursPanel({ commerciaux = [] }) {
+  const auth = useAuth()
   const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
   const [tours, setTours] = useState([])
@@ -139,7 +141,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setActionState({ busy: false, error: null, message: null })
     setComparisonState({ loading: false, error: null, data: null })
     try {
-      const response = await axios.get(
+      const response = await apiClient.get(
         `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(tourneeCode)}`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
@@ -157,7 +159,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
   const runSearch = useCallback(async () => {
     setSearchState({ loading: true, error: null, hasSearched: true })
     try {
-      const response = await axios.get(`${API_URL}/api/tournees/sales/validated-tours`, {
+      const response = await apiClient.get(`${API_URL}/api/tournees/sales/validated-tours`, {
         timeout: REQUEST_TIMEOUT_MS,
         params: buildValidatedToursSearchParams(filters)
       })
@@ -205,7 +207,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     }
     setActionState({ busy: true, error: null, message: null })
     try {
-      const response = await axios.post(
+      const response = await apiClient.post(
         `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete`,
         {},
         { timeout: REQUEST_TIMEOUT_MS }
@@ -225,7 +227,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     if (!selectedTourneeCode) return
     setComparisonState({ loading: true, error: null, data: null })
     try {
-      const response = await axios.get(
+      const response = await apiClient.get(
         `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/comparison`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
@@ -287,7 +289,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
 
     setActionState({ busy: true, error: null, message: null })
     try {
-      await axios.put(
+      await apiClient.put(
         `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/clients/${encodeURIComponent(row.clientCode)}/outcome`,
         payload,
         { timeout: REQUEST_TIMEOUT_MS }
@@ -377,9 +379,10 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     <button
                       type="button"
-                      style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete) ? S.disabledBtn : {}) }}
+                      style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !auth.isManager) ? S.disabledBtn : {}) }}
                       onClick={completeTour}
-                      disabled={actionState.busy || !header.canComplete}
+                      disabled={actionState.busy || !header.canComplete || !auth.isManager}
+                      title={auth.isManager ? '' : 'Reserve au responsable.'}
                     >
                       {actionState.busy ? 'Cloture en cours...' : header.isCompleted ? 'Tournee terminee' : 'Terminer la tournee (validation finale)'}
                     </button>

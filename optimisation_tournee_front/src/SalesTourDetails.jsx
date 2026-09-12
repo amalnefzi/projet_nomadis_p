@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap.jsx'
 import {
@@ -20,6 +20,7 @@ import {
   shouldStartSalesValidationRequest,
   shouldApplySalesValidationResponse
 } from './salesTourValidation.js'
+import { useAuth } from './useAuth.js'
 
 const VALIDATION_REQUEST_TIMEOUT_MS = 40000
 
@@ -43,6 +44,7 @@ export default function SalesTourDetails({
   loadingPredictionItems = [],
   routePlan = null
 }) {
+  const auth = useAuth()
   const resolvedBlock = block && typeof block === 'object' ? block : {}
   const resolvedHeader = header && typeof header === 'object' ? header : {}
   const routeUrl = buildGoogleMapsUrl(routePlan?.origin, routePlan?.orderedStops)
@@ -102,7 +104,7 @@ export default function SalesTourDetails({
     ? validationRequestState.message
     : (restoredValidationState.message || null)
   const validationBlockedByRouteLoading = Boolean(routePlan?.loading)
-  const validationButtonDisabled = validationRequestState.phase === 'validating' || effectiveValidated || validationBlockedByRouteLoading
+  const validationButtonDisabled = validationRequestState.phase === 'validating' || effectiveValidated || validationBlockedByRouteLoading || !auth.isManager
   const validationButtonLabel = validationRequestState.phase === 'validating'
     ? 'Validation en cours...'
     : effectiveValidated
@@ -155,7 +157,7 @@ export default function SalesTourDetails({
     }))
 
     try {
-      const response = await axios.post(
+      const response = await apiClient.post(
         `${API_URL}/api/tournees/next-best-visits/validate`,
         payload,
         {
@@ -287,6 +289,7 @@ export default function SalesTourDetails({
                 className="sales-coverage-submit"
                 onClick={handleValidateTour}
                 disabled={validationButtonDisabled}
+                title={auth.isManager ? '' : 'Reserve au responsable.'}
               >
                 {validationButtonLabel}
                 </button>

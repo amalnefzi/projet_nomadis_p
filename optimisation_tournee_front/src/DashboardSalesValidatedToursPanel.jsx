@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import axios from 'axios'
+import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
 import { buildGoogleMapsUrl, formatDistanceMeters, formatDurationSeconds } from './tourRouteUtils'
+import { useAuth } from './useAuth.js'
 import {
   DASHBOARD_SALES_EXECUTION_STATUS_OPTIONS,
   DASHBOARD_SALES_TOUR_STATUS_LABELS,
@@ -96,6 +97,7 @@ function newDraft() {
 }
 
 export default function DashboardSalesValidatedToursPanel({ commerciaux = [], initialTourneeCode = null }) {
+  const auth = useAuth()
   const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
   const [tours, setTours] = useState([])
@@ -116,7 +118,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     setActionState({ busy: false, error: null, message: null })
     setComparisonState({ loading: false, error: null, data: null })
     try {
-      const response = await axios.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
+      const response = await apiClient.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
       setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
       setDrafts({})
     } catch (error) {
@@ -131,7 +133,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
   const runSearch = useCallback(async (preferredTourneeCode = null) => {
     setSearchState({ loading: true, error: null, hasSearched: true })
     try {
-      const response = await axios.get(LIST_ENDPOINT, {
+      const response = await apiClient.get(LIST_ENDPOINT, {
         timeout: REQUEST_TIMEOUT_MS,
         params: buildDashboardSalesValidatedToursParams(filters)
       })
@@ -215,7 +217,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
   const handleStart = useCallback(() => {
     if (!selectedTourneeCode) return
     runAction(
-      () => axios.post(`${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/start`, { commercial_code: commercialCode }, { timeout: REQUEST_TIMEOUT_MS }),
+      () => apiClient.post(`${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/start`, { commercial_code: commercialCode }, { timeout: REQUEST_TIMEOUT_MS }),
       'Tournee demarree (statut : En cours).'
     )
   }, [selectedTourneeCode, commercialCode, runAction])
@@ -226,7 +228,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
       return
     }
     runAction(
-      () => axios.post(
+      () => apiClient.post(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/complete${force ? '?force=1' : ''}`,
         { commercial_code: commercialCode },
         { timeout: REQUEST_TIMEOUT_MS }
@@ -284,7 +286,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     const draftWithBasket = { ...draft, actualProducts: buildActualProductsPayload(draft.basketLines || []) }
     const payload = { ...buildDashboardSalesOutcomePayload(draftWithBasket), commercial_code: commercialCode }
     runAction(
-      () => axios.put(
+      () => apiClient.put(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/clients/${encodeURIComponent(row.clientCode)}/outcome`,
         payload,
         { timeout: REQUEST_TIMEOUT_MS }
@@ -297,7 +299,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     if (!selectedTourneeCode) return
     setComparisonState({ loading: true, error: null, data: null })
     try {
-      const response = await axios.get(
+      const response = await apiClient.get(
         `${LIST_ENDPOINT}/${encodeURIComponent(selectedTourneeCode)}/comparison`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
@@ -318,7 +320,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     }
     setDeleteState({ busyCode: tourneeCode, error: null })
     try {
-      await axios.post(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}/delete`, {}, { timeout: REQUEST_TIMEOUT_MS })
+      await apiClient.post(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}/delete`, {}, { timeout: REQUEST_TIMEOUT_MS })
       setDeleteState({ busyCode: null, error: null })
       if (selectedTourneeCode === tourneeCode) {
         setSelectedTourneeCode(null)
@@ -398,9 +400,10 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                 {tour.status === 'COMPLETED' ? (
                   <button
                     type="button"
-                    style={{ ...S.dangerBtn, justifySelf: 'start', ...(deleteState.busyCode === tour.tourneeCode ? S.disabledBtn : {}) }}
+                    style={{ ...S.dangerBtn, justifySelf: 'start', ...((deleteState.busyCode === tour.tourneeCode || !auth.isManager) ? S.disabledBtn : {}) }}
                     onClick={e => handleDeleteTour(tour.tourneeCode, e)}
-                    disabled={deleteState.busyCode === tour.tourneeCode}
+                    disabled={deleteState.busyCode === tour.tourneeCode || !auth.isManager}
+                    title={auth.isManager ? '' : 'Reserve au responsable.'}
                   >
                     {deleteState.busyCode === tour.tourneeCode ? 'Suppression...' : 'Supprimer'}
                   </button>
@@ -431,7 +434,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
 
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     {isPlanned ? (
-                      <button type="button" style={{ ...S.primaryBtn, ...(actionState.busy ? S.disabledBtn : {}) }} onClick={handleStart} disabled={actionState.busy}>
+                      <button type="button" style={{ ...S.primaryBtn, ...((actionState.busy || !auth.isManager) ? S.disabledBtn : {}) }} onClick={handleStart} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
                         Demarrer la tournee
                       </button>
                     ) : null}
@@ -439,15 +442,15 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                       <>
                         <button
                           type="button"
-                          style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete) ? S.disabledBtn : {}) }}
+                          style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !auth.isManager) ? S.disabledBtn : {}) }}
                           onClick={() => handleComplete(false)}
-                          disabled={actionState.busy || !header.canComplete}
-                          title={header.canComplete ? '' : 'Chaque client doit avoir un resultat de visite enregistre.'}
+                          disabled={actionState.busy || !header.canComplete || !auth.isManager}
+                          title={!auth.isManager ? 'Reserve au responsable.' : (header.canComplete ? '' : 'Chaque client doit avoir un resultat de visite enregistre.')}
                         >
                           Terminer la tournee (validation finale)
                         </button>
                         {!header.canComplete ? (
-                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy}>
+                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
                             Terminer quand meme ({header.clientsPendingOutcome.length} sans resultat)
                           </button>
                         ) : null}
