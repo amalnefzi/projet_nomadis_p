@@ -226,12 +226,13 @@ async function recordUnifiedSalesVisitOutcome(deps, params) {
   const engine = await resolveSalesTourEngine(queryAsync, tourneeCode)
 
   if (engine === 'plan_v2') {
-    // Resout planned_visit_id a partir de (tournee, client).
+    // Resout planned_visit_id (+ identite figee a la validation) a partir de (tournee, client).
     const rows = await queryAsync(
-      `SELECT planned_visit_id FROM sales_v2_visit_feedback WHERE tournee_code = ? AND client_code = ? LIMIT 1`,
+      `SELECT planned_visit_id, commercial_code, planned_date FROM sales_v2_visit_feedback WHERE tournee_code = ? AND client_code = ? LIMIT 1`,
       [tourneeCode, clientCode]
     )
-    const plannedVisitId = rows && rows[0] ? String(rows[0].planned_visit_id) : null
+    const existingRow = rows && rows[0] ? rows[0] : null
+    const plannedVisitId = existingRow ? String(existingRow.planned_visit_id) : null
     if (!plannedVisitId) {
       const error = new Error(`Aucune visite planifiee pour le client ${clientCode} dans la tournee ${tourneeCode}.`)
       error.statusCode = 404
@@ -240,6 +241,8 @@ async function recordUnifiedSalesVisitOutcome(deps, params) {
     const record = await upsertSalesVisitFeedback(queryAsync, {
       tournee_code: tourneeCode,
       client_code: clientCode,
+      commercial_code: existingRow.commercial_code,
+      planned_date: existingRow.planned_date,
       execution_status: params.execution_status,
       purchase_made: params.purchase_made,
       actual_ca: params.actual_ca,

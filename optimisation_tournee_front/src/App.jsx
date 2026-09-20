@@ -118,7 +118,7 @@ function App() {
   const [topClientsInput, setTopClientsInput] = useState('')
   const [targetChiffreInput, setTargetChiffreInput] = useState('')
   const [isTraining, setIsTraining] = useState(false)
-  const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
+  const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {}, produits: [] })
   const [routeAutoAligned, setRouteAutoAligned] = useState(null)
   const [donneesTournee, setDonneesTournee] = useState(null)
   const [editableTournees, setEditableTournees] = useState([])
@@ -165,6 +165,7 @@ function App() {
       if (!isMounted) return
       const r = Array.isArray(res.data?.routes) ? res.data.routes : []
       const c = Array.isArray(res.data?.commerciaux) ? res.data.commerciaux : []
+      const p = Array.isArray(res.data?.produits) ? res.data.produits : []
       // Route reellement rattachee a chaque commercial (route dominante de ses clients
       // actifs) : sert a synchroniser automatiquement le select Route quand on change de
       // commercial, pour ne plus jamais se retrouver avec une combinaison route/commercial
@@ -172,7 +173,7 @@ function App() {
       const defaultRouteByCommercial = res.data?.default_route_by_commercial && typeof res.data.default_route_by_commercial === 'object'
         ? res.data.default_route_by_commercial
         : {}
-      setOptions({ routes: r, commerciaux: c, defaultRouteByCommercial })
+      setOptions({ routes: r, commerciaux: c, defaultRouteByCommercial, produits: p })
       setFiltres(prev => {
         let next = prev
         if (c.length && !prev.commercial) {
@@ -188,8 +189,8 @@ function App() {
     }).catch(error => {
       if (!isMounted) return
       console.error('Erreur chargement options tournees:', error)
-      setOptions({ routes: [], commerciaux: [], defaultRouteByCommercial: {} })
-      setErreur(error?.response?.data?.error || error?.message || 'Erreur chargement options tournees.')
+      setOptions({ routes: [], commerciaux: [], defaultRouteByCommercial: {}, produits: [] })
+      setErreur(error?.response?.data?.error || error?.response?.data?.message || error?.message || 'Erreur chargement options tournees.')
     })
 
     return () => {
@@ -747,7 +748,7 @@ function App() {
         window.alert(successMessage)
       }
     } catch (saveError) {
-      const errorMessage = saveError?.response?.data?.error || saveError?.message || "Impossible d'enregistrer la tournee finale."
+      const errorMessage = saveError?.response?.data?.error || saveError?.response?.data?.message || saveError?.message || "Impossible d'enregistrer la tournee finale."
       setValidationFeedback({ type: 'error', message: errorMessage })
       window.alert(errorMessage)
     } finally {
@@ -1625,6 +1626,7 @@ function App() {
       {filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation' ? (
         <DashboardSalesValidatedToursPanel
           commerciaux={options.commerciaux}
+          produits={options.produits}
           initialTourneeCode={dashboardVenteFocusTourCode}
         />
       ) : null}

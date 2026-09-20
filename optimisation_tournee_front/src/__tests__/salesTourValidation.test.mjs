@@ -5,13 +5,10 @@ import path from 'node:path'
 
 import {
   buildSalesBlockValidationPayload,
-  deriveSalesBlockValidationStatus,
+  resolveActiveValidatedTourHeader,
   shouldApplySalesValidationResponse,
   shouldStartSalesValidationRequest
 } from '../salesTourValidation.js'
-import {
-  buildSalesVisitFeedbackRecordIndex
-} from '../salesCoverageDetails.js'
 
 test('validation payload keeps one Sales V2 block only with exact identities and snapshot fields', () => {
   const payload = buildSalesBlockValidationPayload({
@@ -153,71 +150,6 @@ test('validation payload keeps 00152 and 152 as distinct exact fallback identiti
   )
 })
 
-test('validation state restores honestly from pending feedback rows carrying the same tournee code', () => {
-  const feedbackIndex = buildSalesVisitFeedbackRecordIndex([
-    {
-      planned_visit_id: 'sv2_visit_1',
-      execution_status: 'pending',
-      tournee_code: 'sales-v2-0001'
-    },
-    {
-      planned_visit_id: 'sv2_visit_2',
-      execution_status: 'pending',
-      tournee_code: 'sales-v2-0001'
-    }
-  ])
-
-  const restored = deriveSalesBlockValidationStatus([
-    { plannedVisitId: 'sv2_visit_1' },
-    { plannedVisitId: 'sv2_visit_2' }
-  ], feedbackIndex)
-
-  assert.deepEqual(restored, {
-    validated: true,
-    matchedCount: 2,
-    totalCount: 2,
-    tourneeCode: 'sales-v2-0001',
-    message: 'Tournee deja validee (sales-v2-0001).'
-  })
-})
-
-test('validation state stays blocked when feedback rows are missing or inconsistent', () => {
-  const feedbackIndex = buildSalesVisitFeedbackRecordIndex([
-    {
-      planned_visit_id: 'sv2_visit_1',
-      execution_status: 'pending',
-      tournee_code: 'sales-v2-0001'
-    },
-    {
-      planned_visit_id: 'sv2_visit_2',
-      execution_status: 'pending',
-      tournee_code: 'sales-v2-0002'
-    }
-  ])
-
-  assert.equal(
-    deriveSalesBlockValidationStatus(
-      [
-        { plannedVisitId: 'sv2_visit_1' },
-        { plannedVisitId: 'sv2_missing' }
-      ],
-      feedbackIndex
-    ).validated,
-    false
-  )
-
-  assert.equal(
-    deriveSalesBlockValidationStatus(
-      [
-        { plannedVisitId: 'sv2_visit_1' },
-        { plannedVisitId: 'sv2_visit_2' }
-      ],
-      feedbackIndex
-    ).validated,
-    false
-  )
-})
-
 test('validation request helpers prevent double post and ignore obsolete async responses', () => {
   assert.equal(
     shouldStartSalesValidationRequest({
@@ -334,13 +266,13 @@ test('sales v2 validation ui allows deterministic fallback once loading is false
   )
 })
 
-test('sales v2 validation ui keeps feedback hidden before validation and activates it only from a real validated state', () => {
+test('sales v2 validation ui restores its validated state robustly and delegates visit-result entry to the consultation screen', () => {
   const detailsSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src', 'SalesTourDetails.jsx'),
     'utf8'
   )
-  const panelSource = fs.readFileSync(
-    path.resolve(process.cwd(), 'src', 'SalesVisitFeedbackPanel.jsx'),
+  const consultationSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'SalesValidatedToursPanel.jsx'),
     'utf8'
   )
   const plannerSource = fs.readFileSync(
@@ -351,11 +283,41 @@ test('sales v2 validation ui keeps feedback hidden before validation and activat
   assert.equal(detailsSource.includes('Valider et enregistrer cette tournee'), true)
   assert.equal(detailsSource.includes('Validation en cours...'), true)
   assert.equal(detailsSource.includes('Calcul de l itineraire en cours...'), true)
-  assert.equal(detailsSource.includes("validationRequestState.phase === 'success' || restoredValidationState.validated"), true)
-  assert.equal(detailsSource.includes('validated: effectiveValidated'), true)
+  assert.equal(detailsSource.includes("validationRequestState.phase === 'success'"), true)
+  assert.equal(detailsSource.includes('blockValidationLookup.validated'), true)
   assert.equal(detailsSource.includes('submitGuardRef.current = true'), true)
   assert.equal(detailsSource.includes('shouldApplySalesValidationResponse'), true)
-  assert.equal(panelSource.includes('Validez cette tournee avant de saisir le resultat des visites.'), true)
-  assert.equal(panelSource.includes('feedbackEditable ? ('), true)
+  // Un seul endroit pour saisir le resultat d'une visite : la consultation des tournees
+  // validees. Le plan ne duplique plus ce formulaire, il y renvoie l'utilisateur.
+  assert.equal(detailsSource.includes('SalesVisitFeedbackPanel'), false)
+  assert.equal(detailsSource.includes('Consulter les tournees validees'), true)
+  assert.equal(consultationSource.includes("!header.isCompleted"), true)
   assert.equal(plannerSource.includes('key={selectedBlockValidationKey}'), true)
+})
+
+test('resolveActiveValidatedTourHeader finds the active header by date and commercial code, ignoring hash-level client drift', () => {
+  const tours = [
+    { tournee_code: 'sales-v2-2026-08-28-VL1900', date: '2026-08-28', commercial_code: 'VL1900', status: 'validated' },
+    { tournee_code: 'sales-v2-2026-08-27-VL1900', date: '2026-08-27', commercial_code: 'VL1900', status: 'replaced' },
+    { tournee_code: 'sales-v2-2026-08-28-C02', date: '2026-08-28', commercial_code: 'C02', status: 'in_progress' }
+  ]
+
+  assert.deepEqual(
+    resolveActiveValidatedTourHeader(tours, { date: '2026-08-28', commercialCode: 'VL1900' }),
+    { tourneeCode: 'sales-v2-2026-08-28-VL1900', status: 'validated' }
+  )
+  assert.deepEqual(
+    resolveActiveValidatedTourHeader(tours, { date: '2026-08-28', commercialCode: 'C02' }),
+    { tourneeCode: 'sales-v2-2026-08-28-C02', status: 'in_progress' }
+  )
+  assert.equal(
+    resolveActiveValidatedTourHeader(tours, { date: '2026-08-27', commercialCode: 'VL1900' }),
+    null,
+    'a replaced tour must not be treated as still validated'
+  )
+  assert.equal(
+    resolveActiveValidatedTourHeader(tours, { date: '2026-09-01', commercialCode: 'VL1900' }),
+    null
+  )
+  assert.equal(resolveActiveValidatedTourHeader([], { date: '2026-08-28', commercialCode: 'VL1900' }), null)
 })

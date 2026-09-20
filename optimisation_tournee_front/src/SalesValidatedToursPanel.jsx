@@ -22,6 +22,7 @@ import {
 } from './productBasketDraft'
 
 const REQUEST_TIMEOUT_MS = 20000
+const NEW_PRODUCT_OPTION = '__nouveau_produit__'
 
 const PURCHASE_OUTCOME_LABELS = {
   pending: 'En attente',
@@ -120,7 +121,7 @@ function validateOutcomeDraft(draft = {}) {
   return { valid: errors.length === 0, errors }
 }
 
-export default function SalesValidatedToursPanel({ commerciaux = [] }) {
+export default function SalesValidatedToursPanel({ commerciaux = [], produits = [] }) {
   const auth = useAuth()
   const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
@@ -135,18 +136,22 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     setFilters(current => ({ ...current, [field]: value }))
   }, [])
 
-  const openTour = useCallback(async (tourneeCode) => {
+  const openTour = useCallback(async (tourneeCode, { silent = false } = {}) => {
     setSelectedTourneeCode(tourneeCode)
-    setDetailState({ loading: true, error: null, tour: null })
-    setActionState({ busy: false, error: null, message: null })
-    setComparisonState({ loading: false, error: null, data: null })
+    if (!silent) {
+      setDetailState({ loading: true, error: null, tour: null })
+      setActionState({ busy: false, error: null, message: null })
+      setComparisonState({ loading: false, error: null, data: null })
+    }
     try {
       const response = await apiClient.get(
         `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(tourneeCode)}`,
         { timeout: REQUEST_TIMEOUT_MS }
       )
       setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
-      setDrafts({})
+      if (!silent) {
+        setDrafts({})
+      }
     } catch (error) {
       setDetailState({
         loading: false,
@@ -185,6 +190,29 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     () => (detailState.tour ? buildValidatedTourHeaderModel(detailState.tour, commerciaux) : null),
     [detailState.tour, commerciaux]
   )
+  const canFinalizeTour = Boolean(
+    auth.isManager ||
+    (auth.role === 'commercial' && auth.commercialCode && header?.commercialCode === auth.commercialCode)
+  )
+  // Saisie terrain reservee au commercial : le responsable ne fait que le suivi (lecture),
+  // il ne remplit jamais lui-meme le resultat d'une visite.
+  const canRecordOutcome = Boolean(header) && !header.isCompleted && auth.role === 'commercial'
+
+  // Suivi temps reel cote responsable : tant que la tournee ouverte est en cours
+  // d'execution, on re-interroge le detail toutes les 30s pour voir les saisies du
+  // commercial arriver sans avoir a re-cliquer "Rechercher". Refresh silencieux (ne
+  // touche pas aux brouillons de saisie) et desactive pour le commercial (qui, lui, est
+  // en train de saisir - un refresh effacerait son brouillon en cours).
+  useEffect(() => {
+    if (!auth.isManager || !selectedTourneeCode || header?.status !== 'in_progress') {
+      return undefined
+    }
+    const intervalId = setInterval(() => {
+      openTour(selectedTourneeCode, { silent: true })
+    }, 30000)
+    return () => clearInterval(intervalId)
+  }, [auth.isManager, selectedTourneeCode, header?.status, openTour])
+
   const rows = useMemo(
     () => (detailState.tour ? buildValidatedTourRows(detailState.tour) : []),
     [detailState.tour]
@@ -200,15 +228,18 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
   })
   const routeUrl = buildGoogleMapsUrl(routePlan.origin, routePlan.orderedStops)
 
-  const completeTour = useCallback(async () => {
+  const completeTour = useCallback(async (force = false) => {
     if (!selectedTourneeCode) return
-    if (!window.confirm('Terminer cette tournee ? Cette action cloture son execution.')) {
+    const confirmMessage = force
+      ? 'Terminer cette tournee avec des clients sans resultat ? Ces clients resteront "en attente".'
+      : 'Terminer cette tournee ? Cette action cloture son execution.'
+    if (!window.confirm(confirmMessage)) {
       return
     }
     setActionState({ busy: true, error: null, message: null })
     try {
       const response = await apiClient.post(
-        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete`,
+        `${API_URL}/api/tournees/sales/validated-tours/${encodeURIComponent(selectedTourneeCode)}/complete${force ? '?force=1' : ''}`,
         {},
         { timeout: REQUEST_TIMEOUT_MS }
       )
@@ -263,6 +294,21 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
     })
   }, [])
 
+  // Selection dans le catalogue produits (evite de retaper le nom a la main) ; l'option
+  // "Autre / nouveau produit" bascule la ligne en saisie libre pour un produit non catalogue.
+  const handleBasketProductSelect = useCallback((plannedVisitId, lineKey, selectedCode) => {
+    if (selectedCode === NEW_PRODUCT_OPTION) {
+      handleBasketLineChange(plannedVisitId, lineKey, { manualEntry: true, productCode: null, productLabel: '' })
+      return
+    }
+    const produit = produits.find(p => p.code === selectedCode)
+    handleBasketLineChange(plannedVisitId, lineKey, {
+      manualEntry: false,
+      productCode: selectedCode || null,
+      productLabel: produit?.label || ''
+    })
+  }, [handleBasketLineChange, produits])
+
   const handleAddBasketLine = useCallback((plannedVisitId) => {
     setDrafts(current => {
       const draft = current[plannedVisitId] || newDraft()
@@ -295,7 +341,10 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
         { timeout: REQUEST_TIMEOUT_MS }
       )
       setActionState({ busy: false, error: null, message: `Resultat enregistre pour ${row.clientCode}.` })
-      await openTour(selectedTourneeCode)
+      // Rafraichissement silencieux : met a jour les colonnes en lecture seule (Statut
+      // visite, Achat reel, CA reel) sans vider le formulaire de saisie ni le message de
+      // succes qu'on vient d'afficher (openTour non-silencieux remettait tout a zero).
+      await openTour(selectedTourneeCode, { silent: true })
     } catch (error) {
       setActionState({
         busy: false,
@@ -379,13 +428,28 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                     <button
                       type="button"
-                      style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !auth.isManager) ? S.disabledBtn : {}) }}
-                      onClick={completeTour}
-                      disabled={actionState.busy || !header.canComplete || !auth.isManager}
-                      title={auth.isManager ? '' : 'Reserve au responsable.'}
+                      style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !canFinalizeTour) ? S.disabledBtn : {}) }}
+                      onClick={() => completeTour(false)}
+                      disabled={actionState.busy || !header.canComplete || !canFinalizeTour}
+                      title={
+                        !canFinalizeTour
+                          ? 'Reserve au responsable ou au commercial de cette tournee.'
+                          : (header.canComplete ? '' : 'Chaque client doit avoir un resultat de visite enregistre.')
+                      }
                     >
                       {actionState.busy ? 'Cloture en cours...' : header.isCompleted ? 'Tournee terminee' : 'Terminer la tournee (validation finale)'}
                     </button>
+                    {!header.isCompleted && !header.canComplete ? (
+                      <button
+                        type="button"
+                        style={{ ...S.ghostBtn, ...((actionState.busy || !canFinalizeTour) ? S.disabledBtn : {}) }}
+                        onClick={() => completeTour(true)}
+                        disabled={actionState.busy || !canFinalizeTour}
+                        title={canFinalizeTour ? '' : 'Reserve au responsable ou au commercial de cette tournee.'}
+                      >
+                        Terminer quand meme ({header.clientsPendingOutcome.length} sans resultat)
+                      </button>
+                    ) : null}
                   </div>
 
                   {actionState.error ? <div style={S.errorNote}>{actionState.error}</div> : null}
@@ -431,6 +495,9 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
                             <td style={S.td}>{fmtAmount(row.actualCa)}</td>
                             {!header.isCompleted ? (
                               <td style={S.td}>
+                                {!canRecordOutcome ? (
+                                  <span style={S.muted}>Reserve au commercial de cette tournee (suivi seul ici).</span>
+                                ) : (
                                 <div style={S.editorGrid}>
                                   <select style={S.input} value={draft.executionStatus} onChange={e => setDraft(row.plannedVisitId, { executionStatus: e.target.value })}>
                                     <option value="">-- Resultat de la visite --</option>
@@ -470,13 +537,27 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
                                         {(draft.basketLines || []).map(line => (
                                           <div key={line.key} style={S.basketLineRow}>
                                             {line.isCustom ? (
-                                              <input
-                                                style={S.input}
-                                                type="text"
-                                                placeholder="Produit"
-                                                value={line.productLabel}
-                                                onChange={e => handleBasketLineChange(row.plannedVisitId, line.key, { productLabel: e.target.value })}
-                                              />
+                                              line.manualEntry || produits.length === 0 ? (
+                                                <input
+                                                  style={S.input}
+                                                  type="text"
+                                                  placeholder="Nom du nouveau produit"
+                                                  value={line.productLabel}
+                                                  onChange={e => handleBasketLineChange(row.plannedVisitId, line.key, { productLabel: e.target.value })}
+                                                />
+                                              ) : (
+                                                <select
+                                                  style={S.input}
+                                                  value={line.productCode || ''}
+                                                  onChange={e => handleBasketProductSelect(row.plannedVisitId, line.key, e.target.value)}
+                                                >
+                                                  <option value="">-- Choisir un produit --</option>
+                                                  {produits.map(produit => (
+                                                    <option key={produit.code} value={produit.code}>{produit.label}</option>
+                                                  ))}
+                                                  <option value={NEW_PRODUCT_OPTION}>Autre / nouveau produit...</option>
+                                                </select>
+                                              )
                                             ) : (
                                               <span style={S.basketLineLabel}>
                                                 {line.productLabel}
@@ -537,6 +618,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [] }) {
                                     Enregistrer
                                   </button>
                                 </div>
+                                )}
                               </td>
                             ) : null}
                           </tr>

@@ -1,6 +1,6 @@
 // Helpers purs pour l'editeur de panier reel (repetable, une ligne par produit),
 // partages entre DashboardSalesValidatedToursPanel.jsx (Dashboard actuel) et
-// SalesVisitFeedbackPanel.jsx (Plan de tournees ventes / V2). Le panier PREDIT vient
+// SalesValidatedToursPanel.jsx (Plan de tournees ventes / V2). Le panier PREDIT vient
 // de deux formats differents (row.produits legacy vs recommended_products V2) : les
 // deux panneaux normalisent avant d'appeler ces helpers, donc l'entree ici est deja
 // { product_code, product_label, quantity }.

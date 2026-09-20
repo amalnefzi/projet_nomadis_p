@@ -1005,21 +1005,37 @@ test('visit feedback items reload stored execution results correctly', () => {
   assert.equal(draft.actualQuantity, '')
 })
 
-test('visit feedback labels stay honest in the detail UI source', () => {
+test('visit feedback entry lives only in the validated-tours consultation UI, not duplicated in the plan detail', () => {
   const detailsSource = fs.readFileSync(
     path.resolve(process.cwd(), 'src', 'SalesTourDetails.jsx'),
     'utf8'
   )
   const panelSource = fs.readFileSync(
-    path.resolve(process.cwd(), 'src', 'SalesVisitFeedbackPanel.jsx'),
+    path.resolve(process.cwd(), 'src', 'SalesValidatedToursPanel.jsx'),
     'utf8'
   )
 
-  assert.equal(detailsSource.includes('SalesVisitFeedbackPanel'), true)
-  assert.equal(panelSource.includes('Resultat de la visite'), true)
+  // Le plan (SalesTourDetails) ne doit plus embarquer sa propre saisie de resultat de
+  // visite : une seule source de verite, la consultation des tournees validees.
+  assert.equal(detailsSource.includes('SalesVisitFeedbackPanel'), false)
+  assert.equal(detailsSource.includes('Consulter les tournees validees'), true)
+  assert.equal(panelSource.includes('Resultat de la visite') || panelSource.includes('Saisie du resultat'), true)
   assert.equal(panelSource.includes('Visite effectuee'), true)
   assert.equal(panelSource.includes('Non visite'), true)
   assert.equal(panelSource.includes('Achat realise'), true)
-  assert.equal(panelSource.includes('/api/tournees/next-best-visits/visit-feedback'), true)
   assert.equal(formatSalesVisitExecutionStatus('pending'), 'En attente')
+})
+
+test('saving a visit outcome refreshes the consultation tour silently instead of wiping the just-entered result', () => {
+  const panelSource = fs.readFileSync(
+    path.resolve(process.cwd(), 'src', 'SalesValidatedToursPanel.jsx'),
+    'utf8'
+  )
+
+  // openTour(...) doit accepter un mode "silencieux" qui ne remet pas a zero le
+  // formulaire (drafts) ni le message de succes tout juste affiche. Sans ca, cliquer
+  // Enregistrer semblait "effacer" le resultat qu'on venait de saisir.
+  assert.equal(panelSource.includes('{ silent = false }'), true)
+  assert.equal(panelSource.includes('openTour(selectedTourneeCode, { silent: true })'), true)
+  assert.match(panelSource, /if \(!silent\) \{\s*setDrafts\(\{\}\)/)
 })

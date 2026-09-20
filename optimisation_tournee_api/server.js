@@ -171,7 +171,7 @@ app.use(cors({
     callback(null, !origin || corsOrigins.includes(origin))
   }
 }))
-app.use(express.json())
+app.use(express.json({ limit: '15mb' }))
 
 // --- Health checks (liveness / readiness) for PM2, systemd, Docker et load balancers ---
 const SERVICE_STARTED_AT = Date.now()
@@ -7181,7 +7181,20 @@ async function replaceValidatedLoadingPrediction({
   const loadingCode = buildValidatedLoadingCode(selectedDate, commercialCode)
   const normalizedProducts = normalizeLoadingProducts(loadingProducts)
   const movementDate = `${selectedDate} 00:00:00`
-  const mouvementDepotCode = String(depotCode || '').trim() || null
+  const candidateDepotCode = String(depotCode || '').trim() || null
+  // `mouvements.depot_code` porte une FK vers `depots.code` : certaines routes ont un
+  // `routings.depot_code` orphelin (ne correspond a aucune ligne dans `depots`, donnee
+  // incoherente en amont) -- l'utiliser tel quel declenche "Cannot add or update a child
+  // row". On verifie donc son existence avant de l'utiliser, sinon on retombe sur NULL
+  // (colonne nullable) plutot que de faire echouer toute la validation du plan.
+  let mouvementDepotCode = candidateDepotCode
+  if (candidateDepotCode) {
+    const depotExistsRows = await queryAsync('SELECT code FROM depots WHERE code = ? LIMIT 1', [candidateDepotCode], connection)
+    if (!depotExistsRows.length) {
+      console.warn(`[${logPrefix}] depot_code "${candidateDepotCode}" absent de la table depots, mouvement enregistre sans depot_code.`)
+      mouvementDepotCode = null
+    }
+  }
   const soussocieteCode = await resolveMovementSoussocieteCode({
     commercialCode,
     depotCode: mouvementDepotCode
@@ -7364,11 +7377,18 @@ async function saveValidatedTourneePlan({
         queryExecutor
       })
 
+      // Important : ne PAS reutiliser persistedTournee.depotValue ici -- ce champ retombe
+      // sur le NOM du depot (depotName) quand aucun code n'est resolu (route sans depot
+      // rattache), et ce nom n'existe pas dans `depots.code`. Contrairement a
+      // `tournees.depot_code` (simple libelle, sans contrainte), `mouvements.depot_code`
+      // porte une FK vers `depots` : lui passer un nom au lieu d'un vrai code declenche
+      // "Cannot add or update a child row: a foreign key constraint fails". Le vrai
+      // depotCode (colonne nullable) est le seul candidat sur -- vide, on laisse NULL.
       return Array.isArray(loadingProducts)
         ? replaceValidatedLoadingPredictionImpl({
           date: selectedDate,
           commercialCode,
-          depotCode: persistedTournee.depotValue,
+          depotCode,
           loadingProducts,
           logPrefix,
           connection
@@ -9457,7 +9477,7 @@ app.post('/api/ia/prediction-feedback/reconcile', async (req, res) => {
 
 app.get('/api/tournees/options', async (req, res) => {
   try {
-    const [routeRows, commerciaux, activeClientRows, commercialRouteRows] = await Promise.all([
+    const [routeRows, commerciaux, activeClientRows, commercialRouteRows, produitRows] = await Promise.all([
       queryAsync(`
         SELECT DISTINCT TRIM(routing_code) AS route
         FROM clients
@@ -9487,6 +9507,15 @@ app.get('/api/tournees/options', async (req, res) => {
           AND user_code IS NOT NULL AND TRIM(user_code) != ''
         GROUP BY TRIM(user_code), TRIM(routing_code)
         ORDER BY commercial_code ASC, clients_count DESC
+      `),
+      // Catalogue produits actifs : alimente le select "Produit" du panier reellement
+      // achete (le commercial choisit dans la liste au lieu de retaper le nom a la main ;
+      // "Autre / nouveau produit" reste possible en saisie libre cote front).
+      queryAsync(`
+        SELECT code, libelle
+        FROM produits
+        WHERE actif = 1
+        ORDER BY libelle ASC
       `)
     ])
 
@@ -9520,6 +9549,10 @@ app.get('/api/tournees/options', async (req, res) => {
       commercial_routes: commercialRoutes,
       default_route_by_commercial: defaultRouteByCommercial,
       active_clients_count: Number(activeClientRows?.[0]?.active_clients_count || 0),
+      produits: (produitRows || []).map(row => ({
+        code: String(row?.code || '').trim(),
+        label: String(row?.libelle || '').trim() || String(row?.code || '').trim()
+      })).filter(option => option.code),
       coverage_defaults: {
         coverage_window_days: DEFAULT_COVERAGE_WINDOW_DAYS,
         daily_max_mode: DEFAULT_DAILY_MAX_MODE
@@ -9600,9 +9633,18 @@ app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/start', r
 // IN_PROGRESS -> COMPLETED : autorise uniquement si chaque client garde a un resultat reel.
 // `force=1` cloture quand meme, les clients sans resultat restant OUTCOME_NOT_RECORDED
 // (jamais consideres comme recouvres).
-app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete', async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
+    // La cloture se fait sur le terrain : le commercial qui a fait la tournee peut la
+    // cloturer lui-meme (y compris "terminer quand meme"). Le manager peut toujours agir,
+    // pour n'importe quelle tournee (suivi).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode).catch(() => null)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
     const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
     const result = await completeRecoveryTour(queryAsync, req.params?.tourneeCode, { force, commercialCode })
@@ -9623,13 +9665,15 @@ app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/complete'
 app.put('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
-    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
-    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
-    if (req.user.role === 'commercial') {
-      const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
-      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
-        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
-      }
+    // Saisie terrain reservee au commercial : c'est lui qui a fait la visite, le resultat
+    // doit venir de lui (pas du manager, qui n'a qu'un role de suivi/consultation ici) --
+    // et uniquement sur SA PROPRE tournee.
+    if (req.user.role !== 'commercial') {
+      return res.status(403).json({ status: 'error', message: 'Reserve au commercial de cette tournee (le responsable ne fait que le suivi).' })
+    }
+    const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
+    if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+      return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const result = await recordRecoveryVisitOutcome(queryAsync, {
@@ -9658,9 +9702,17 @@ app.put('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:c
 })
 
 // Retire un client de la tournee active (avant ou pendant l'execution).
-app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/remove', requireManager, async (req, res) => {
+app.post('/api/tournees/recovery-coverage/validated-tours/:tourneeCode/clients/:clientCode/remove', async (req, res) => {
   try {
     await ensureRecoveryLifecycleTables(queryAsync)
+    // Execution terrain, meme regle que l'enregistrement de resultat : le commercial ne
+    // peut agir que sur SA propre tournee, le manager peut agir pour n'importe qui (suivi).
+    if (req.user.role === 'commercial') {
+      const ownedTour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode).catch(() => null)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
     const outcome = await removeRecoveryTourClient(queryAsync, req.params?.tourneeCode, req.params?.clientCode, commercialCode)
     const tour = await fetchValidatedRecoveryTourDetail(req.params?.tourneeCode)
@@ -9820,9 +9872,13 @@ app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:cli
     await ensureDashboardSalesLifecycleTables(queryAsync)
     // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
     const ownedTour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
-    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
-    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
-    if (req.user.role === 'commercial' && !isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+    // Saisie terrain reservee au commercial : c'est lui qui a fait la visite, le resultat
+    // doit venir de lui (pas du manager, qui n'a qu'un role de suivi/consultation ici) --
+    // et uniquement sur SA PROPRE tournee.
+    if (req.user.role !== 'commercial') {
+      return res.status(403).json({ status: 'error', message: 'Reserve au commercial de cette tournee (le responsable ne fait que le suivi).' })
+    }
+    if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
       return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
@@ -9868,11 +9924,17 @@ app.put('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/clients/:cli
   }
 })
 
-app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/complete', async (req, res) => {
   try {
     await ensureDashboardSalesLifecycleTables(queryAsync)
     // Comble retroactivement le cycle de vie pour une tournee validee avant ce suivi.
-    await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    const ownedTour = await fetchDashboardSalesValidatedTourDetail(req.params?.tourneeCode).catch(() => null)
+    // La validation finale se fait sur le terrain : le commercial qui a fait la tournee
+    // peut la cloturer lui-meme (y compris "terminer quand meme"). Le manager peut
+    // toujours agir, pour n'importe quelle tournee.
+    if (req.user.role === 'commercial' && !isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+      return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+    }
     const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
     const result = await completeDashboardSalesTour(queryAsync, req.params?.tourneeCode, { force, commercialCode })
@@ -10040,13 +10102,15 @@ app.post('/api/tournees/sales/validated-tours/:tourneeCode/start', requireManage
 
 app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/outcome', async (req, res) => {
   try {
-    // Execution terrain : les deux roles peuvent enregistrer, mais un commercial ne peut
-    // le faire que sur SA PROPRE tournee (le manager, lui, peut agir pour n'importe qui).
-    if (req.user.role === 'commercial') {
-      const ownedTour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode).catch(() => null)
-      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
-        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
-      }
+    // Saisie terrain reservee au commercial : c'est lui qui a fait la visite, le resultat
+    // doit venir de lui (pas du manager, qui n'a qu'un role de suivi/consultation ici) --
+    // et uniquement sur SA PROPRE tournee.
+    if (req.user.role !== 'commercial') {
+      return res.status(403).json({ status: 'error', message: 'Reserve au commercial de cette tournee (le responsable ne fait que le suivi).' })
+    }
+    const ownedTour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode).catch(() => null)
+    if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+      return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
     }
     const body = req.body && typeof req.body === 'object' ? req.body : {}
     const result = await unifiedSalesTours.recordUnifiedSalesVisitOutcome(unifiedSalesTourDeps(), {
@@ -10069,8 +10133,17 @@ app.put('/api/tournees/sales/validated-tours/:tourneeCode/clients/:clientCode/ou
   }
 })
 
-app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', requireManager, async (req, res) => {
+app.post('/api/tournees/sales/validated-tours/:tourneeCode/complete', async (req, res) => {
   try {
+    // La validation finale se fait sur le terrain : le commercial qui a fait la tournee
+    // peut la cloturer lui-meme (le plan a deja ete valide par le responsable en amont).
+    // Le manager peut toujours agir, pour n'importe quelle tournee.
+    if (req.user.role === 'commercial') {
+      const ownedTour = await unifiedSalesTours.getUnifiedSalesValidatedTourDetail(unifiedSalesTourDeps(), req.params?.tourneeCode).catch(() => null)
+      if (!isAuthorizedForCommercial(req.user, ownedTour?.commercial_code)) {
+        return res.status(403).json({ status: 'error', message: 'Cette tournee ne vous appartient pas.' })
+      }
+    }
     const force = parseBooleanFlag(req.query?.force ?? req.body?.force, false)
     const commercialCode = String(req.body?.commercial_code || '').trim() || null
     const result = await unifiedSalesTours.completeUnifiedSalesTour(unifiedSalesTourDeps(), req.params?.tourneeCode, { force, commercialCode })
@@ -11872,6 +11945,28 @@ function envoyerReponse(res, tournees, date_precise, agro, chips, bur, depotOrig
     ...extra
   })
 }
+
+// Gestionnaire d'erreurs global : sans lui, une erreur de body-parser (payload trop
+// volumineux, JSON invalide) ou toute exception non interceptee dans une route est
+// renvoyee par Express en HTML, sans corps JSON -> le front n'a alors aucun message
+// exploitable et affiche le message brut d'axios ("Request failed with status code X").
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err)
+
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({
+      status: 'error',
+      message: 'La tournee est trop volumineuse pour etre enregistree en une seule fois. Reduisez le nombre de clients ou contactez un administrateur.'
+    })
+  }
+
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ status: 'error', message: 'Requete invalide (JSON mal forme).' })
+  }
+
+  console.error('Erreur non geree:', err)
+  res.status(err?.status || 500).json({ status: 'error', message: 'Erreur interne du serveur.' })
+})
 
 const PORT = process.env.PORT || 5000
 

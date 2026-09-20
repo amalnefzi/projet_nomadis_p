@@ -156,61 +156,23 @@ export function shouldStartSalesValidationRequest({
   return !isSubmitting && validationPhase !== 'validating' && !isValidated && !isRouteLoading
 }
 
-export function deriveSalesBlockValidationStatus(rows = [], feedbackIndex = {}) {
-  const plannedVisitIds = (Array.isArray(rows) ? rows : [])
-    .map(row => normalizeExactString(row?.plannedVisitId))
-    .filter(Boolean)
+export function resolveActiveValidatedTourHeader(tours = [], { date = null, commercialCode = null } = {}) {
+  const normalizedDate = normalizeExactString(date)
+  const normalizedCommercialCode = normalizeExactString(commercialCode)
+  const activeStatuses = new Set(['validated', 'in_progress', 'completed'])
 
-  if (!plannedVisitIds.length) {
-    return {
-      validated: false,
-      matchedCount: 0,
-      totalCount: 0,
-      tourneeCode: null,
-      message: null
-    }
-  }
+  const match = (Array.isArray(tours) ? tours : []).find(tour => {
+    if (!activeStatuses.has(String(tour?.status || '').trim())) return false
+    if (normalizedDate && normalizeExactString(tour?.date) !== normalizedDate) return false
+    if (normalizedCommercialCode && normalizeExactString(tour?.commercial_code) !== normalizedCommercialCode) return false
+    return true
+  })
 
-  let sharedTourneeCode = null
-
-  for (const plannedVisitId of plannedVisitIds) {
-    const feedbackRecord = feedbackIndex?.[plannedVisitId] || null
-    const tourneeCode = normalizeExactString(feedbackRecord?.tourneeCode ?? feedbackRecord?.tournee_code)
-
-    if (!feedbackRecord || !tourneeCode) {
-      return {
-        validated: false,
-        matchedCount: 0,
-        totalCount: plannedVisitIds.length,
-        tourneeCode: null,
-        message: null
-      }
-    }
-
-    if (sharedTourneeCode === null) {
-      sharedTourneeCode = tourneeCode
-      continue
-    }
-
-    if (sharedTourneeCode !== tourneeCode) {
-      return {
-        validated: false,
-        matchedCount: 0,
-        totalCount: plannedVisitIds.length,
-        tourneeCode: null,
-        message: null
-      }
-    }
-  }
+  if (!match) return null
 
   return {
-    validated: true,
-    matchedCount: plannedVisitIds.length,
-    totalCount: plannedVisitIds.length,
-    tourneeCode: sharedTourneeCode,
-    message: sharedTourneeCode
-      ? `Tournee deja validee (${sharedTourneeCode}).`
-      : 'Tournee deja validee.'
+    tourneeCode: normalizeExactString(match?.tournee_code),
+    status: normalizeExactString(match?.status)
   }
 }
 

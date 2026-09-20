@@ -25,6 +25,7 @@ import {
 } from './productBasketDraft'
 
 const REQUEST_TIMEOUT_MS = 20000
+const NEW_PRODUCT_OPTION = '__nouveau_produit__'
 // Endpoint UNIFIE : liste et pilote les tournees vente validees des DEUX moteurs
 // (dashboard + plan de tournee V2). Chaque tournee porte un champ `source_engine`.
 const LIST_ENDPOINT = `${API_URL}/api/tournees/sales/validated-tours`
@@ -96,7 +97,7 @@ function newDraft() {
   }
 }
 
-export default function DashboardSalesValidatedToursPanel({ commerciaux = [], initialTourneeCode = null }) {
+export default function DashboardSalesValidatedToursPanel({ commerciaux = [], produits = [], initialTourneeCode = null }) {
   const auth = useAuth()
   const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
@@ -112,15 +113,19 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     setFilters(current => ({ ...current, [field]: value }))
   }, [])
 
-  const openTour = useCallback(async (tourneeCode) => {
+  const openTour = useCallback(async (tourneeCode, { silent = false } = {}) => {
     setSelectedTourneeCode(tourneeCode)
-    setDetailState({ loading: true, error: null, tour: null })
-    setActionState({ busy: false, error: null, message: null })
-    setComparisonState({ loading: false, error: null, data: null })
+    if (!silent) {
+      setDetailState({ loading: true, error: null, tour: null })
+      setActionState({ busy: false, error: null, message: null })
+      setComparisonState({ loading: false, error: null, data: null })
+    }
     try {
       const response = await apiClient.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
       setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
-      setDrafts({})
+      if (!silent) {
+        setDrafts({})
+      }
     } catch (error) {
       setDetailState({
         loading: false,
@@ -176,6 +181,26 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
     () => (detailState.tour ? buildDashboardSalesValidatedTourHeaderModel(detailState.tour, commerciaux) : null),
     [detailState.tour, commerciaux]
   )
+  const canFinalizeTour = Boolean(
+    auth.isManager ||
+    (auth.role === 'commercial' && auth.commercialCode && header?.commercialCode === auth.commercialCode)
+  )
+
+  // Suivi temps reel cote responsable : tant que la tournee ouverte est en cours
+  // d'execution, on re-interroge le detail toutes les 30s pour voir les saisies du
+  // commercial arriver sans avoir a re-cliquer "Rechercher". Refresh silencieux (ne
+  // touche pas aux brouillons de saisie) et desactive pour le commercial (qui, lui, est
+  // en train de saisir - un refresh effacerait son brouillon en cours).
+  useEffect(() => {
+    if (!auth.isManager || !selectedTourneeCode || header?.lifecycleStatus !== 'IN_PROGRESS') {
+      return undefined
+    }
+    const intervalId = setInterval(() => {
+      openTour(selectedTourneeCode, { silent: true })
+    }, 30000)
+    return () => clearInterval(intervalId)
+  }, [auth.isManager, selectedTourneeCode, header?.lifecycleStatus, openTour])
+
   const rows = useMemo(
     () => (detailState.tour ? buildDashboardSalesValidatedTourRows(detailState.tour) : []),
     [detailState.tour]
@@ -184,6 +209,9 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
   const isPlanned = lifecycleStatus === 'PLANNED'
   const isCompleted = lifecycleStatus === 'COMPLETED'
   const canEditOutcomes = Boolean(header) && !isCompleted
+  // Saisie terrain reservee au commercial : le responsable ne fait que le suivi (lecture),
+  // il ne remplit jamais lui-meme le resultat d'une visite.
+  const canRecordOutcome = canEditOutcomes && auth.role === 'commercial'
 
   const routeStops = useMemo(() => buildDashboardSalesValidatedTourRouteStops(rows), [rows])
   const routePlan = useOptimizedTourRoute({
@@ -261,6 +289,21 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
       }
     })
   }, [])
+
+  // Selection dans le catalogue produits (evite de retaper le nom a la main) ; l'option
+  // "Autre / nouveau produit" bascule la ligne en saisie libre pour un produit non catalogue.
+  const handleBasketProductSelect = useCallback((clientCode, lineKey, selectedCode) => {
+    if (selectedCode === NEW_PRODUCT_OPTION) {
+      handleBasketLineChange(clientCode, lineKey, { manualEntry: true, productCode: null, productLabel: '' })
+      return
+    }
+    const produit = produits.find(p => p.code === selectedCode)
+    handleBasketLineChange(clientCode, lineKey, {
+      manualEntry: false,
+      productCode: selectedCode || null,
+      productLabel: produit?.label || ''
+    })
+  }, [handleBasketLineChange, produits])
 
   const handleAddBasketLine = useCallback((clientCode) => {
     setDrafts(current => {
@@ -442,15 +485,25 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                       <>
                         <button
                           type="button"
-                          style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !auth.isManager) ? S.disabledBtn : {}) }}
+                          style={{ ...S.primaryBtn, ...((actionState.busy || !header.canComplete || !canFinalizeTour) ? S.disabledBtn : {}) }}
                           onClick={() => handleComplete(false)}
-                          disabled={actionState.busy || !header.canComplete || !auth.isManager}
-                          title={!auth.isManager ? 'Reserve au responsable.' : (header.canComplete ? '' : 'Chaque client doit avoir un resultat de visite enregistre.')}
+                          disabled={actionState.busy || !header.canComplete || !canFinalizeTour}
+                          title={
+                            !canFinalizeTour
+                              ? 'Reserve au responsable ou au commercial de cette tournee.'
+                              : (header.canComplete ? '' : 'Chaque client doit avoir un resultat de visite enregistre.')
+                          }
                         >
                           Terminer la tournee (validation finale)
                         </button>
                         {!header.canComplete ? (
-                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
+                          <button
+                            type="button"
+                            style={S.ghostBtn}
+                            onClick={() => handleComplete(true)}
+                            disabled={actionState.busy || !canFinalizeTour}
+                            title={canFinalizeTour ? '' : 'Reserve au responsable ou au commercial de cette tournee.'}
+                          >
                             Terminer quand meme ({header.clientsPendingOutcome.length} sans resultat)
                           </button>
                         ) : null}
@@ -502,6 +555,9 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                             <td style={S.td}>{fmtAmount(row.actualCa)}</td>
                             {canEditOutcomes ? (
                               <td style={S.td}>
+                                {!canRecordOutcome ? (
+                                  <span style={S.muted}>Reserve au commercial de cette tournee (suivi seul ici).</span>
+                                ) : (
                                 <div style={S.editorGrid}>
                                   <select style={S.input} value={draft.executionStatus} onChange={e => setDraft(row.clientCode, { executionStatus: e.target.value })}>
                                     <option value="">-- Resultat de la visite --</option>
@@ -541,13 +597,27 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                                         {(draft.basketLines || []).map(line => (
                                           <div key={line.key} style={S.basketLineRow}>
                                             {line.isCustom ? (
-                                              <input
-                                                style={S.input}
-                                                type="text"
-                                                placeholder="Produit"
-                                                value={line.productLabel}
-                                                onChange={e => handleBasketLineChange(row.clientCode, line.key, { productLabel: e.target.value })}
-                                              />
+                                              line.manualEntry || produits.length === 0 ? (
+                                                <input
+                                                  style={S.input}
+                                                  type="text"
+                                                  placeholder="Nom du nouveau produit"
+                                                  value={line.productLabel}
+                                                  onChange={e => handleBasketLineChange(row.clientCode, line.key, { productLabel: e.target.value })}
+                                                />
+                                              ) : (
+                                                <select
+                                                  style={S.input}
+                                                  value={line.productCode || ''}
+                                                  onChange={e => handleBasketProductSelect(row.clientCode, line.key, e.target.value)}
+                                                >
+                                                  <option value="">-- Choisir un produit --</option>
+                                                  {produits.map(produit => (
+                                                    <option key={produit.code} value={produit.code}>{produit.label}</option>
+                                                  ))}
+                                                  <option value={NEW_PRODUCT_OPTION}>Autre / nouveau produit...</option>
+                                                </select>
+                                              )
                                             ) : (
                                               <span style={S.basketLineLabel}>
                                                 {line.productLabel}
@@ -608,6 +678,7 @@ export default function DashboardSalesValidatedToursPanel({ commerciaux = [], in
                                     Enregistrer
                                   </button>
                                 </div>
+                                )}
                               </td>
                             ) : null}
                           </tr>

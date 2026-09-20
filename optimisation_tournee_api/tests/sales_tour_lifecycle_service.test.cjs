@@ -10,6 +10,50 @@ const {
   getUnifiedSalesValidatedTourDetail,
   recordUnifiedSalesVisitOutcome
 } = require('../sales_tour_lifecycle_service')
+const { upsertSalesVisitFeedback: realUpsertSalesVisitFeedback } = require('../sales_visit_feedback_service')
+
+// Mock minimal de sales_v2_visit_feedback (une seule ligne "pending" pre-seedee) pour
+// exercer la VRAIE upsertSalesVisitFeedback (pas un mock qui la contourne) et prouver que
+// normalizeFeedbackUpsertInput ne rejette plus "commercial_code is required." / "planned_date
+// is required." pour aucun des deux statuts terrain possibles.
+function createSeededFeedbackHarness(seedRow) {
+  const rows = [{ ...seedRow }]
+
+  const queryAsync = async (sql, params = []) => {
+    const normalizedSql = String(sql)
+    if (/FROM tournees/.test(normalizedSql)) return [{ frequence: 'sales_v2' }]
+    if (normalizedSql.includes('FROM sales_v2_visit_feedback') && normalizedSql.includes('WHERE tournee_code = ?')) {
+      const tourneeCode = String(params[0] || '')
+      const clientCode = params[1] == null ? null : String(params[1])
+      return rows
+        .filter(row => row.tournee_code === tourneeCode && (clientCode == null || row.client_code === clientCode))
+        .map(row => ({ ...row }))
+    }
+    if (normalizedSql.includes('FROM sales_v2_visit_feedback') && normalizedSql.includes('WHERE planned_visit_id = ?')) {
+      const plannedVisitId = String(params[0] || '')
+      const row = rows.find(entry => entry.planned_visit_id === plannedVisitId)
+      return row ? [{ ...row }] : []
+    }
+    if (normalizedSql.includes('UPDATE sales_v2_visit_feedback')) {
+      const plannedVisitId = String(params[9] || '')
+      const row = rows.find(entry => entry.planned_visit_id === plannedVisitId)
+      if (!row) return { affectedRows: 0 }
+      row.execution_status = params[0]
+      row.purchase_made = params[1]
+      row.actual_ca = params[2]
+      row.actual_quantity = params[3]
+      row.actual_products_json = params[4]
+      row.visit_date_actual = params[5]
+      row.note = params[6]
+      row.non_visit_reason = params[7]
+      row.no_purchase_reason = params[8]
+      return { affectedRows: 1 }
+    }
+    throw new Error(`Unexpected SQL in test mock: ${normalizedSql}`)
+  }
+
+  return { rows, queryAsync }
+}
 
 test('normalizeLifecycleStatus mappe les deux vocabulaires vers un seul', () => {
   assert.equal(normalizeLifecycleStatus('validated'), 'PLANNED')
@@ -83,12 +127,14 @@ test('getUnifiedSalesValidatedTourDetail normalise les deux formes de stop', asy
   assert.equal(stop.planned_visit_id, 'sv2_visit_abc')
 })
 
-test('recordUnifiedSalesVisitOutcome route un V2 via planned_visit_id', async () => {
+test('recordUnifiedSalesVisitOutcome route un V2 via planned_visit_id et reporte l identite figee (commercial_code, planned_date)', async () => {
   const calls = []
   const deps = {
     queryAsync: async (sql, params) => {
       if (/FROM tournees/.test(sql)) return [{ frequence: 'sales_v2' }]
-      if (/planned_visit_id FROM sales_v2_visit_feedback/.test(sql)) return [{ planned_visit_id: 'sv2_visit_x' }]
+      if (/FROM sales_v2_visit_feedback/.test(sql)) {
+        return [{ planned_visit_id: 'sv2_visit_x', commercial_code: 'C01', planned_date: '2026-09-20' }]
+      }
       return []
     },
     upsertSalesVisitFeedback: async (q, body, plannedVisitId, opts) => {
@@ -103,5 +149,55 @@ test('recordUnifiedSalesVisitOutcome route un V2 via planned_visit_id', async ()
   assert.equal(result.source_engine, 'plan_v2')
   assert.equal(calls[0].plannedVisitId, 'sv2_visit_x')
   assert.equal(calls[0].opts.updateOnly, true)
+  // Ces deux champs sont requis par normalizeFeedbackUpsertInput ; les omettre faisait
+  // echouer chaque enregistrement de resultat terrain avec "commercial_code is required.".
+  assert.equal(calls[0].body.commercial_code, 'C01')
+  assert.equal(calls[0].body.planned_date, '2026-09-20')
   assert.ok(calls.includes('markInProgress'))
+})
+
+test('recordUnifiedSalesVisitOutcome sauvegarde reellement (vraie upsertSalesVisitFeedback, pas mockee) pour "visite effectuee" ET "non visite"', async () => {
+  const seedRow = {
+    planned_visit_id: 'sv2_visit_y',
+    assigned_slot_id: '2026-09-20::C01',
+    client_id: '77',
+    client_code: '00875',
+    commercial_code: 'C01',
+    planned_date: '2026-09-20',
+    tournee_code: 'sales-v2-20260920-1',
+    execution_status: 'pending',
+    purchase_made: null,
+    actual_ca: null,
+    actual_quantity: null,
+    actual_products_json: null,
+    visit_date_actual: null,
+    note: null,
+    non_visit_reason: null,
+    no_purchase_reason: null,
+    prediction_snapshot_json: null
+  }
+
+  // "Non visite" : ne doit pas lever "commercial_code is required." / "planned_date is required."
+  const notVisitedHarness = createSeededFeedbackHarness(seedRow)
+  const notVisitedResult = await recordUnifiedSalesVisitOutcome({
+    queryAsync: notVisitedHarness.queryAsync,
+    upsertSalesVisitFeedback: realUpsertSalesVisitFeedback,
+    markValidatedTourInProgress: async () => {}
+  }, {
+    tourneeCode: 'sales-v2-20260920-1', clientCode: '00875', execution_status: 'not_visited', note: 'Absent'
+  })
+  assert.equal(notVisitedResult.outcome.execution_status, 'not_visited')
+  assert.equal(notVisitedHarness.rows[0].execution_status, 'not_visited')
+
+  // "Visite effectuee" (achat realise) : meme chemin de code, doit sauvegarder aussi.
+  const visitedHarness = createSeededFeedbackHarness(seedRow)
+  const visitedResult = await recordUnifiedSalesVisitOutcome({
+    queryAsync: visitedHarness.queryAsync,
+    upsertSalesVisitFeedback: realUpsertSalesVisitFeedback,
+    markValidatedTourInProgress: async () => {}
+  }, {
+    tourneeCode: 'sales-v2-20260920-1', clientCode: '00875', execution_status: 'visited', purchase_made: true, actual_ca: 100, actual_quantity: 10
+  })
+  assert.equal(visitedResult.outcome.execution_status, 'visited')
+  assert.equal(Number(visitedHarness.rows[0].actual_ca), 100)
 })

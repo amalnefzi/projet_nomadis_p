@@ -130,6 +130,7 @@ export default function SalesCoveragePlanner() {
     loading: true,
     error: null,
     commerciaux: [],
+    produits: [],
     activeClientsCount: null,
     coverageDefaults: {
       objective_mode: 'balanced',
@@ -193,6 +194,7 @@ export default function SalesCoveragePlanner() {
         if (cancelled) return
 
         const commerciaux = Array.isArray(response.data?.commerciaux) ? response.data.commerciaux : []
+        const produits = Array.isArray(response.data?.produits) ? response.data.produits : []
         const coverageDefaults = response.data?.next_best_visit_defaults && typeof response.data.next_best_visit_defaults === 'object'
           ? response.data.next_best_visit_defaults
           : {
@@ -206,6 +208,7 @@ export default function SalesCoveragePlanner() {
           loading: false,
           error: null,
           commerciaux,
+          produits,
           activeClientsCount: Number(response.data?.active_clients_count || 0),
           coverageDefaults
         })
@@ -226,6 +229,7 @@ export default function SalesCoveragePlanner() {
           loading: false,
           error: error?.response?.data?.error || error?.message || 'Impossible de charger les commerciaux.',
           commerciaux: [],
+          produits: [],
           activeClientsCount: null,
           coverageDefaults: {
             objective_mode: 'balanced',
@@ -571,7 +575,7 @@ export default function SalesCoveragePlanner() {
       </div>
 
       {viewMode === 'validated' ? (
-        <SalesValidatedToursPanel commerciaux={optionsState.commerciaux} />
+        <SalesValidatedToursPanel commerciaux={optionsState.commerciaux} produits={optionsState.produits} />
       ) : (
         <>
       <section className="sales-coverage-card">

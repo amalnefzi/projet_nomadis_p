@@ -10,13 +10,13 @@ import {
 import SalesTourClientTable from './SalesTourClientTable.jsx'
 import SalesLoadingPrediction from './SalesLoadingPrediction.jsx'
 import SalesBasketPrediction from './SalesBasketPrediction.jsx'
-import SalesVisitFeedbackPanel from './SalesVisitFeedbackPanel.jsx'
 import {
   buildSalesPredictionConsistency
 } from './salesCoverageDetails.js'
 import {
   buildSalesBlockValidationPayload,
   buildSalesBlockValidationScopeKey,
+  resolveActiveValidatedTourHeader,
   shouldStartSalesValidationRequest,
   shouldApplySalesValidationResponse
 } from './salesTourValidation.js'
@@ -57,13 +57,11 @@ export default function SalesTourDetails({
     phase: 'idle',
     message: null,
     error: null,
-    tourneeCode: null,
-    reloadNonce: 0
+    tourneeCode: null
   })
-  const [restoredValidationState, setRestoredValidationState] = useState({
+  const [blockValidationLookup, setBlockValidationLookup] = useState({
     validated: false,
-    tourneeCode: null,
-    message: null
+    tourneeCode: null
   })
   const activeRequestIdRef = useRef(0)
   const activeScopeKeyRef = useRef(validationScopeKey)
@@ -88,21 +86,61 @@ export default function SalesTourDetails({
       phase: 'idle',
       message: null,
       error: null,
-      tourneeCode: null,
-      reloadNonce: 0
+      tourneeCode: null
     })
-    setRestoredValidationState({
+    setBlockValidationLookup({
       validated: false,
-      tourneeCode: null,
-      message: null
+      tourneeCode: null
     })
   }, [validationScopeKey])
 
-  const effectiveValidated = validationRequestState.phase === 'success' || restoredValidationState.validated
-  const effectiveTourneeCode = validationRequestState.tourneeCode || restoredValidationState.tourneeCode || null
+  const validationLookupDate = resolvedBlock?.date || null
+  const validationLookupCommercialCode = resolvedBlock?.commercial_code ?? resolvedBlock?.commercialCode ?? null
+
+  useEffect(() => {
+    if (!validationLookupDate || !validationLookupCommercialCode) {
+      return undefined
+    }
+
+    let cancelled = false
+
+    apiClient.get(`${API_URL}/api/tournees/next-best-visits/validated-tours`, {
+      timeout: VALIDATION_REQUEST_TIMEOUT_MS,
+      params: {
+        date: validationLookupDate,
+        commercial_code: validationLookupCommercialCode
+      }
+    }).then(response => {
+      if (cancelled) return
+      const header = resolveActiveValidatedTourHeader(
+        Array.isArray(response.data?.tours) ? response.data.tours : [],
+        { date: validationLookupDate, commercialCode: validationLookupCommercialCode }
+      )
+      setBlockValidationLookup({
+        validated: Boolean(header),
+        tourneeCode: header?.tourneeCode || null
+      })
+    }).catch(() => {
+      if (!cancelled) {
+        setBlockValidationLookup({ validated: false, tourneeCode: null })
+      }
+    })
+
+    return () => {
+      cancelled = true
+    }
+  }, [validationScopeKey, validationLookupDate, validationLookupCommercialCode])
+
+  const effectiveValidated = validationRequestState.phase === 'success' ||
+    blockValidationLookup.validated
+  const effectiveTourneeCode = validationRequestState.tourneeCode ||
+    blockValidationLookup.tourneeCode ||
+    null
   const validationSummaryMessage = validationRequestState.phase === 'success'
     ? validationRequestState.message
-    : (restoredValidationState.message || null)
+    : (blockValidationLookup.validated
+      ? `Tournee deja validee (${effectiveTourneeCode || 'code inconnu'}).`
+      : null)
   const validationBlockedByRouteLoading = Boolean(routePlan?.loading)
   const validationButtonDisabled = validationRequestState.phase === 'validating' || effectiveValidated || validationBlockedByRouteLoading || !auth.isManager
   const validationButtonLabel = validationRequestState.phase === 'validating'
@@ -112,14 +150,6 @@ export default function SalesTourDetails({
       : validationBlockedByRouteLoading
         ? 'Calcul de l itineraire en cours...'
         : 'Valider et enregistrer cette tournee'
-
-  const handleRestoredValidationStateChange = useCallback((nextState = {}) => {
-    setRestoredValidationState({
-      validated: Boolean(nextState?.validated),
-      tourneeCode: nextState?.tourneeCode || null,
-      message: nextState?.message || null
-    })
-  }, [])
 
   const handleValidateTour = useCallback(async () => {
     if (!shouldStartSalesValidationRequest({
@@ -177,13 +207,12 @@ export default function SalesTourDetails({
       }
 
       submitGuardRef.current = false
-      setValidationRequestState(current => ({
+      setValidationRequestState({
         phase: 'success',
         message: response.data?.message || 'Tournee validee.',
         error: null,
-        tourneeCode: String(response.data?.tournee_code || '').trim() || null,
-        reloadNonce: current.reloadNonce + 1
-      }))
+        tourneeCode: String(response.data?.tournee_code || '').trim() || null
+      })
     } catch (requestError) {
       const shouldApply = shouldApplySalesValidationResponse({
         requestId,
@@ -294,17 +323,13 @@ export default function SalesTourDetails({
                 {validationButtonLabel}
                 </button>
               </div>
+            {effectiveValidated ? (
+              <div className="sales-route-note">
+                Pour saisir le resultat de chaque visite, va dans l onglet
+                {' '}<strong>Consulter les tournees validees</strong>.
+              </div>
+            ) : null}
           </div>
-          <SalesVisitFeedbackPanel
-            rows={clientRows}
-            validationState={{
-              validated: effectiveValidated,
-              validating: validationRequestState.phase === 'validating',
-              tourneeCode: effectiveTourneeCode,
-              reloadNonce: validationRequestState.reloadNonce
-            }}
-            onValidationStateChange={handleRestoredValidationStateChange}
-          />
           <SalesLoadingPrediction loadingPrediction={loadingPredictionItems} />
 
           <div className="sales-route-panel">

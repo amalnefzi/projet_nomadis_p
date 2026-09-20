@@ -120,19 +120,27 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     setDrafts({})
   }, [])
 
-  const openTour = useCallback(async (tourneeCode) => {
+  const openTour = useCallback(async (tourneeCode, { silent = false } = {}) => {
     setSelectedTourneeCode(tourneeCode)
-    setDetailState({ loading: true, error: null, tour: null })
-    setActionState({ busy: false, error: null, message: null })
+    if (!silent) {
+      setDetailState({ loading: true, error: null, tour: null })
+      setActionState({ busy: false, error: null, message: null })
+    }
     try {
       const response = await apiClient.get(`${LIST_ENDPOINT}/${encodeURIComponent(tourneeCode)}`, { timeout: REQUEST_TIMEOUT_MS })
-      applyTourPayload(response.data?.tour || null)
+      if (silent) {
+        setDetailState({ loading: false, error: null, tour: response.data?.tour || null })
+      } else {
+        applyTourPayload(response.data?.tour || null)
+      }
     } catch (error) {
-      setDetailState({
-        loading: false,
-        tour: null,
-        error: error?.response?.data?.message || error?.message || 'Impossible de charger le detail de cette tournee.'
-      })
+      if (!silent) {
+        setDetailState({
+          loading: false,
+          tour: null,
+          error: error?.response?.data?.message || error?.message || 'Impossible de charger le detail de cette tournee.'
+        })
+      }
     }
   }, [applyTourPayload])
 
@@ -140,6 +148,25 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     () => (detailState.tour ? buildRecoveryValidatedTourHeaderModel(detailState.tour, commerciaux) : null),
     [detailState.tour, commerciaux]
   )
+  const canFinalizeTour = Boolean(
+    auth.isManager ||
+    (auth.role === 'commercial' && auth.commercialCode && header?.commercialCode === auth.commercialCode)
+  )
+
+  // Suivi temps reel cote responsable : tant que la tournee ouverte est en cours
+  // d'execution, on re-interroge le detail toutes les 30s pour voir les saisies du
+  // commercial arriver sans avoir a re-cliquer "Rechercher". Refresh silencieux (ne
+  // touche pas aux brouillons de saisie) et desactive pour le commercial (qui, lui, est
+  // en train de saisir - un refresh effacerait son brouillon en cours).
+  useEffect(() => {
+    if (!auth.isManager || !selectedTourneeCode || header?.lifecycleStatus !== 'IN_PROGRESS') {
+      return undefined
+    }
+    const intervalId = setInterval(() => {
+      openTour(selectedTourneeCode, { silent: true })
+    }, 30000)
+    return () => clearInterval(intervalId)
+  }, [auth.isManager, selectedTourneeCode, header?.lifecycleStatus, openTour])
   const rows = useMemo(
     () => (detailState.tour ? buildRecoveryValidatedTourRows(detailState.tour) : []),
     [detailState.tour]
@@ -153,6 +180,9 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
   const isPlanned = lifecycleStatus === 'PLANNED'
   const isCompleted = lifecycleStatus === 'COMPLETED'
   const canEditOutcomes = Boolean(header) && !isCompleted
+  // Saisie terrain reservee au commercial : le responsable ne fait que le suivi (lecture),
+  // il ne remplit jamais lui-meme le resultat d'une visite.
+  const canRecordOutcome = canEditOutcomes && auth.role === 'commercial'
   const completeReady = canCompleteRecoveryTour(consultationRows)
 
   const routeStops = useMemo(() => buildRecoveryValidatedTourRouteStops(rows), [rows])
@@ -337,15 +367,25 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
                       <>
                         <button
                           type="button"
-                          style={{ ...S.primaryBtn, ...((actionState.busy || !completeReady || !auth.isManager) ? S.disabledBtn : {}) }}
+                          style={{ ...S.primaryBtn, ...((actionState.busy || !completeReady || !canFinalizeTour) ? S.disabledBtn : {}) }}
                           onClick={() => handleComplete(false)}
-                          disabled={actionState.busy || !completeReady || !auth.isManager}
-                          title={!auth.isManager ? 'Reserve au responsable.' : (completeReady ? '' : 'Chaque client garde doit avoir un resultat de visite enregistre.')}
+                          disabled={actionState.busy || !completeReady || !canFinalizeTour}
+                          title={
+                            !canFinalizeTour
+                              ? 'Reserve au responsable ou au commercial de cette tournee.'
+                              : (completeReady ? '' : 'Chaque client garde doit avoir un resultat de visite enregistre.')
+                          }
                         >
                           Terminer la tournee
                         </button>
                         {!completeReady ? (
-                          <button type="button" style={S.ghostBtn} onClick={() => handleComplete(true)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
+                          <button
+                            type="button"
+                            style={S.ghostBtn}
+                            onClick={() => handleComplete(true)}
+                            disabled={actionState.busy || !canFinalizeTour}
+                            title={canFinalizeTour ? '' : 'Reserve au responsable ou au commercial de cette tournee.'}
+                          >
                             Terminer quand meme ({progress.pending} sans resultat)
                           </button>
                         ) : null}
@@ -409,6 +449,8 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
                               <td style={S.td}>
                                 {row.removedFromTour ? (
                                   <span style={S.muted}>Client supprime</span>
+                                ) : !canRecordOutcome ? (
+                                  <span style={S.muted}>Reserve au commercial de cette tournee (suivi seul ici).</span>
                                 ) : (
                                   <div style={S.editorGrid}>
                                     <select style={S.input} value={draft.outcome} onChange={e => setDraft(row.clientCode, { outcome: e.target.value })}>
@@ -456,7 +498,13 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
                                         Enregistrer
                                       </button>
                                       {!row.outcomeRecorded ? (
-                                        <button type="button" style={S.dangerBtn} onClick={() => handleRemoveClient(row.clientCode)} disabled={actionState.busy || !auth.isManager} title={auth.isManager ? '' : 'Reserve au responsable.'}>
+                                        <button
+                                          type="button"
+                                          style={S.dangerBtn}
+                                          onClick={() => handleRemoveClient(row.clientCode)}
+                                          disabled={actionState.busy || !canFinalizeTour}
+                                          title={canFinalizeTour ? '' : 'Reserve au responsable ou au commercial de cette tournee.'}
+                                        >
                                           Supprimer ce client
                                         </button>
                                       ) : null}

@@ -924,32 +924,41 @@ async function loadRecoveryProfiles({
   // (ex. '0000-00-00', '2025-02-29', partie date manquante) que MySQL renvoie NULL :
   // on retombe alors sur DATE(e.created_at) pour ne pas perdre une dette reelle
   // (ces montants deviennent simplement "tres en retard").
+  // doc_type/doc_date/client_code_trimmed lisent les colonnes generees STORED
+  // (migration 005) au lieu de re-evaluer TRIM()/DATE()/LOWER() a la volee : la
+  // requete etait auparavant un scan complet de la table (colonnes indexables
+  // enveloppees dans des fonctions -> l'optimiseur ne peut pas utiliser l'index
+  // sur client_code). effective_doc_date reproduit exactement l'ancien
+  // COALESCE(NULLIF(DATE(date),'0000-00-00'), DATE(created_at)).
   const documentRows = await queryRows(`
     SELECT
       e.client_code,
       e.code AS doc_code,
-      LOWER(TRIM(COALESCE(e.type, ''))) AS doc_type,
-      DATE(e.date) AS doc_date,
+      e.type_norm AS doc_type,
+      e.doc_date AS doc_date,
       DATE(e.created_at) AS doc_created_date,
       COALESCE(NULLIF(TRIM(e.commercial_code), ''), NULLIF(TRIM(e.user_code), '')) AS doc_commercial_code,
       CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3)) AS doc_net_a_payer
     FROM entetecommercials e
     WHERE e.deleted_at IS NULL
-      AND LOWER(TRIM(COALESCE(e.type, ''))) IN (${docTypePlaceholders})
+      AND e.type_norm IN (${docTypePlaceholders})
       AND ${nonCancelledDocumentCondition}
-      AND COALESCE(NULLIF(DATE(e.date), '0000-00-00'), DATE(e.created_at)) <= ?
-      AND TRIM(e.client_code) IN (${codePlaceholders})
+      AND e.effective_doc_date <= ?
+      AND e.client_code_trimmed IN (${codePlaceholders})
   `, [...RECOVERY_CREDIT_DOC_TYPES, RECOVERY_CREDIT_NOTE_DOC_TYPE, referenceDate, ...exactClientCodes], connection)
 
   let paymentRows = []
   let paymentQueryFailed = false
 
   try {
+    // client_code_trimmed lit la colonne generee STORED (migration 005) : p.date
+    // est deja de type DATE (pas de conversion a refaire), seul TRIM(client_code)
+    // empechait l'usage de l'index -- la requete etait un scan complet.
     paymentRows = await queryRows(`
       SELECT
         p.id AS payment_id,
         p.client_code,
-        DATE(p.date) AS payment_date,
+        p.date AS payment_date,
         CAST(COALESCE(p.montant, '0') AS DECIMAL(15,3)) AS payment_montant,
         CAST(COALESCE(p.credit, '0') AS DECIMAL(15,3)) AS payment_credit,
         NULLIF(TRIM(p.code_bl), '') AS payment_code_bl,
@@ -961,8 +970,8 @@ async function loadRecoveryProfiles({
         p.impaye
       FROM paiements p
       WHERE ${buildValidRecoveryPaymentSqlCondition('p')}
-        AND DATE(p.date) <= ?
-        AND TRIM(p.client_code) IN (${codePlaceholders})
+        AND p.date <= ?
+        AND p.client_code_trimmed IN (${codePlaceholders})
     `, [referenceDate, ...exactClientCodes], connection)
   } catch (error) {
     paymentQueryFailed = true
