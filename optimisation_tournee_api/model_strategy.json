@@ -1,12 +1,27 @@
 {
   "strategy_version": 1,
-  "generated_at": "2026-08-31T18:39:38.016253+00:00Z",
+  "generated_at": "2026-09-29T00:32:02.831241+00:00Z",
   "selection_metric": "mae",
   "purchase": {
     "metrics": {
-      "auc": 0.8866,
-      "accuracy": 88.5
+      "auc": 0.8902,
+      "accuracy": 98.5,
+      "brier": 0.0127
+    },
+    "calibration": {
+      "applied": true,
+      "method": "unweighted_logloss",
+      "expected_to_actual_buyers_ratio": 1.1732,
+      "brier": 0.0127
     }
+  },
+  "reference": {
+    "purchase_probability_pct": 1.557463,
+    "expected_ca": 1.929111,
+    "actual_purchase_rate_pct": 1.515064,
+    "avg_ca_if_buy": 148.185946,
+    "computed_on": "recent_split_final_model",
+    "rows": 103428
   },
   "targets": {
     "ca_if_buy": {
@@ -15,82 +30,132 @@
       "reason": "model_beats_or_matches_baseline",
       "baseline_name": "historical_avg_ca_per_order_90d_fallback_vente_avg_3_then_vente_last",
       "model_metrics": {
-        "r2": 0.1205,
-        "mae": 81.4704,
-        "mape": 80.9
+        "r2": 0.1796,
+        "mae": 118.0647,
+        "mape": 102.0
       },
       "baseline_metrics": {
-        "r2": 0.1324,
-        "mae": 89.5782,
-        "mape": 115.5
-      }
+        "r2": 0.0811,
+        "mae": 136.138,
+        "mape": 145.7
+      },
+      "serve_r2_floor": 0.0
     },
     "qte_if_buy": {
-      "selected": "model",
+      "selected": "constant",
       "selection_metric": "mae",
-      "reason": "model_beats_or_matches_baseline",
+      "reason": "model_and_baseline_worse_than_mean",
+      "constant_value": 19.326494,
+      "rejected_choice": "model",
+      "rejected_r2": -0.0418,
       "baseline_name": "historical_avg_qte_per_order_90d_fallback_qte_avg_3_then_qte_last",
       "model_metrics": {
-        "r2": -0.1001,
-        "mae": 18.3446,
-        "mape": 371.8
+        "r2": -0.0418,
+        "mae": 22.0303,
+        "mape": 392.1
       },
       "baseline_metrics": {
-        "r2": -0.1147,
-        "mae": 20.2834,
-        "mape": 676.1
-      }
+        "r2": -0.0653,
+        "mae": 24.8526,
+        "mape": 703.6
+      },
+      "serve_r2_floor": 0.0
     },
     "price_if_buy": {
-      "selected": "model",
+      "selected": "constant",
       "selection_metric": "mae",
-      "reason": "model_beats_or_matches_baseline",
+      "reason": "model_and_baseline_worse_than_mean",
+      "constant_value": 27.332958,
+      "rejected_choice": "model",
+      "rejected_r2": -0.2316,
       "baseline_name": "historical_avg_price_hist_fallback_ca_over_qte",
       "model_metrics": {
-        "r2": -0.284,
-        "mae": 25.4853,
-        "mape": 191.4
+        "r2": -0.2316,
+        "mae": 24.8784,
+        "mape": 195.5
       },
       "baseline_metrics": {
-        "r2": -0.4376,
-        "mae": 26.0393,
-        "mape": 128.9
-      }
+        "r2": -0.4541,
+        "mae": 25.909,
+        "mape": 116.5
+      },
+      "serve_r2_floor": 0.0
     }
   },
   "expected": {
     "ca_all_days": {
       "model_metrics": {
-        "r2": -1.4168,
-        "mae": 19.8946,
-        "mape": 71.3
+        "r2": 0.0388,
+        "mae": 4.4902,
+        "mape": 81.9
       },
       "baseline_metrics": {
-        "r2": -4.3263,
-        "mae": 27.023,
-        "mape": 90.6
+        "r2": 0.0175,
+        "mae": 5.3609,
+        "mape": 83.4
       },
       "selected_metrics": {
-        "r2": -1.4168,
-        "mae": 19.8946,
-        "mape": 71.3
+        "r2": 0.0388,
+        "mae": 4.4902,
+        "mape": 81.9
       }
     },
     "qte_all_days": {
       "model_metrics": {
-        "r2": -0.3508,
-        "mae": 2.2667,
-        "mape": 250.4
+        "r2": 0.0382,
+        "mae": 0.5374,
+        "mape": 103.2
       },
       "baseline_metrics": {
-        "r2": -2.4355,
-        "mae": 3.8102,
-        "mape": 457.1
+        "r2": 0.0409,
+        "mae": 0.7135,
+        "mape": 140.0
       },
       "selected_metrics": {
-        "r2": -0.3508,
-        "mae": 2.2667,
-        "mape": 250.4
+        "r2": 0.0328,
+        "mae": 0.5323,
+        "mape": 97.1
+      }
+    }
+  },
+  "final_model": {
+    "refit_on_full_data": true,
+    "data_cutoff": "2026-09-29",
+    "validation_data_cutoff": "2026-05-24",
+    "rows": 517140,
+    "consistency": {
+      "passed": true,
+      "failed_checks": [],
+      "checks": {
+        "buyers_ratio": {
+          "value": 0.9844,
+          "bounds": [
+            0.8,
+            1.25
+          ],
+          "ok": true
+        },
+        "rank_correlation": {
+          "value": 0.9776,
+          "min": 0.9,
+          "ok": true
+        },
+        "mean_probability_ratio": {
+          "value": 0.9948,
+          "bounds": [
+            0.8,
+            1.25
+          ],
+          "ok": true
+        },
+        "ca_median_ratio": {
+          "value": 1.0097,
+          "bounds": [
+            0.67,
+            1.5
+          ],
+          "ok": true
+        }
       }
     }
   }
