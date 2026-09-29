@@ -47,7 +47,7 @@ function mapOpportunityToScoreInput(opportunity = {}) {
 function computeOpportunityScore(opportunity = {}, context = {}) {
   const scored = computeSalesVisitScore(
     mapOpportunityToScoreInput(opportunity),
-    { objectiveMode: context.objectiveMode }
+    { objectiveMode: context.objectiveMode, predictionReference: context.predictionReference || null }
   )
 
   const breakdownComponents = {}

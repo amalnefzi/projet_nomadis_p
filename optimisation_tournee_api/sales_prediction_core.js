@@ -16,6 +16,8 @@
 //     population) + son denominateur variable (somme des seuls signaux non-null).
 // ---------------------------------------------------------------------------
 
+const { liftSignal } = require('./prediction_reference')
+
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, Number.isFinite(value) ? value : min))
 }
@@ -116,6 +118,8 @@ const SALES_SCORE_WEIGHT_SETS = Object.freeze({
 })
 
 const SALES_SCORE_VERSION = 'computeSalesVisitScore-v3-unified'
+// Meme score, mais proba et CA attendu compares aux moyennes apprises par le modele.
+const SALES_SCORE_VERSION_RELATIVE = 'computeSalesVisitScore-v4-relative'
 
 function resolveSalesScoreWeightSet(mode) {
   const normalized = String(mode || 'balanced').trim().toLowerCase()
@@ -157,18 +161,28 @@ function normalizeRecentPurchasePenalty(daysSinceLastPurchase) {
  *   days_since_last_purchase{number}  (optionnel)
  *   distance_km             {number}  detour estime (optionnel)
  *   estimated_visit_time_minutes {number} (optionnel)
- * @param {object} context  { objectiveMode }
+ * @param {object} context  { objectiveMode, predictionReference }
+ *   predictionReference : bloc "reference" du modele (prediction_reference.js). Present :
+ *   proba et CA attendu sont mesures en "x la moyenne du modele" ; absent : paliers fixes.
  * @returns {{ score:number, sub_scores:object, weights:object, objective_mode:string,
  *            missing_signals:string[], score_version:string }}
  */
 function computeSalesVisitScore(input = {}, context = {}) {
   const objectiveMode = String(context.objectiveMode || 'balanced').trim().toLowerCase()
   const weights = resolveSalesScoreWeightSet(objectiveMode)
+  const reference = context.predictionReference || null
+  const expectedCa = Math.max(0, Number(input.predicted_ca) || 0)
+  // Proba sur une echelle 0..100 : brute (ancien modele) ou "x la moyenne" (reference).
+  const purchaseSignalPct = reference
+    ? liftSignal(input.purchase_probability, reference.purchase_probability_pct) * 100
+    : (Number(input.purchase_probability) || 0)
 
   const rawValues = {
-    expected_ca: interpolateThresholds(Math.max(0, Number(input.predicted_ca) || 0), SALES_EXPECTED_CA_THRESHOLDS),
+    expected_ca: reference
+      ? liftSignal(expectedCa, reference.expected_ca)
+      : interpolateThresholds(expectedCa, SALES_EXPECTED_CA_THRESHOLDS),
     purchase_signal: clamp(
-      (((Number(input.purchase_probability) || 0) * 0.75) +
+      ((purchaseSignalPct * 0.75) +
         ((Number(input.habit_score) || 0) * 0.15) +
         ((Number(input.recency_score) || 0) * 0.10)) / 100,
       0,
@@ -214,7 +228,7 @@ function computeSalesVisitScore(input = {}, context = {}) {
     weights,
     objective_mode: objectiveMode,
     missing_signals: missingSignals,
-    score_version: SALES_SCORE_VERSION
+    score_version: reference ? SALES_SCORE_VERSION_RELATIVE : SALES_SCORE_VERSION
   }
 }
 
@@ -301,6 +315,7 @@ module.exports = {
   SALES_EXPECTED_CA_THRESHOLDS,
   SALES_SCORE_WEIGHT_SETS,
   SALES_SCORE_VERSION,
+  SALES_SCORE_VERSION_RELATIVE,
   SALES_DETOUR_KM_REFERENCE,
   SALES_VISIT_MINUTES_REFERENCE
 }

@@ -116,8 +116,10 @@ function createLearningQueryAsyncMock({
   candidateRows = [],
   promotionRows = [],
   cycleState = null,
+  dashboardRows = [],
   featureIdentity = createFeatureIdentity()
 } = {}) {
+  const dashboardOutcomeRows = dashboardRows.map(clone)
   const feedbackState = feedbackRows.map(clone)
   const candidateState = candidateRows.map(clone)
   const promotionState = promotionRows.map(clone)
@@ -151,6 +153,16 @@ function createLearningQueryAsyncMock({
       return feedbackState.map(clone)
     }
 
+    if (normalizedSql.startsWith('SELECT tournee_code, client_code') && normalizedSql.includes('FROM dashboard_sales_visit_outcome')) {
+      return dashboardOutcomeRows.map(clone)
+    }
+    if (normalizedSql.startsWith('SELECT MAX(created_at) AS latest_attempt_at FROM sales_v2_learning_candidates')) {
+      const prefix = String(params[0] || '').replace(/%$/, '')
+      const attempts = candidateState.filter(row => String(row.candidate_version || '').startsWith(prefix))
+        .map(row => String(row.created_at || ''))
+        .sort()
+      return [{ latest_attempt_at: attempts.length ? attempts[attempts.length - 1] : null }]
+    }
     if (normalizedSql.startsWith('SELECT candidate_version') && normalizedSql.includes('FROM sales_v2_learning_candidates')) {
       if (!candidateState.length) return []
       const latest = [...candidateState].sort((left, right) => String(right.created_at).localeCompare(String(left.created_at)))[0]

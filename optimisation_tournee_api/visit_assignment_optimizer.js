@@ -2,6 +2,7 @@ const {
   buildDeferredClientExplanation,
   buildSelectedVisitExplanation
 } = require('./visit_explainability')
+const { isLowPurchaseProbability } = require('./prediction_reference')
 
 function roundScore(value) {
   return Math.round(Number(value || 0) * 10) / 10
@@ -539,7 +540,9 @@ function assignVisitOpportunities({
   const {
     respectAvailability = 'flexible',
     minimumConfidence = 0,
-    minimumVisitsPreference = 0
+    minimumVisitsPreference = 0,
+    // "proba faible" = sous la moyenne du modele (reference) au lieu de < 25%.
+    predictionReference = null
   } = options
   const sortedOpportunities = [...(Array.isArray(opportunities) ? opportunities : [])].sort(buildScoreComparator)
   const slotsById = new Map((Array.isArray(slots) ? slots : []).map(slot => [slot.slot_id, slot]))
@@ -668,7 +671,7 @@ function assignVisitOpportunities({
       if (Number.isFinite(Number(opportunity.days_since_last_purchase)) && Number(opportunity.days_since_last_purchase) <= 1 && !opportunity.max_days_without_contact_guardrail) {
         deferredReasonCodes.push('RECENT_PURCHASE_DEPRIORITIZED')
       }
-      if (Number.isFinite(Number(opportunity.purchase_probability)) && Number(opportunity.purchase_probability) < 25) {
+      if (isLowPurchaseProbability(opportunity.purchase_probability, predictionReference, 25)) {
         deferredReasonCodes.push('LOW_PURCHASE_PROBABILITY')
       }
       if (sameDayBlocked || gapBlocked) {

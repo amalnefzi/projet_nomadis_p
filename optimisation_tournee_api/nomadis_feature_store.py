@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 
 import pandas as pd
@@ -453,8 +454,48 @@ def _cleanup_inactive_feature_store_versions(
         )
 
 
-def persist_feature_store_snapshot(engine, bundle, source_summary, reason='manual'):
+FEATURE_STORE_WRITE_LOCK_NAME = 'nomadis_feature_store_write'
+
+
+@contextmanager
+def _feature_store_write_lock(engine, timeout_seconds=FEATURE_STORE_BUILD_TIMEOUT_SECONDS):
+    """Verrou MySQL ENTRE PROCESSUS autour de l'ecriture d'un snapshot.
+
+    Le singleflight d'api_ia ne protege qu'un processus. Or plusieurs ecrivains existent :
+    le scheduler de chaque Flask et train_auto. Deux ecritures de la meme version (supprimer
+    puis reinserer ses lignes) se chevauchaient -> "Duplicate entry" sur
+    nomadis_client_feature_store_unique. GET_LOCK est lie a la session : la connexion reste
+    ouverte pendant toute l'ecriture. Hors MySQL (tests SQLite) : pas de verrou.
+    """
+    if getattr(engine.dialect, 'name', '') != 'mysql':
+        yield
+        return
+    with engine.connect() as connection:
+        acquired = connection.execute(
+            text("SELECT GET_LOCK(:name, :timeout)"),
+            {"name": FEATURE_STORE_WRITE_LOCK_NAME, "timeout": int(timeout_seconds)},
+        ).scalar()
+        if acquired != 1:
+            raise RuntimeError('Feature store write lock not acquired (another writer is still running).')
+        try:
+            yield
+        finally:
+            connection.execute(text("SELECT RELEASE_LOCK(:name)"), {"name": FEATURE_STORE_WRITE_LOCK_NAME})
+
+
+def persist_feature_store_snapshot(engine, bundle, source_summary, reason='manual', lock_timeout_seconds=None):
+    """lock_timeout_seconds : attente max du verrou (defaut : FEATURE_STORE_BUILD_TIMEOUT_SECONDS).
+    Un ecrivain optionnel (train_auto) passe un delai court : si un autre processus est deja
+    en train d'ecrire le store, inutile d'attendre pour ecrire la meme chose."""
     ensure_feature_store_tables(engine)
+    timeout = FEATURE_STORE_BUILD_TIMEOUT_SECONDS if lock_timeout_seconds is None else lock_timeout_seconds
+    with _feature_store_write_lock(engine, timeout_seconds=timeout):
+        return _persist_feature_store_snapshot_locked(engine, bundle, source_summary, reason)
+
+
+def _persist_feature_store_snapshot_locked(engine, bundle, source_summary, reason):
+    # Relu SOUS le verrou : si un autre ecrivain vient d'activer cette meme version, on
+    # ne la reecrit pas.
     current_state = read_feature_store_state(engine)
     features = bundle.get('features')
     if features is None:

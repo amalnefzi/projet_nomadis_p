@@ -106,7 +106,8 @@ function buildCandidateRowFromParams(params, createdIndex) {
   }
 }
 
-function createLearningQueryAsyncMock(seedRows = [], { featureIdentity = createFeatureIdentity() } = {}) {
+function createLearningQueryAsyncMock(seedRows = [], { featureIdentity = createFeatureIdentity(), dashboardRows = [] } = {}) {
+  const dashboardOutcomeRows = dashboardRows.map(clone)
   const feedbackRows = seedRows.map(clone)
   const candidateRows = []
   const promotionRows = []
@@ -196,6 +197,16 @@ function createLearningQueryAsyncMock(seedRows = [], { featureIdentity = createF
       return { insertId: promotionRows.length }
     }
 
+    if (normalizedSql.startsWith('SELECT tournee_code, client_code') && normalizedSql.includes('FROM dashboard_sales_visit_outcome')) {
+      return dashboardOutcomeRows.map(clone)
+    }
+    if (normalizedSql.startsWith('SELECT MAX(created_at) AS latest_attempt_at FROM sales_v2_learning_candidates')) {
+      const prefix = String(params[0] || '').replace(/%$/, '')
+      const attempts = candidateRows.filter(row => String(row.candidate_version || '').startsWith(prefix))
+        .map(row => String(row.created_at || ''))
+        .sort()
+      return [{ latest_attempt_at: attempts.length ? attempts[attempts.length - 1] : null }]
+    }
     if (normalizedSql.startsWith('SELECT candidate_version') && normalizedSql.includes('FROM sales_v2_learning_candidates')) {
       if (!candidateRows.length) return []
       return [clone(candidateRows[candidateRows.length - 1])]
@@ -479,4 +490,200 @@ test('non-success runner results are persisted and latest candidate status is ex
   assert.equal(retrainResult.status, 'insufficient_data')
   assert.equal(status.latest_candidate.status, 'failed')
   assert.equal(status.latest_candidate.recommendation, 'insufficient_data')
+})
+
+// ---------------------------------------------------------------------------
+// Phase 2 : les resultats reels des tournees validees depuis le Dashboard
+// (dashboard_sales_visit_outcome) alimentent aussi l'apprentissage.
+// ---------------------------------------------------------------------------
+
+function createDashboardOutcomeRow({
+  tourneeCode,
+  clientCode,
+  commercialCode,
+  plannedDate,
+  executionStatus = 'pending',
+  purchaseMade = null,
+  actualCa = null,
+  actualQuantity = null,
+  updatedAt = '2026-08-10 09:00:00'
+}) {
+  return {
+    tournee_code: tourneeCode,
+    client_code: clientCode,
+    client_id: clientCode,
+    commercial_code: commercialCode,
+    planned_date: plannedDate,
+    predicted_ca: 150,
+    predicted_qte: 6,
+    prob_achat: 42.5,
+    score_ia: 71,
+    execution_status: executionStatus,
+    purchase_made: purchaseMade == null ? null : (purchaseMade ? 1 : 0),
+    actual_ca: actualCa,
+    actual_quantity: actualQuantity,
+    visit_date_actual: null,
+    no_purchase_reason: null,
+    non_visit_reason: null,
+    note: null,
+    created_at: updatedAt,
+    updated_at: updatedAt
+  }
+}
+
+function buildCapturingRunner(capturedPayloads) {
+  return async ({ payload }) => {
+    capturedPayloads.push(clone(payload))
+    return {
+      status: 'success',
+      candidate_version: payload.candidate_version,
+      trained_at: '2026-08-12T12:00:00Z',
+      training_data_cutoff: payload.train_rows.at(-1)?.planned_date ?? null,
+      feedback_rows_used: payload.train_rows.length,
+      feedback_rows_holdout: payload.holdout_rows.length,
+      targets_retrained: [],
+      recommendation: 'insufficient_data',
+      artifact_manifest: { files: {} },
+      error: null
+    }
+  }
+}
+
+test('dashboard tour outcomes are sent to training together with Plan V2 feedback', async () => {
+  const baseDir = createArtifactsDir()
+  const { queryAsync } = createLearningQueryAsyncMock([
+    createFeedbackRow({ plannedVisitId: 'pv-a', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 120, actualQuantity: 8 }),
+    createFeedbackRow({ plannedVisitId: 'pv-b', clientCode: '00013', commercialCode: 'VL1900', plannedDate: '2026-08-11', executionStatus: 'visited', purchaseMade: false })
+  ], {
+    dashboardRows: [
+      createDashboardOutcomeRow({ tourneeCode: 'TD-1', clientCode: '00020', commercialCode: 'VL1901', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 95, actualQuantity: 5 }),
+      createDashboardOutcomeRow({ tourneeCode: 'TD-1', clientCode: '00021', commercialCode: 'VL1901', plannedDate: '2026-08-12', executionStatus: 'visited', purchaseMade: false }),
+      // Pas encore de resultat saisi : jamais envoye a l'entrainement.
+      createDashboardOutcomeRow({ tourneeCode: 'TD-1', clientCode: '00022', commercialCode: 'VL1901', plannedDate: '2026-08-12' })
+    ]
+  })
+
+  const capturedPayloads = []
+  const result = await retrainSalesLearningCandidate({
+    queryAsync,
+    baseDir,
+    minValidFeedbackRows: 4,
+    holdoutRatio: 0.25,
+    minHoldoutRows: 1,
+    learningRunner: buildCapturingRunner(capturedPayloads)
+  })
+
+  const sentRows = [...capturedPayloads[0].train_rows, ...capturedPayloads[0].holdout_rows]
+  assert.notEqual(result.status, 'insufficient_data')
+  // Tri deterministe par date puis identifiant de visite (sortLearningRecords).
+  assert.deepEqual(
+    sentRows.map(row => row.planned_visit_id),
+    ['dashboard:TD-1:00020', 'pv-a', 'pv-b', 'dashboard:TD-1:00021']
+  )
+  const dashboardRow = sentRows.find(row => row.planned_visit_id === 'dashboard:TD-1:00020')
+  assert.equal(dashboardRow.source_engine, 'dashboard')
+  assert.equal(dashboardRow.client_code, '00020')
+  assert.equal(dashboardRow.purchase_made, true)
+  assert.equal(dashboardRow.actual_ca, 95)
+  assert.equal(dashboardRow.prediction_snapshot.predicted_ca, 150)
+  assert.equal(dashboardRow.prediction_snapshot.purchase_probability, 42.5)
+})
+
+test('Plan V2 feedback alone below the threshold is completed by dashboard outcomes', async () => {
+  const baseDir = createArtifactsDir()
+  const v2Rows = [
+    createFeedbackRow({ plannedVisitId: 'pv-a', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 120, actualQuantity: 8 })
+  ]
+  const dashboardRows = [
+    createDashboardOutcomeRow({ tourneeCode: 'TD-2', clientCode: '00030', commercialCode: 'VL1901', plannedDate: '2026-08-11', executionStatus: 'visited', purchaseMade: false })
+  ]
+
+  const onlyV2 = await retrainSalesLearningCandidate({
+    queryAsync: createLearningQueryAsyncMock(v2Rows).queryAsync,
+    baseDir,
+    minValidFeedbackRows: 2,
+    learningRunner: buildCapturingRunner([])
+  })
+  const bothScreens = await retrainSalesLearningCandidate({
+    queryAsync: createLearningQueryAsyncMock(v2Rows, { dashboardRows }).queryAsync,
+    baseDir,
+    minValidFeedbackRows: 2,
+    minHoldoutRows: 1,
+    learningRunner: buildCapturingRunner([])
+  })
+
+  assert.equal(onlyV2.status, 'insufficient_data')
+  assert.notEqual(bothScreens.status, 'insufficient_data')
+})
+
+test('the same client visited the same day in both engines counts once, keeping the recorded visit', async () => {
+  const { queryAsync } = createLearningQueryAsyncMock([
+    // V2 : visite planifiee mais resultat jamais saisi.
+    createFeedbackRow({ plannedVisitId: 'pv-dup', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10' }),
+    createFeedbackRow({ plannedVisitId: 'pv-other', clientCode: '00013', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 50, actualQuantity: 2 })
+  ], {
+    dashboardRows: [
+      // Dashboard : meme client, meme jour, resultat reel saisi.
+      createDashboardOutcomeRow({ tourneeCode: 'TD-3', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 70, actualQuantity: 3 })
+    ]
+  })
+
+  const { records, source_counts: sourceCounts } = await __testables.fetchLearningFeedbackRecords(queryAsync, {})
+  const client12 = records.filter(record => record.client_code === '00012')
+
+  assert.equal(records.length, 2)
+  assert.equal(client12.length, 1)
+  assert.equal(client12[0].source_engine, 'dashboard')
+  assert.equal(client12[0].actual_ca, 70)
+  assert.deepEqual(sourceCounts, { plan_v2: 2, dashboard: 1, duplicates_removed: 1 })
+})
+
+test('when both engines recorded the same visit, the most recent entry wins', () => {
+  const kept = __testables.deduplicateLearningRecords([
+    { source_engine: 'plan_v2', planned_visit_id: 'pv-old', client_code: '00012', planned_date: '2026-08-10', execution_status: 'visited', purchase_made: true, actual_ca: 40, updated_at: '2026-08-10T10:00:00.000Z' },
+    { source_engine: 'dashboard', planned_visit_id: 'dashboard:TD:00012', client_code: '00012', planned_date: '2026-08-10', execution_status: 'visited', purchase_made: true, actual_ca: 45, updated_at: '2026-08-10T16:00:00.000Z' }
+  ])
+
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].planned_visit_id, 'dashboard:TD:00012')
+})
+
+test('a database without the dashboard outcome table keeps learning from Plan V2 feedback only', async () => {
+  const { queryAsync: baseQueryAsync } = createLearningQueryAsyncMock([
+    createFeedbackRow({ plannedVisitId: 'pv-a', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 120, actualQuantity: 8 })
+  ])
+  const queryAsync = async (sql, params) => {
+    if (String(sql).includes('FROM dashboard_sales_visit_outcome')) {
+      const error = new Error("Table 'dist_utic.dashboard_sales_visit_outcome' doesn't exist")
+      error.code = 'ER_NO_SUCH_TABLE'
+      throw error
+    }
+    return baseQueryAsync(sql, params)
+  }
+
+  const { records, source_counts: sourceCounts } = await __testables.fetchLearningFeedbackRecords(queryAsync, {})
+
+  assert.equal(records.length, 1)
+  assert.equal(sourceCounts.dashboard, 0)
+})
+
+test('learning status reports how much feedback comes from each screen', async () => {
+  const baseDir = createArtifactsDir()
+  const { queryAsync } = createLearningQueryAsyncMock([
+    createFeedbackRow({ plannedVisitId: 'pv-a', clientCode: '00012', commercialCode: 'VL1900', plannedDate: '2026-08-10', executionStatus: 'visited', purchaseMade: true, actualCa: 120, actualQuantity: 8 })
+  ], {
+    dashboardRows: [
+      createDashboardOutcomeRow({ tourneeCode: 'TD-4', clientCode: '00040', commercialCode: 'VL1901', plannedDate: '2026-08-11', executionStatus: 'visited', purchaseMade: false }),
+      createDashboardOutcomeRow({ tourneeCode: 'TD-4', clientCode: '00041', commercialCode: 'VL1901', plannedDate: '2026-08-11' })
+    ]
+  })
+
+  const status = await getSalesLearningStatus(queryAsync, { baseDir })
+
+  assert.deepEqual(status.feedback.by_source, {
+    plan_v2: { rows: 1, learning_eligible_rows: 1 },
+    dashboard: { rows: 2, learning_eligible_rows: 1 }
+  })
+  assert.equal(status.feedback.valid_feedback_rows_available, 2)
+  assert.equal(status.feedback.duplicates_removed, 0)
 })

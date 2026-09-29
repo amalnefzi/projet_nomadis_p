@@ -1386,10 +1386,16 @@ async function generateNextBestVisitPlan(rawBody = {}, dependencies = {}) {
     allowInlineProfileBuild = false,
     queryAsync,
     withTransaction = null,
-    sharedDepotOrigin = null
+    sharedDepotOrigin = null,
+    // Charge la reference du modele en production (server.js). Absent (tests) -> null ->
+    // seuils fixes historiques.
+    loadPredictionReference = null
   } = dependencies
   const perf = createPerfTracker()
   const totalServiceStartedAt = Date.now()
+  const predictionReference = typeof loadPredictionReference === 'function'
+    ? (loadPredictionReference() || null)
+    : null
 
   const requestContext = await perf.run('request_validation', async () => normalizeNextBestVisitRequest(rawBody))
   const allCommercials = await perf.run('load_commercial_options', async () => fetchCommercialOptions())
@@ -1635,7 +1641,8 @@ if (!(salesHistoryByClientId instanceof Map) || !salesHistoryByClientId.size) {
     profileCacheStatus: 'snapshot_ready',
     profileVersion: snapshotState.required_profile_version,
     predictionVersion: `${predictionModelVersion}::${predictionFeaturesVersion}`,
-    constraintsVersion
+    constraintsVersion,
+    predictionReference
   })
 
   const plannedClientIds = new Set(

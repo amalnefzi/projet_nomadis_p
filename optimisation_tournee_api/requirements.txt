@@ -1,7 +1,10 @@
 pandas>=2.2,<3
 numpy>=2.0,<3
-xgboost>=1.7,<3
-scikit-learn>=1.7,<2
+# Doivent correspondre aux versions qui ont produit les .pkl (joblib/pickle).
+# XGBoost 2.x charge un modele 3.x SANS erreur mais lit mal base_score : predictions
+# CA/quantite/prix fausses (~x39 trop basses). sklearn : objets de calibration picklés.
+xgboost>=3.2,<4
+scikit-learn>=1.8,<1.9
 flask>=3.1,<4
 sqlalchemy>=2.0,<3
 pymysql>=1.1,<2

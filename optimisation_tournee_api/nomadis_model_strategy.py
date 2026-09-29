@@ -2,7 +2,15 @@ import json
 from pathlib import Path
 
 import numpy as np
-from sklearn.metrics import accuracy_score, mean_absolute_error, mean_absolute_percentage_error, r2_score, roc_auc_score
+from scipy.stats import spearmanr
+from sklearn.metrics import (
+    accuracy_score,
+    log_loss,
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    r2_score,
+    roc_auc_score,
+)
 
 
 MODEL_STRATEGY_FILENAME = "model_strategy.json"
@@ -63,6 +71,63 @@ def compute_classifier_metrics(y_true, y_prob):
     return {
         "auc": _safe_round(auc, 4),
         "accuracy": _safe_round(accuracy * 100.0, 1),
+    }
+
+
+# Metriques au format attendu par la politique de promotion Node
+# (sales_learning_candidate_service.js : evaluatePromotionTarget). Meme format que
+# train_candidate_feedback.py pour que les deux familles de candidats soient comparables.
+def compute_promotion_classifier_metrics(y_true, y_prob):
+    actual = np.asarray(y_true, dtype=int)
+    probabilities = np.clip(_as_float_array(y_prob), 1e-6, 1 - 1e-6)
+    if actual.size == 0:
+        return {
+            "comparable_count": 0,
+            "positive_count": 0,
+            "negative_count": 0,
+            "auc": None,
+            "logloss": None,
+            "bias": None,
+        }
+
+    positive_count = int(actual.sum())
+    auc = None
+    if len(np.unique(actual)) >= 2:
+        auc = round(float(roc_auc_score(actual, probabilities)), 6)
+    return {
+        "comparable_count": int(actual.size),
+        "positive_count": positive_count,
+        "negative_count": int(actual.size - positive_count),
+        "auc": auc,
+        "logloss": round(float(log_loss(actual, probabilities, labels=[0, 1])), 6),
+        "bias": round(float(np.mean(probabilities - actual)), 6),
+    }
+
+
+def compute_promotion_regression_metrics(y_true, y_pred):
+    actual = _as_float_array(y_true)
+    predicted = _as_float_array(y_pred)
+    if actual.size == 0:
+        return {
+            "comparable_count": 0,
+            "mae": None,
+            "rmse": None,
+            "bias": None,
+            "mape_valid_count": 0,
+            "mape": None,
+        }
+
+    errors = predicted - actual
+    valid_mape_mask = actual > 0
+    return {
+        "comparable_count": int(actual.size),
+        "mae": round(float(np.mean(np.abs(errors))), 6),
+        "rmse": round(float(np.sqrt(np.mean(np.square(errors)))), 6),
+        "bias": round(float(np.mean(errors)), 6),
+        "mape_valid_count": int(valid_mape_mask.sum()),
+        "mape": round(float(np.mean(np.abs(errors[valid_mape_mask] / actual[valid_mape_mask])) * 100), 6)
+        if valid_mape_mask.any()
+        else None,
     }
 
 
@@ -268,6 +333,14 @@ def load_strategy(base_dir):
             "strategy_version": payload.get("strategy_version", strategy["strategy_version"]),
             "selection_metric": payload.get("selection_metric", strategy["selection_metric"]),
         })
+        # Le bloc purchase porte le flag de calibration lu par api_ia
+        # (_purchase_calibration_applied) : il ne doit pas etre perdu au chargement.
+        if isinstance(payload.get("purchase"), dict):
+            strategy["purchase"] = payload["purchase"]
+        if isinstance(payload.get("reference"), dict):
+            strategy["reference"] = payload["reference"]
+        if isinstance(payload.get("final_model"), dict):
+            strategy["final_model"] = payload["final_model"]
         payload_targets = payload.get("targets")
         if isinstance(payload_targets, dict):
             for target_name in strategy["targets"]:
@@ -293,3 +366,158 @@ def extract_precision_score(strategy):
     if auc is None or not np.isfinite(float(auc)):
         return None
     return round(float(auc) * 100.0, 1)
+
+
+# ---------------------------------------------------------------------------
+# Reentrainement final sur 100% des donnees.
+#
+# train_auto evalue d'abord un modele entraine sur les 80% les plus anciens (examen sur
+# les 20% recents, jamais vus). Le modele mis en production est ensuite reentraine sur
+# 100% pour apprendre aussi la periode recente (changements de rythme, nouveaux clients).
+# Ce modele final a vu toutes les donnees : on ne peut plus l'examiner honnetement, on
+# verifie seulement qu'il reste coherent avec le modele valide. Sinon on garde ce dernier.
+# ---------------------------------------------------------------------------
+FINAL_REFIT_TOLERANCES = {
+    "buyers_ratio": (0.8, 1.25),
+    "rank_correlation_min": 0.9,
+    "mean_probability_ratio": (0.8, 1.25),
+    "ca_median_ratio": (0.67, 1.5),
+}
+
+
+def check_final_refit_consistency(
+    validated_probabilities,
+    final_probabilities,
+    final_probabilities_all,
+    actual_purchases_all,
+    validated_ca_if_buy,
+    final_ca_if_buy,
+    tolerances=None,
+):
+    """Controles de coherence du modele final (100%) face au modele valide (80%).
+
+    - validated_/final_probabilities : probas des deux modeles sur les MEMES lignes, que les
+      deux ont apprises (80% anciens). Sur la periode recente le modele final differe
+      forcement : il l'a apprise, c'est le but.
+    - final_probabilities_all / actual_purchases_all : toutes les lignes (acheteurs prevus
+      vs reels : le modele final doit rester calibre)
+    - validated_/final_ca_if_buy : CA si achat predit par les deux modeles, memes lignes (80%)
+    """
+    limits = {**FINAL_REFIT_TOLERANCES, **(tolerances or {})}
+    validated = _as_float_array(validated_probabilities)
+    final = _as_float_array(final_probabilities)
+    final_all = _as_float_array(final_probabilities_all)
+    actual_all = _as_float_array(actual_purchases_all)
+    validated_ca = _as_float_array(validated_ca_if_buy)
+    final_ca = _as_float_array(final_ca_if_buy)
+
+    def _ratio(numerator, denominator):
+        return float(numerator / denominator) if denominator and np.isfinite(denominator) and denominator > 0 else None
+
+    buyers_ratio = _ratio(final_all.sum(), actual_all.sum())
+    if validated.size >= 2 and np.std(validated) > 0 and np.std(final) > 0:
+        rank_correlation = float(spearmanr(validated, final).statistic)
+    else:
+        rank_correlation = None
+    mean_probability_ratio = _ratio(final.mean() if final.size else 0.0, validated.mean() if validated.size else 0.0)
+    ca_median_ratio = _ratio(
+        np.median(final_ca) if final_ca.size else 0.0,
+        np.median(validated_ca) if validated_ca.size else 0.0,
+    )
+
+    def _within(value, bounds):
+        return value is not None and bounds[0] <= value <= bounds[1]
+
+    checks = {
+        "buyers_ratio": {
+            "value": _safe_round(buyers_ratio, 4) if buyers_ratio is not None else None,
+            "bounds": list(limits["buyers_ratio"]),
+            "ok": _within(buyers_ratio, limits["buyers_ratio"]),
+        },
+        "rank_correlation": {
+            "value": _safe_round(rank_correlation, 4) if rank_correlation is not None else None,
+            "min": limits["rank_correlation_min"],
+            "ok": rank_correlation is not None and rank_correlation >= limits["rank_correlation_min"],
+        },
+        "mean_probability_ratio": {
+            "value": _safe_round(mean_probability_ratio, 4) if mean_probability_ratio is not None else None,
+            "bounds": list(limits["mean_probability_ratio"]),
+            "ok": _within(mean_probability_ratio, limits["mean_probability_ratio"]),
+        },
+        "ca_median_ratio": {
+            "value": _safe_round(ca_median_ratio, 4) if ca_median_ratio is not None else None,
+            "bounds": list(limits["ca_median_ratio"]),
+            "ok": _within(ca_median_ratio, limits["ca_median_ratio"]),
+        },
+    }
+    failed = [name for name, check in checks.items() if not check["ok"]]
+    return {"passed": not failed, "failed_checks": failed, "checks": checks}
+
+
+# ---------------------------------------------------------------------------
+# Comparaison EQUITABLE candidat / production pour la porte de promotion.
+#
+# Un modele de production reentraine sur 100% a vu toutes les ventes jusqu'a sa date D.
+# Le noter sur une periode anterieure a D reviendrait a lui faire passer un examen dont
+# il connait les reponses : il gagnerait toujours. On compare donc un candidat entraine
+# lui aussi jusqu'a D, et les deux sont notes sur les jours APRES D (inconnus des deux).
+# ---------------------------------------------------------------------------
+MIN_COMPARISON_PURCHASES = 50
+
+
+def resolve_production_data_cutoff(strategy):
+    """Date jusqu'a laquelle le modele de production a appris, ou None si inconnue
+    (modele anterieur au reentrainement final : il n'a appris que jusqu'a son split 80%,
+    l'examen 80/20 habituel reste alors equitable)."""
+    final_model = strategy.get("final_model") if isinstance(strategy, dict) else None
+    if not isinstance(final_model, dict) or not final_model.get("data_cutoff"):
+        return None
+    try:
+        import pandas as pd
+        cutoff = pd.Timestamp(final_model["data_cutoff"]).normalize()
+    except (TypeError, ValueError):
+        return None
+    return cutoff
+
+
+# ---------------------------------------------------------------------------
+# Seuils RELATIFS : chaque client est compare aux moyennes apprises par le modele
+# (bloc "reference" de model_strategy.json, ecrit par train_auto) au lieu de seuils
+# fixes calibres a la main. Memes constantes et meme formule que prediction_reference.js
+# (Node) : dashboard et plan V2 classent de la meme facon.
+# ---------------------------------------------------------------------------
+
+# Au-dela de LIFT_SIGNAL_MAX fois la moyenne, le signal est plein (1.0).
+LIFT_SIGNAL_MAX = 10.0
+# "Au-dessus de la moyenne" : equivalent relatif de l'ancien filtre "proba >= 20%".
+LIFT_LIKELY = 1.0
+# Equivalent relatif de l'ancien filtre "CA attendu >= 12 DT".
+EXPECTED_CA_LIFT_LIKELY = 0.5
+
+
+def resolve_prediction_reference(strategy):
+    """Bloc reference valide, ou None (ancien modele : le serving garde ses seuils fixes)."""
+    reference = strategy.get("reference") if isinstance(strategy, dict) else None
+    if not isinstance(reference, dict):
+        return None
+    try:
+        purchase_pct = float(reference.get("purchase_probability_pct"))
+        expected_ca = float(reference.get("expected_ca"))
+    except (TypeError, ValueError):
+        return None
+    if not (np.isfinite(purchase_pct) and purchase_pct > 0 and np.isfinite(expected_ca) and expected_ca > 0):
+        return None
+    return {"purchase_probability_pct": purchase_pct, "expected_ca": expected_ca}
+
+
+def lift_signal(value, reference_value):
+    """0..1 : 0 si nul, ~0.29 a la moyenne, ~0.58 a 3x la moyenne, 1.0 a 10x et au-dela.
+    Echelle logarithmique pour garder un classement entre les tres bons clients."""
+    try:
+        value = float(value)
+        reference_value = float(reference_value)
+    except (TypeError, ValueError):
+        return 0.0
+    if not (np.isfinite(value) and np.isfinite(reference_value)) or reference_value <= 0 or value <= 0:
+        return 0.0
+    return float(min(1.0, np.log1p(value / reference_value) / np.log1p(LIFT_SIGNAL_MAX)))

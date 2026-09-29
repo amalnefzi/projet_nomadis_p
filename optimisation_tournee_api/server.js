@@ -1,5 +1,4 @@
 const crypto = require('node:crypto')
-const { execFile } = require('child_process')
 const path = require('path')
 const axios = require('axios')
 const express = require('express')
@@ -102,8 +101,11 @@ const {
 const {
   DEFAULT_AUTO_LEARNING_CHECK_INTERVAL_MS,
   DEFAULT_AUTO_LEARNING_STARTUP_DELAY_MS,
+  DEFAULT_FULL_RETRAIN_INTERVAL_DAYS,
   ensureSalesLearningTables,
   startAutomaticSalesLearningCycle,
+  startFullModelRetrain,
+  runScheduledFullRetrainIfDue,
   getSalesLearningStatus,
   promoteSalesLearningCandidate,
   retrainSalesLearningCandidate,
@@ -137,6 +139,11 @@ const {
   computeSalesVisitScore,
   SALES_SCORE_VERSION
 } = require('./sales_prediction_core')
+const {
+  isLikelyExpectedCa,
+  isViablePurchaseProbability,
+  loadPredictionReference
+} = require('./prediction_reference')
 const unifiedSalesTours = require('./sales_tour_lifecycle_service')
 const {
   authenticateUser,
@@ -247,12 +254,18 @@ const SALES_V2_AUTO_LEARNING_ENABLED = parseBooleanEnv(
   true
 )
 const SALES_V2_AUTO_LEARNING_CHECK_INTERVAL_MS = parsePositiveIntEnv(
-  'SALES_V2_LEARNING_AUTO_CHECK_INTERVAL_MS',
+  process.env.SALES_V2_LEARNING_AUTO_CHECK_INTERVAL_MS,
   DEFAULT_AUTO_LEARNING_CHECK_INTERVAL_MS
 )
 const SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS = parsePositiveIntEnv(
-  'SALES_V2_LEARNING_AUTO_STARTUP_DELAY_MS',
+  process.env.SALES_V2_LEARNING_AUTO_STARTUP_DELAY_MS,
   DEFAULT_AUTO_LEARNING_STARTUP_DELAY_MS
+)
+// Retrain complet periodique (train_auto.py -> candidat -> promotion si meilleur).
+// Verifie a chaque tick du scheduler d'apprentissage, lance tous les N jours.
+const SALES_FULL_RETRAIN_AUTO_ENABLED = parseBooleanEnv(
+  process.env.SALES_FULL_RETRAIN_AUTO_ENABLED,
+  true
 )
 // Mode "outillage" (scripts de backtest / diagnostics qui font `require('./server')`) :
 // on cree bien les tables support mais on NE demarre PAS les schedulers en arriere-plan
@@ -2088,12 +2101,16 @@ async function fetchLoggedAiPredictions(requestPayload, loggingContext = {}, opt
   }
 }
 
+// Un reload qui doit relire le feature store (premier chargement, store change) prend
+// plusieurs minutes sur une petite machine : 2 min faisait echouer toute promotion.
+const AI_RELOAD_TIMEOUT_MS = parsePositiveIntEnv(process.env.AI_RELOAD_TIMEOUT_MS, 10 * 60 * 1000)
+
 async function reloadIaModelsFromFlask({ expected_model_version = null, action = 'promote' } = {}) {
   const response = await axios.post('http://127.0.0.1:5001/api/reload-models', {
     expected_model_version,
     action
   }, {
-    timeout: 120000
+    timeout: AI_RELOAD_TIMEOUT_MS
   })
 
   if (response.status !== 200 || response.data?.status !== 'success') {
@@ -2183,29 +2200,55 @@ async function runAutomaticSalesLearningCycle({
   return result
 }
 
+function buildPredictionServiceHooks() {
+  return {
+    reloadPredictionService: reloadIaModelsFromFlask,
+    fetchPredictionServiceStatus: fetchIaModelStatusFromFlask,
+    invalidateModelDependentCaches: invalidateSalesLearningModelDependentCaches
+  }
+}
+
+async function runScheduledFullRetrainCheck() {
+  const outcome = await runScheduledFullRetrainIfDue({
+    queryAsync,
+    baseDir: __dirname,
+    ...buildPredictionServiceHooks()
+  })
+  if (outcome.status === 'ran') {
+    console.log(`Retrain complet planifie termine : ${outcome.result?.status || 'unknown'} (${outcome.result?.message || ''}).`)
+  }
+  return outcome
+}
+
 function startSalesLearningAutomaticCycleScheduler() {
-  if (!SALES_V2_AUTO_LEARNING_ENABLED || salesLearningAutoSchedulerStarted) {
+  if ((!SALES_V2_AUTO_LEARNING_ENABLED && !SALES_FULL_RETRAIN_AUTO_ENABLED) || salesLearningAutoSchedulerStarted) {
     return
   }
 
   salesLearningAutoSchedulerStarted = true
-  console.log(`Sales V2 automatic learning scheduler enabled (interval=${SALES_V2_AUTO_LEARNING_CHECK_INTERVAL_MS}ms, startup_delay=${SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS}ms).`)
+  console.log(
+    `Learning scheduler enabled (interval=${SALES_V2_AUTO_LEARNING_CHECK_INTERVAL_MS}ms, ` +
+    `startup_delay=${SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS}ms, ` +
+    `feedback_cycle=${SALES_V2_AUTO_LEARNING_ENABLED}, ` +
+    `full_retrain=${SALES_FULL_RETRAIN_AUTO_ENABLED ? `every ${DEFAULT_FULL_RETRAIN_INTERVAL_DAYS}d` : 'off'}).`
+  )
 
-  setTimeout(() => {
-    runAutomaticSalesLearningCycle({
-      trigger: 'startup'
-    }).catch(error => {
-      console.error('Sales V2 automatic learning startup cycle failed:', error.message || String(error))
-    })
-  }, SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS)
+  // Les deux taches ecrivent les artefacts de production : le service les serialise.
+  const tick = trigger => {
+    if (SALES_V2_AUTO_LEARNING_ENABLED) {
+      runAutomaticSalesLearningCycle({ trigger }).catch(error => {
+        console.error(`Sales V2 automatic learning ${trigger} cycle failed:`, error.message || String(error))
+      })
+    }
+    if (SALES_FULL_RETRAIN_AUTO_ENABLED) {
+      runScheduledFullRetrainCheck().catch(error => {
+        console.error(`Scheduled full retrain ${trigger} check failed:`, error.message || String(error))
+      })
+    }
+  }
 
-  setInterval(() => {
-    runAutomaticSalesLearningCycle({
-      trigger: 'interval'
-    }).catch(error => {
-      console.error('Sales V2 automatic learning interval cycle failed:', error.message || String(error))
-    })
-  }, SALES_V2_AUTO_LEARNING_CHECK_INTERVAL_MS)
+  setTimeout(() => tick('startup'), SALES_V2_AUTO_LEARNING_STARTUP_DELAY_MS)
+  setInterval(() => tick('interval'), SALES_V2_AUTO_LEARNING_CHECK_INTERVAL_MS)
 }
 
 async function fetchAiPredictionsForClientBatch({
@@ -9393,37 +9436,59 @@ function finalizeCoverageBlock(slot, depotOrigin) {
   }
 }
 
-function runManualTraining(res) {
-  const scriptPath = path.join(apiDir, 'train_auto.py')
-  execFile('python', [scriptPath], { cwd: apiDir }, async (error, stdout, stderr) => {
-    if (error) {
-      console.error(`Erreur d'execution Python: ${error.message}`)
-      if (stderr) {
-        console.error(stderr)
-      }
+function formatRetrainComparison(candidate = {}) {
+  const current = candidate?.current_model || {}
+  const next = candidate?.candidate_model || {}
+  const format = (value, digits) => (Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : 'n/a')
+  const lines = [
+    ['AUC achat', current.purchase_probability?.auc, next.purchase_probability?.auc, 3],
+    ['MAE CA', current.ca_if_buy?.mae, next.ca_if_buy?.mae, 1],
+    ['MAE quantite', current.quantity_if_buy?.mae, next.quantity_if_buy?.mae, 1]
+  ]
+  return lines
+    .map(([label, before, after, digits]) => `${label} : ${format(before, digits)} -> ${format(after, digits)}`)
+    .join(' | ')
+}
+
+// Le bouton "Forcer un reentrainement IA" passe par la meme porte que l'apprentissage
+// automatique : train_auto.py produit un candidat, promu SEULEMENT s'il bat la production
+// sur les ventes recentes. Jamais d'ecriture directe des .pkl de production.
+async function runManualTraining(res) {
+  try {
+    const result = await startFullModelRetrain({
+      queryAsync,
+      baseDir: __dirname,
+      trigger: 'manual',
+      ...buildPredictionServiceHooks()
+    })
+    const comparison = result.candidate ? formatRetrainComparison(result.candidate) : null
+    const message = comparison ? `${result.message}\n${comparison}` : result.message
+    console.log(`Reentrainement manuel IA : ${result.status}. ${message || ''}`)
+
+    if (result.status === 'failed') {
+      if (result.error) console.error(result.error)
       return res.status(500).json({
         status: 'error',
-        message: "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide."
+        outcome: result.status,
+        message: result.message || "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide.",
+        error: result.error || null
       })
-    }
-
-    console.log(`Resultat Python:\n${stdout}`)
-    let reloadStatus = 'Reload IA non tente.'
-    try {
-      const reloadResponse = await axios.post('http://127.0.0.1:5001/api/reload-models')
-      reloadStatus = reloadResponse.data?.message || 'Modeles IA recharges.'
-    } catch (reloadError) {
-      reloadStatus = `Reload IA indisponible: ${reloadError.message}`
-      console.warn(reloadStatus)
     }
 
     return res.json({
       status: 'success',
-      message: 'Reentrainement termine. Le dernier modele IA est maintenant disponible.',
-      details: stdout,
-      reload_status: reloadStatus
+      outcome: result.status,
+      message,
+      comparison,
+      evaluation: result.evaluation || null
     })
-  })
+  } catch (error) {
+    console.error(`Erreur reentrainement manuel IA : ${error.message}`)
+    return res.status(500).json({
+      status: 'error',
+      message: "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide."
+    })
+  }
 }
 
 app.post('/api/train-ia', requireManager, (req, res) => {
@@ -10906,7 +10971,8 @@ async function handleNextBestVisitRoute(req, res, dependencyOverrides = {}) {
       fetchAiPredictionsForClientBatch,
       queryAsync,
       withTransaction,
-      sharedDepotOrigin: SHARED_DEPOT_ORIGIN
+      sharedDepotOrigin: SHARED_DEPOT_ORIGIN,
+      loadPredictionReference: () => loadPredictionReference(__dirname)
     })
 
     const performance = payload?.meta?.performance && typeof payload.meta.performance === 'object'
@@ -11379,6 +11445,8 @@ function normalizeFutureSalesAiResult(aiResponse) {
 }
 
 app.get('/api/tournees/plan', async (req, res) => {
+  // Reference apprise par le modele en production : meme score "x la moyenne" que le plan V2.
+  const dashboardPredictionReference = loadPredictionReference(__dirname)
   const date_precise = req.query.date_precise || new Date().toISOString().split('T')[0]
   const date_debut = req.query.date_debut
   const date_fin = req.query.date_fin
@@ -11685,7 +11753,7 @@ app.get('/api/tournees/plan', async (req, res) => {
             habit_score: habitScore,
             recency_score: recencyScore,
             distance_km: distanceKm
-          }, { objectiveMode: 'dashboard_today' }).score
+          }, { objectiveMode: 'dashboard_today', predictionReference: dashboardPredictionReference }).score
 
           let produitsAAfficher = produitsReels
           if (iaData) {
@@ -11811,7 +11879,7 @@ app.get('/api/tournees/plan', async (req, res) => {
             habit_score: habitScore,
             recency_score: recencyScore,
             distance_km: distanceKm
-          }, { objectiveMode: 'dashboard_today' }).score
+          }, { objectiveMode: 'dashboard_today', predictionReference: dashboardPredictionReference }).score
           : 0
         // La viabilite se juge sur le signal de prediction (proba/CA), PAS sur la capacite a
         // repartir une quantite en unites entieres par produit : un client avec une vraie
@@ -11820,7 +11888,12 @@ app.get('/api/tournees/plan', async (req, res) => {
         // basket_allocation_status cote Python). Avant, il disparaissait entierement du
         // dashboard alors que le plan de tournee V2 le montrait.
         const isViable = iaData
-          ? (probAchat >= 8 || vnPreditIA >= 8 || caIfBuyIA >= 35 || qteRecoIA >= 1)
+          ? (
+            isViablePurchaseProbability(probAchat, dashboardPredictionReference, 8) ||
+            isLikelyExpectedCa(vnPreditIA, dashboardPredictionReference, 8) ||
+            caIfBuyIA >= 35 ||
+            qteRecoIA >= 1
+          )
           : false
 
         const produits = predictionBasket.produits

@@ -32,10 +32,14 @@ from nomadis_feature_store import (
     refresh_feature_store,
 )
 from nomadis_model_strategy import (
+    EXPECTED_CA_LIFT_LIKELY,
+    LIFT_LIKELY,
     build_historical_baselines,
     extract_precision_score,
+    lift_signal,
     load_strategy,
     resolve_effective_target_choice,
+    resolve_prediction_reference,
     resolve_target_choice,
     resolve_target_constant,
 )
@@ -152,6 +156,7 @@ artifacts_load_metrics = {
     "loaded_at": None
 }
 model_strategy = load_strategy(BASE_DIR)
+loaded_artifacts_signature = None
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(errors="replace", line_buffering=True, write_through=True)
@@ -673,6 +678,36 @@ def build_model_version():
     return f"sha1:{hashlib.sha1(raw_signature.encode('utf8')).hexdigest()[:16]}"
 
 
+LOADED_ARTIFACT_FILES = [
+    'modele_nomadis_achat.pkl',
+    'modele_nomadis_ca.pkl',
+    'modele_nomadis_qte.pkl',
+    'modele_nomadis_price.pkl',
+    'modele_nomadis_affectation.pkl',
+    'colonnes_ia.pkl',
+    'colonnes_affectation.pkl',
+    'classes_affectation.pkl',
+    'model_strategy.json',
+]
+
+
+def build_artifacts_content_signature(base_dir=None):
+    """Signature du CONTENU des artefacts servis.
+
+    Doit rester identique a buildLoadedArtifactsSignature (sales_learning_candidate_service.js) :
+    Node la recalcule apres une promotion pour verifier que Flask a bien recharge ces fichiers.
+    """
+    root = Path(base_dir) if base_dir else BASE_DIR
+    parts = []
+    for file_name in LOADED_ARTIFACT_FILES:
+        file_path = root / file_name
+        if file_path.exists():
+            parts.append(f"{file_name}:{hashlib.sha1(file_path.read_bytes()).hexdigest()}")
+        else:
+            parts.append(f"{file_name}:missing")
+    return f"sig:{hashlib.sha1('|'.join(parts).encode('utf8')).hexdigest()[:20]}"
+
+
 def build_features_version():
     return build_feature_store_features_version()
 
@@ -1051,6 +1086,20 @@ def build_prediction_coverage_meta(*, requested_count, returned_count, known_cou
     }
 
 
+def resolve_dashboard_selection_defaults(prediction_reference):
+    """Seuils par defaut (min_prob_achat en %, min_vn_predit en DT) du filtre dashboard.
+
+    Avec reference : "au-dessus de la moyenne du modele" (proba) et "au moins la moitie du
+    CA attendu moyen". Sans reference (ancien modele aux probas gonflees) : 20% / 12 DT.
+    """
+    if prediction_reference:
+        return (
+            prediction_reference['purchase_probability_pct'] * LIFT_LIKELY,
+            prediction_reference['expected_ca'] * EXPECTED_CA_LIFT_LIKELY,
+        )
+    return 20.0, 12.0
+
+
 def build_scored_prediction_candidates(data):
     models_ready = not (
         model_achat is None or model_ca is None or model_qte is None or model_price is None
@@ -1071,8 +1120,13 @@ def build_scored_prediction_candidates(data):
     feature_lookup_started_at = time.perf_counter()
     date_str = data.get('date', '2026-03-15')
     target_date = pd.to_datetime(date_str)
-    min_prob_achat = float(data.get('min_prob_achat', 20))
-    min_vn_predit = float(data.get('min_vn_predit', 12))
+    # Modele avec references apprises (train_auto recent) : seuils par defaut RELATIFS
+    # ("au-dessus de la moyenne du modele"). Ancien modele sans reference : seuils fixes
+    # historiques. Une valeur explicite dans la requete l'emporte toujours.
+    prediction_reference = None if degraded_mode else resolve_prediction_reference(model_strategy)
+    default_min_prob_achat, default_min_vn_predit = resolve_dashboard_selection_defaults(prediction_reference)
+    min_prob_achat = float(data.get('min_prob_achat', default_min_prob_achat))
+    min_vn_predit = float(data.get('min_vn_predit', default_min_vn_predit))
     min_ca_if_buy = float(data.get('min_ca_if_buy', 40))
     selection_multiplier = float(data.get('selection_multiplier', 1.1))
     min_clients_floor = int(data.get('min_clients_floor', 20))
@@ -1266,7 +1320,7 @@ def build_scored_prediction_candidates(data):
     clients_du_jour['Cadence_score'] = clients_du_jour.apply(compute_cadence_score, axis=1)
     clients_du_jour['Basket_fit_score'] = clients_du_jour.apply(compute_basket_fit_score, axis=1)
     clients_du_jour['Score'] = clients_du_jour.apply(
-        lambda row: compute_priority_score(row, max_vn),
+        lambda row: compute_priority_score(row, max_vn, prediction_reference),
         axis=1
     )
     clients_du_jour['VIP'] = clients_du_jour.apply(
@@ -1318,6 +1372,9 @@ def build_scored_prediction_candidates(data):
             "ca_if_buy": ca_choice,
             "qte_if_buy": qte_choice,
             "price_if_buy": price_choice,
+            # "relative" : seuils et score compares aux moyennes apprises par le modele.
+            "threshold_mode": "relative" if prediction_reference else "absolute_legacy",
+            "prediction_reference": prediction_reference,
         },
         "timings": {
             "feature_lookup_ms": feature_lookup_ms,
@@ -1696,11 +1753,11 @@ def build_purchase_probability(row):
     return round(prob * 100, 1)
 
 
-# Poids accorde a la proba modele selon qu'elle est calibree (isotonic) ou brute.
-# Un modele calibre est une vraie frequence -> on lui fait davantage confiance et on
-# relache le plafond ; un modele brut (scale_pos_weight non recalibre) est gonfle -> on
-# reste conservateur.
-PURCHASE_TRUST_CALIBRATED = {'model_weight': 0.95, 'hist_weight': 0.03, 'habit_weight': 0.01, 'recency_weight': 0.01, 'cap_multiplier': 2.5}
+# Proba d'achat servie. Modele calibre (calibration MESUREE par train_auto : acheteurs
+# prevus ~ acheteurs reels) : c'est deja une vraie frequence, on la sert telle quelle.
+# La melanger avec Prob_hist / habit / recency (des scores 0..100 qui ne sont PAS des
+# frequences) la doublait. Modele brut (ancien, scale_pos_weight) : blend conservateur
+# historique inchange.
 PURCHASE_TRUST_RAW = {'model_weight': 0.88, 'hist_weight': 0.07, 'habit_weight': 0.03, 'recency_weight': 0.02, 'cap_multiplier': 2.0}
 
 
@@ -1721,7 +1778,10 @@ def stabilize_purchase_probability(model_prob_pct, hist_prob_pct, habit_score, r
     recency_score = float(recency_score) if pd.notna(recency_score) else 0.0
     ca_if_buy = float(ca_if_buy) if pd.notna(ca_if_buy) else 0.0
 
-    trust = PURCHASE_TRUST_CALIBRATED if _purchase_calibration_applied() else PURCHASE_TRUST_RAW
+    if _purchase_calibration_applied():
+        return round(float(np.clip(model_prob_pct, 0, 100)), 2)
+
+    trust = PURCHASE_TRUST_RAW
 
     blended = (
         (trust['model_weight'] * model_prob_pct) +
@@ -1796,10 +1856,16 @@ def compute_basket_fit_score(row):
     return round(clamp(score, 20.0, 100.0), 1)
 
 
-def compute_priority_score(row, max_vn):
+def compute_priority_score(row, max_vn, reference=None):
     value_norm = np.sqrt(clamp(float(row.get('Vn_predit', 0) or 0) / max(max_vn, 1.0), 0.0, 1.0))
-    final_prob = clamp(float(row.get('Prob_achat', 0) or 0) / 100.0, 0.0, 1.0)
-    model_prob = clamp(float(row.get('Prob_modele', 0) or 0) / 100.0, 0.0, 1.0)
+    if reference:
+        # Probas realistes (souvent quelques %) : "sur 100" elles ne pesaient plus rien.
+        # On mesure plutot combien de fois le client depasse la moyenne du modele.
+        final_prob = lift_signal(row.get('Prob_achat', 0), reference['purchase_probability_pct'])
+        model_prob = lift_signal(row.get('Prob_modele', 0), reference['purchase_probability_pct'])
+    else:
+        final_prob = clamp(float(row.get('Prob_achat', 0) or 0) / 100.0, 0.0, 1.0)
+        model_prob = clamp(float(row.get('Prob_modele', 0) or 0) / 100.0, 0.0, 1.0)
     habit = clamp(float(row.get('Habit_score', 0) or 0) / 100.0, 0.0, 1.0)
     recency = clamp(float(row.get('Recency_score', 0) or 0) / 100.0, 0.0, 1.0)
     cadence = compute_cadence_score(row) / 100.0
@@ -2102,18 +2168,44 @@ def select_prediction_candidates(target_date, jour_semaine):
     return candidates, history_meta
 
 
+# Serialise les rechargements : une promotion suivie d'une restauration pouvait lancer deux
+# load_artifacts en parallele (threads Flask) et melanger les globals des deux bundles.
+artifacts_reload_lock = threading.Lock()
+
+
+def _feature_store_runtime_already_loaded(store_state):
+    """Le store actif en base est deja celui charge en memoire : inutile de relire ~600 000
+    lignes (plusieurs minutes) pour recharger 5 fichiers de modele. Son rafraichissement
+    reste l'affaire du scheduler du feature store."""
+    active_version = store_state.get('active_feature_state_version')
+    return bool(
+        active_version and
+        prediction_history_source == 'canonical_feature_store' and
+        not df_master.empty and
+        feature_store_state.get('active_feature_state_version') == active_version
+    )
+
+
 def load_artifacts():
+    with artifacts_reload_lock:
+        return _load_artifacts_unlocked()
+
+
+def _load_artifacts_unlocked():
     global model_achat, model_ca, model_qte, model_price
     global model_affectation, feature_columns, assignment_feature_columns, assignment_classes
     global df_master, prediction_history_source, df_daily_demand, df_prefs, feature_store_state
     global artifacts_load_metrics
-    global model_strategy
+    global model_strategy, loaded_artifacts_signature
 
     print("Chargement des modeles XGBoost et des donnees...")
     started_at = time.perf_counter()
     try:
         engine = get_feature_store_engine()
         ensure_feature_store_tables(engine)
+        # Signature prise AVANT les joblib.load : une promotion est serialisee cote Node,
+        # les fichiers ne bougent pas pendant ce chargement.
+        signature_before_load = build_artifacts_content_signature()
         model_achat = joblib.load('modele_nomadis_achat.pkl')
         model_ca = joblib.load('modele_nomadis_ca.pkl')
         model_qte = joblib.load('modele_nomadis_qte.pkl')
@@ -2123,10 +2215,11 @@ def load_artifacts():
         store_state = read_feature_store_state(engine)
         source_summary = build_feature_store_source_summary(engine)
         loaded_from_store = False
+        store_already_loaded = _feature_store_runtime_already_loaded(store_state)
         if feature_store_is_current(store_state, source_summary):
-            loaded_from_store = load_feature_store_runtime(engine)
+            loaded_from_store = True if store_already_loaded else load_feature_store_runtime(engine)
         elif store_state.get('active_feature_state_version'):
-            loaded_from_store = load_feature_store_runtime(engine)
+            loaded_from_store = True if store_already_loaded else load_feature_store_runtime(engine)
             schedule_feature_store_refresh_if_needed(reason='startup')
         else:
             refresh_feature_store_singleflight(reason='startup_bootstrap', wait=True)
@@ -2163,6 +2256,7 @@ def load_artifacts():
             f"Historique journalier: {daily_rows} jours."
         )
         start_feature_store_scheduler()
+        loaded_artifacts_signature = signature_before_load
         artifacts_load_metrics = {
             "total_ms": round((time.perf_counter() - started_at) * 1000, 2),
             "loaded_at": datetime.utcnow().isoformat() + 'Z'
@@ -2187,6 +2281,9 @@ def build_model_status_payload():
             not df_master.empty
         ),
         "model_version": build_model_version(),
+        "loaded_artifacts_signature": loaded_artifacts_signature,
+        "purchase_calibration_applied": _purchase_calibration_applied(),
+        "prediction_reference": resolve_prediction_reference(model_strategy),
         "features_version": build_features_version(),
         "prediction_history_source": prediction_history_source,
         "regression_strategy": {

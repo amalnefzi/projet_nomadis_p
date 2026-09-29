@@ -77,7 +77,9 @@ ASSIGNMENT_CATEGORICAL_COLUMNS = [
     'home_commercial'
 ]
 
-FEATURE_ENGINE_VERSION = 'nomadis_feature_engine_v4'
+# v5 : les journees d'achat exceptionnelles (> p99) sont plafonnees au lieu d'etre
+# supprimees. Changer la version force la reconstruction du feature store.
+FEATURE_ENGINE_VERSION = 'nomadis_feature_engine_v5'
 FEATURE_ENGINE_SIGNATURE_FIELDS = {
     'feature_engine_version': FEATURE_ENGINE_VERSION,
     'feature_columns_base': FEATURE_COLUMNS_BASE,
@@ -637,7 +639,12 @@ def blend_expected_quantity(prob_buy, ca_if_buy, qte_if_buy, price_if_buy, avg_p
     return np.maximum(0, blended)
 
 
-def compute_raw_filter_caps(df_raw):
+def compute_raw_value_caps(df_raw):
+    """Plafonds p99 du CA et de la quantite journaliers.
+
+    A calculer sur les donnees BRUTES (non plafonnees) : recalculer un p99 sur des
+    donnees deja plafonnees donne des plafonds plus bas a chaque passage.
+    """
     if df_raw.empty:
         return {'ca_cap': None, 'qte_cap': None}
     return {
@@ -646,17 +653,23 @@ def compute_raw_filter_caps(df_raw):
     }
 
 
-def apply_raw_filter_caps(df_raw, quantile_caps):
+def apply_raw_value_caps(df_raw, quantile_caps):
+    """Plafonne (winsorise) les journees d'achat exceptionnelles au lieu de les supprimer.
+
+    Supprimer la ligne transformait une grosse commande en "pas d'achat" dans le panel
+    dense (achat_target=0) et l'effacait de l'historique du client : les plus gros
+    clients etaient appris comme des clients qui n'achetent pas ce jour-la.
+    """
     if df_raw.empty:
         return df_raw
+    capped = df_raw.copy()
     ca_cap = quantile_caps.get('ca_cap')
     qte_cap = quantile_caps.get('qte_cap')
-    filtered = df_raw
     if ca_cap is not None:
-        filtered = filtered[filtered['vente_nette'] <= ca_cap]
+        capped['vente_nette'] = capped['vente_nette'].clip(upper=ca_cap)
     if qte_cap is not None:
-        filtered = filtered[filtered['qte_totale'] <= qte_cap]
-    return filtered.copy()
+        capped['qte_totale'] = capped['qte_totale'].clip(upper=qte_cap)
+    return capped
 
 
 def normalize_base_dataset(df_base):
@@ -692,7 +705,7 @@ def normalize_base_dataset(df_base):
     return working.sort_values(['client_code', 'date_doc']).reset_index(drop=True)
 
 
-def convert_base_dataset_to_raw(df_base, quantile_caps=None):
+def convert_base_dataset_to_raw(df_base, quantile_caps=None, apply_caps=True):
     df_raw = df_base.rename(columns={
         'date_doc': 'date',
         'ca_jour': 'vente_nette',
@@ -710,10 +723,10 @@ def convert_base_dataset_to_raw(df_base, quantile_caps=None):
     df_raw['line_items_jour'] = pd.to_numeric(df_raw['line_items_jour'], errors='coerce').fillna(0)
     df_raw['product_refs_jour'] = pd.to_numeric(df_raw['product_refs_jour'], errors='coerce').fillna(0)
     df_raw = df_raw[(df_raw['vente_nette'] > 0) & (df_raw['qte_totale'] > 0)].copy()
-    if df_raw.empty:
+    if df_raw.empty or not apply_caps:
         return df_raw
-    quantile_caps = quantile_caps or compute_raw_filter_caps(df_raw)
-    return apply_raw_filter_caps(df_raw, quantile_caps)
+    quantile_caps = quantile_caps or compute_raw_value_caps(df_raw)
+    return apply_raw_value_caps(df_raw, quantile_caps)
 
 
 def build_feature_panel_from_raw(df_raw, calendar_dates=None, default_values=None):
@@ -793,8 +806,11 @@ def build_canonical_feature_bundle(
             'preferences': pd.DataFrame(columns=['client_code', 'produit_nom', 'produit_code', 'qte_moyenne'])
         }
 
-    full_raw = convert_base_dataset_to_raw(normalized_full)
-    quantile_caps = compute_raw_filter_caps(full_raw)
+    # Plafonds calcules UNE fois sur les donnees brutes, puis reutilises tels quels pour
+    # le panel complet et pour un sous-ensemble de clients : memes valeurs partout.
+    uncapped_raw = convert_base_dataset_to_raw(normalized_full, apply_caps=False)
+    quantile_caps = compute_raw_value_caps(uncapped_raw)
+    full_raw = apply_raw_value_caps(uncapped_raw, quantile_caps)
     horizon_end = pd.Timestamp(calendar_end_date or effective_cutoff).normalize()
     if horizon_end < effective_cutoff:
         horizon_end = effective_cutoff

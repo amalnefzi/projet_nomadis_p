@@ -18,6 +18,7 @@ import {
 } from './dashboardValidationGuard.js'
 import { getSalesPlanApiErrorMessage } from './salesPlanApiError.js'
 import { formatCommercialZone } from './salesCoverageDetails.js'
+import { describeModelLearningStatus } from './modelLearningStatus.js'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
@@ -118,6 +119,7 @@ function App() {
   const [topClientsInput, setTopClientsInput] = useState('')
   const [targetChiffreInput, setTargetChiffreInput] = useState('')
   const [isTraining, setIsTraining] = useState(false)
+  const [learningStatus, setLearningStatus] = useState(null)
   const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {}, produits: [] })
   const [routeAutoAligned, setRouteAutoAligned] = useState(null)
   const [donneesTournee, setDonneesTournee] = useState(null)
@@ -196,6 +198,23 @@ function App() {
     return () => {
       isMounted = false
     }
+  }, [auth.isAuthenticated])
+
+  const loadLearningStatus = async () => {
+    try {
+      const res = await apiClient.get(`${API_URL}/api/tournees/next-best-visits/learning/status`)
+      setLearningStatus(res.data)
+    } catch (error) {
+      console.error('Erreur chargement statut apprentissage IA:', error)
+      setLearningStatus(null)
+    }
+  }
+
+  useEffect(() => {
+    if (!auth.isAuthenticated) {
+      return
+    }
+    loadLearningStatus()
   }, [auth.isAuthenticated])
 
   useEffect(() => {
@@ -337,7 +356,7 @@ function App() {
   }
 
   const entrainerIA = async () => {
-    if (window.confirm("Le systeme se met a jour automatiquement. Voulez-vous lancer un reentrainement manuel maintenant ?")) {
+    if (window.confirm("Un nouveau modele va etre entraine sur tout l'historique. Il ne remplacera le modele actuel que s'il est meilleur sur les ventes recentes. Lancer maintenant ?")) {
       setIsTraining(true)
       try {
         const res = await apiClient.post(`${API_URL}/api/train-ia`)
@@ -346,10 +365,12 @@ function App() {
         alert(err?.response?.data?.message || "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide.")
       } finally {
         setIsTraining(false)
+        loadLearningStatus()
       }
     }
   }
 
+  const learningSummary = useMemo(() => describeModelLearningStatus(learningStatus), [learningStatus])
   const tournees = useMemo(() => editableTournees, [editableTournees])
   const chargeTotale = useMemo(() => {
     if (!tournees.length) {
@@ -873,8 +894,8 @@ function App() {
             <h2 style={{ margin: 0, color: '#1e1b2e', fontSize: '22px', fontWeight: 800, letterSpacing: '-0.01em' }}>Dashboard Optimisation - IA Nomadis</h2>
             <p style={{ margin: '6px 0 0 0', color: '#6c757d', fontSize: '14px' }}>Systeme intelligent de repartition et de chargement</p>
             <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '8px' }}>
-              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: '#22c55e', display: 'inline-block' }} />
-              <span style={{ color: '#4b5563', fontSize: '12px', fontWeight: '600' }}>Mise a jour automatique quotidienne activee</span>
+              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: learningSummary.tone === 'warning' ? '#f59e0b' : (learningSummary.tone === 'ok' ? '#22c55e' : '#9ca3af'), display: 'inline-block', flexShrink: 0 }} />
+              <span style={{ color: '#4b5563', fontSize: '12px', fontWeight: '600' }}>{learningSummary.text}</span>
             </div>
           </div>
 

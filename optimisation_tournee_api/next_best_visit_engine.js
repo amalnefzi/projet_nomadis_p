@@ -22,6 +22,10 @@ const {
 const {
   normalizeExactClientCode
 } = require('./client_identity')
+const {
+  LIFT_HIGH,
+  isHighPurchaseProbability
+} = require('./prediction_reference')
 
 const DEFAULT_MAX_CANDIDATE_DATES_PER_CLIENT = 4
 const DEFAULT_MINIMUM_CONFIDENCE = 0
@@ -1420,7 +1424,7 @@ function buildClientFinalDecisions({
   }
 }
 
-function detectProbabilityUnit(visits = []) {
+function detectProbabilityUnit(visits = [], predictionReference = null) {
   const values = (Array.isArray(visits) ? visits : [])
     .map(visit => visit?.purchase_probability)
     .filter(value => value !== null && value !== undefined && Number.isFinite(Number(value)))
@@ -1432,11 +1436,16 @@ function detectProbabilityUnit(visits = []) {
       expected_sales_count: null
     }
   }
+  // Avec un modele a references, Flask envoie TOUJOURS des pourcentages 0..100 (contrat
+  // du batch). Ne plus deviner : des probas realistes toutes < 1% etaient prises pour des
+  // ratios 0..1 et le nombre de ventes attendues etait multiplie par 100.
   const maxValue = Math.max(...values)
-  const isPercentage = maxValue > 1
+  const isPercentage = predictionReference ? true : maxValue > 1
   return {
     probability_unit: isPercentage ? 'percentage_0_100' : 'ratio_0_1',
-    high_probability_threshold: isPercentage ? HIGH_PROBABILITY_THRESHOLD_PERCENT : 0.5,
+    high_probability_threshold: predictionReference
+      ? roundScore(predictionReference.purchase_probability_pct * LIFT_HIGH)
+      : (isPercentage ? HIGH_PROBABILITY_THRESHOLD_PERCENT : 0.5),
     expected_sales_count: roundScore(values.reduce((sum, value) => (
       sum + (isPercentage ? (value / 100) : value)
     ), 0))
@@ -1455,11 +1464,12 @@ function summarizeZoneResolution(visits = []) {
   })
 }
 
-function computeOpportunityScoring(opportunities = [], objectiveMode = DEFAULT_OBJECTIVE_MODE) {
+function computeOpportunityScoring(opportunities = [], objectiveMode = DEFAULT_OBJECTIVE_MODE, predictionReference = null) {
   // Score deterministe, jamais relatif a la population : plus aucun max* de contexte.
   // Le meme client / jour donne le meme score que dans le dashboard vente.
+  // La reference (moyennes apprises par le modele) est fixe pour un modele donne.
   return opportunities.map(opportunity => {
-    const scored = computeOpportunityScore(opportunity, { objectiveMode })
+    const scored = computeOpportunityScore(opportunity, { objectiveMode, predictionReference })
     return {
       ...opportunity,
       visit_opportunity_score: scored.visit_opportunity_score,
@@ -1476,7 +1486,8 @@ function buildSummary({
   finalDecisionSummary = {},
   assignment = {},
   cacheStatus,
-  objectiveMode
+  objectiveMode,
+  predictionReference = null
 }) {
   const allVisits = blocks.flatMap(block => Array.isArray(block.clients) ? block.clients : [])
   const visitsByClientId = allVisits.reduce((map, visit) => {
@@ -1495,11 +1506,13 @@ function buildSummary({
     .map(visit => visit?.predicted_ca)
     .filter(value => value !== null && value !== undefined && Number.isFinite(Number(value)))
     .map(value => Number(value))
-  const probabilityMeta = detectProbabilityUnit(allVisits)
+  const probabilityMeta = detectProbabilityUnit(allVisits, predictionReference)
   const zoneResolution = summarizeZoneResolution(allVisits)
   const highProbabilityVisitsCount = allVisits.filter(visit => {
     if (visit?.purchase_probability == null || !Number.isFinite(Number(visit.purchase_probability))) return false
-    return Number(visit.purchase_probability) >= Number(probabilityMeta.high_probability_threshold)
+    return predictionReference
+      ? isHighPurchaseProbability(visit.purchase_probability, predictionReference)
+      : Number(visit.purchase_probability) >= Number(probabilityMeta.high_probability_threshold)
   }).length
   const globalConfidence = confidenceValues.length
     ? roundScore(confidenceValues.reduce((sum, value) => sum + value, 0) / confidenceValues.length)
@@ -1672,7 +1685,9 @@ async function generateNextBestVisitPlanFromData({
   profileVersion = 'inline',
   predictionVersion = 'inline',
   constraintsVersion = 'inline',
-  includeValidationDetails = false
+  includeValidationDetails = false,
+  // Reference apprise par le modele en production (prediction_reference.js). null = seuils fixes.
+  predictionReference = null
 } = {}) {
   const normalizedRequestContext = requestContext && typeof requestContext === 'object'
     ? requestContext
@@ -1705,7 +1720,8 @@ async function generateNextBestVisitPlanFromData({
         blocks: [],
         finalDecisionSummary: emptyDecisionSummary,
         cacheStatus,
-        objectiveMode: normalizedRequestContext.objectiveMode
+        objectiveMode: normalizedRequestContext.objectiveMode,
+        predictionReference
       }),
       blocks: [],
       deferred_clients: [],
@@ -1798,6 +1814,7 @@ async function generateNextBestVisitPlanFromData({
   })
 
   const opportunities = await perf.run('build_opportunities', async () => buildVisitOpportunities({
+    predictionReference,
     clients,
     cadenceProfiles,
     predictionsByClientDate,
@@ -1833,7 +1850,7 @@ async function generateNextBestVisitPlanFromData({
       next_due_window_end: portfolioDecision.next_due_window_end ?? null
     }
   })
-  const scoredOpportunities = await perf.run('scoring', async () => computeOpportunityScoring(opportunitiesWithPortfolio, normalizedRequestContext.objectiveMode))
+  const scoredOpportunities = await perf.run('scoring', async () => computeOpportunityScoring(opportunitiesWithPortfolio, normalizedRequestContext.objectiveMode, predictionReference))
   const assignment = await perf.run('assignment', async () => {
     const slots = buildCommercialSlots({
       planningDates,
@@ -1848,7 +1865,8 @@ async function generateNextBestVisitPlanFromData({
       options: {
         respectAvailability: normalizedRequestContext.respectAvailability,
         minimumConfidence: normalizedRequestContext.minimumConfidence,
-        minimumVisitsPreference: normalizedRequestContext.minVisitsPerDayPreference
+        minimumVisitsPreference: normalizedRequestContext.minVisitsPerDayPreference,
+        predictionReference
       }
     })
   })
@@ -1873,7 +1891,8 @@ async function generateNextBestVisitPlanFromData({
     finalDecisionSummary,
     assignment,
     cacheStatus,
-    objectiveMode: normalizedRequestContext.objectiveMode
+    objectiveMode: normalizedRequestContext.objectiveMode,
+    predictionReference
   }))
   const serializedBlocks = assignment.blocks
 

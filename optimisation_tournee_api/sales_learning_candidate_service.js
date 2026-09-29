@@ -1,3 +1,4 @@
+const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -12,6 +13,9 @@ const {
 const {
   fetchSalesVisitFeedbackMonitoringRecords
 } = require('./sales_visit_feedback_service')
+const {
+  fetchDashboardSalesLearningRecords
+} = require('./dashboard_sales_tour_lifecycle_service')
 
 const MODEL_ARTIFACT_FILES = [
   'modele_nomadis_achat.pkl',
@@ -37,6 +41,39 @@ const FEATURE_ARTIFACT_FILES = [
   'daily_demand_history.csv',
   'master_dataset_v3.csv'
 ]
+
+// Servis par Flask mais hors du hash model_version historique (le changer invaliderait
+// toutes les versions connues) : archives, stages et restaures des qu'ils existent.
+const OPTIONAL_BUNDLE_FILES = [
+  'model_strategy.json'
+]
+
+// Doit rester identique a LOADED_ARTIFACT_FILES (api_ia.py) : sert a verifier apres un
+// reload que Flask a bien charge les fichiers presents sur disque.
+const LOADED_ARTIFACT_FILES = [
+  'modele_nomadis_achat.pkl',
+  'modele_nomadis_ca.pkl',
+  'modele_nomadis_qte.pkl',
+  'modele_nomadis_price.pkl',
+  'modele_nomadis_affectation.pkl',
+  'colonnes_ia.pkl',
+  'colonnes_affectation.pkl',
+  'classes_affectation.pkl',
+  'model_strategy.json'
+]
+
+// Un candidat "full" (train_auto.py) remplace tout le bundle : ces fichiers doivent exister.
+// L'affectation est optionnelle (train_auto la saute s'il y a moins de 2 commerciaux).
+const FULL_BUNDLE_REQUIRED_FILES = [
+  'modele_nomadis_achat.pkl',
+  'modele_nomadis_ca.pkl',
+  'modele_nomadis_qte.pkl',
+  'modele_nomadis_price.pkl',
+  'colonnes_ia.pkl',
+  'precision.txt',
+  'model_strategy.json'
+]
+const FULL_RETRAIN_CANDIDATE_PREFIX = 'full:'
 
 const DEFAULT_MIN_VALID_FEEDBACK_ROWS = parsePositiveIntEnv(
   'SALES_V2_LEARNING_MIN_VALID_FEEDBACK_ROWS',
@@ -82,6 +119,15 @@ const DEFAULT_AUTO_LEARNING_STARTUP_DELAY_MS = parsePositiveIntEnv(
   'SALES_V2_LEARNING_AUTO_STARTUP_DELAY_MS',
   15 * 1000
 )
+const DEFAULT_FULL_RETRAIN_INTERVAL_DAYS = parsePositiveIntEnv(
+  'SALES_FULL_RETRAIN_INTERVAL_DAYS',
+  7
+)
+// Chaque archive contient dataset_features_clients_jour.csv (~150 Mo) : on borne le disque.
+const DEFAULT_MODEL_ARCHIVE_KEEP = parsePositiveIntEnv(
+  'SALES_MODEL_ARCHIVE_KEEP',
+  3
+)
 
 const PROMOTABLE_TARGETS = Object.freeze({
   purchase_probability: {
@@ -103,6 +149,15 @@ const PROMOTABLE_TARGETS = Object.freeze({
 
 let learningTablesPending = null
 let automaticLearningCyclePromise = null
+let fullRetrainPromise = null
+// Serialise tout ce qui ecrit les artefacts de production (cycle feedback + retrain complet).
+let productionModelLock = Promise.resolve()
+
+function withProductionModelLock(task) {
+  const run = productionModelLock.then(task, task)
+  productionModelLock = run.catch(() => {})
+  return run
+}
 
 function parsePositiveIntEnv(name, fallbackValue) {
   const rawValue = String(process.env[name] || '').trim()
@@ -185,6 +240,7 @@ function normalizeFeedbackLearningRecord(record = {}) {
   const purchaseMade = record.purchase_made == null ? null : Boolean(record.purchase_made)
 
   return {
+    source_engine: normalizeNullableText(record.source_engine) || 'plan_v2',
     planned_visit_id: normalizeNullableText(record.planned_visit_id),
     client_id: normalizeNullableText(record.client_id),
     client_code: normalizeNullableText(record.client_code),
@@ -233,6 +289,79 @@ function sortLearningRecords(records = []) {
     if (leftDate !== rightDate) return leftDate.localeCompare(rightDate)
     return String(left.planned_visit_id || '').localeCompare(String(right.planned_visit_id || ''))
   })
+}
+
+function learningRecordRank(record = {}) {
+  const normalized = normalizeFeedbackLearningRecord(record)
+  return {
+    eligible: isPurchaseLearningEligible(normalized) ? 1 : 0,
+    marker: resolveLearningRecordMarker(normalized) || '',
+    // A egalite parfaite, ordre stable : le Plan V2 (source historique) l'emporte.
+    source: normalized.source_engine === 'plan_v2' ? 1 : 0
+  }
+}
+
+function isBetterLearningRecord(candidate, existing) {
+  const left = learningRecordRank(candidate)
+  const right = learningRecordRank(existing)
+  if (left.eligible !== right.eligible) return left.eligible > right.eligible
+  if (left.marker !== right.marker) return left.marker > right.marker
+  return left.source > right.source
+}
+
+// Un meme client peut figurer le meme jour dans une tournee Dashboard ET une tournee V2
+// (deux tournees validees pour la meme journee). C'est une seule visite reelle : on garde
+// le resultat exploitable le plus recent pour ne pas la compter deux fois.
+function deduplicateLearningRecords(records = []) {
+  const byVisit = new Map()
+  const withoutIdentity = []
+  for (const record of records) {
+    const clientCode = normalizeNullableText(record.client_code)
+    const plannedDate = normalizeDateOnly(record.planned_date)
+    if (!clientCode || !plannedDate) {
+      withoutIdentity.push(record)
+      continue
+    }
+    const key = `${clientCode}|${plannedDate}`
+    const existing = byVisit.get(key)
+    if (!existing || isBetterLearningRecord(record, existing)) {
+      byVisit.set(key, record)
+    }
+  }
+  return [...byVisit.values(), ...withoutIdentity]
+}
+
+// Source UNIQUE du feedback d'apprentissage : resultats reels saisis sur les tournees
+// Plan V2 (sales_v2_visit_feedback) ET Dashboard (dashboard_sales_visit_outcome).
+async function fetchLearningFeedbackRecords(queryAsync, feedbackFilters = {}) {
+  const { filters, records: planV2Records } = await fetchSalesVisitFeedbackMonitoringRecords(queryAsync, feedbackFilters)
+  const dashboardRecords = await fetchDashboardSalesLearningRecords(queryAsync, filters)
+  const records = deduplicateLearningRecords([
+    ...planV2Records.map(record => ({ ...record, source_engine: 'plan_v2' })),
+    ...dashboardRecords
+  ])
+  return {
+    filters,
+    records,
+    source_counts: {
+      plan_v2: planV2Records.length,
+      dashboard: dashboardRecords.length,
+      duplicates_removed: planV2Records.length + dashboardRecords.length - records.length
+    }
+  }
+}
+
+function summarizeFeedbackBySource(records = []) {
+  const summary = {}
+  for (const record of records.map(normalizeFeedbackLearningRecord)) {
+    const source = record.source_engine
+    summary[source] = summary[source] || { rows: 0, learning_eligible_rows: 0 }
+    summary[source].rows += 1
+    if (isPurchaseLearningEligible(record)) {
+      summary[source].learning_eligible_rows += 1
+    }
+  }
+  return summary
 }
 
 function summarizeFeedbackAvailability(records = []) {
@@ -458,6 +587,17 @@ function resolvePromotionPolicy(overrides = {}) {
       0,
       Number(overrides.minimum_primary_improvement ?? DEFAULT_PROMOTION_MIN_PRIMARY_IMPROVEMENT) || 0
     ),
+    // Tolerances RELATIVES (fraction de la valeur de la production), en plus des absolues.
+    regression_allowed_relative_degradation: Math.max(
+      0,
+      Number(overrides.regression_allowed_relative_degradation ?? 0) || 0
+    ),
+    classification_allowed_relative_logloss_degradation: Math.max(
+      0,
+      Number(overrides.classification_allowed_relative_logloss_degradation ?? 0) || 0
+    ),
+    // false : "pas moins bon" suffit (retrain complet : le gain est la fraicheur des donnees).
+    require_improvement: overrides.require_improvement !== false,
     primary_metrics: {
       purchase_probability: 'logloss',
       ca_if_buy: 'mae',
@@ -488,6 +628,10 @@ function readComparableCount(metrics = {}) {
   return Number.isFinite(Number(comparableCount)) ? Number(comparableCount) : 0
 }
 
+function roundTolerance(value) {
+  return Number(Number(value || 0).toFixed(6))
+}
+
 function evaluatePromotionTarget({
   targetName,
   currentMetrics = {},
@@ -500,6 +644,17 @@ function evaluatePromotionTarget({
       target: targetName,
       status: 'incompatible_target',
       reason: 'unknown_target'
+    }
+  }
+
+  // Cible remplacee par la baseline/constante au serving dans les DEUX modeles (R2 < 0) :
+  // la comparer jugerait un modele que personne n'utilise. Uniquement si l'information
+  // est explicite (train_auto) : sans elle, comportement historique.
+  if (currentMetrics?.served_by_model === false && candidateMetrics?.served_by_model === false) {
+    return {
+      target: targetName,
+      status: 'not_served',
+      reason: 'model_not_served_in_current_nor_candidate'
     }
   }
 
@@ -541,17 +696,22 @@ function evaluatePromotionTarget({
   let primaryDelta = null
   const checks = []
 
+  const requireImprovement = policy.require_improvement !== false
   if (targetConfig.metric_kind === 'classification') {
     primaryDelta = Number((primaryCandidate - primaryCurrent).toFixed(6))
-    notWorse = primaryDelta <= policy.classification_allowed_logloss_degradation
-    improved = primaryDelta <= -policy.minimum_primary_improvement
+    const loglossTolerance = Math.max(
+      policy.classification_allowed_logloss_degradation,
+      (policy.classification_allowed_relative_logloss_degradation || 0) * Math.abs(primaryCurrent)
+    )
+    notWorse = primaryDelta <= loglossTolerance
+    improved = !requireImprovement || primaryDelta <= -policy.minimum_primary_improvement
     checks.push({
       metric: primaryMetricName,
       current: primaryCurrent,
       candidate: primaryCandidate,
       delta: primaryDelta,
       direction: 'lower_is_better',
-      tolerance: policy.classification_allowed_logloss_degradation
+      tolerance: roundTolerance(loglossTolerance)
     })
 
     const currentAuc = readNumericMetric(currentMetrics, 'auc')
@@ -567,35 +727,43 @@ function evaluatePromotionTarget({
         tolerance: policy.classification_allowed_auc_degradation
       })
       notWorse = notWorse && aucDelta >= -policy.classification_allowed_auc_degradation
-      improved = improved || aucDelta >= policy.minimum_primary_improvement
+      improved = improved || (requireImprovement && aucDelta >= policy.minimum_primary_improvement)
     }
   } else {
     primaryDelta = Number((primaryCandidate - primaryCurrent).toFixed(6))
-    notWorse = primaryDelta <= policy.regression_allowed_mae_degradation
-    improved = primaryDelta <= -policy.minimum_primary_improvement
+    const maeTolerance = Math.max(
+      policy.regression_allowed_mae_degradation,
+      (policy.regression_allowed_relative_degradation || 0) * Math.abs(primaryCurrent)
+    )
+    notWorse = primaryDelta <= maeTolerance
+    improved = !requireImprovement || primaryDelta <= -policy.minimum_primary_improvement
     checks.push({
       metric: primaryMetricName,
       current: primaryCurrent,
       candidate: primaryCandidate,
       delta: primaryDelta,
       direction: 'lower_is_better',
-      tolerance: policy.regression_allowed_mae_degradation
+      tolerance: roundTolerance(maeTolerance)
     })
 
     const currentRmse = readNumericMetric(currentMetrics, 'rmse')
     const candidateRmse = readNumericMetric(candidateMetrics, 'rmse')
     if (currentRmse != null && candidateRmse != null) {
       const rmseDelta = Number((candidateRmse - currentRmse).toFixed(6))
+      const rmseTolerance = Math.max(
+        policy.regression_allowed_rmse_degradation,
+        (policy.regression_allowed_relative_degradation || 0) * Math.abs(currentRmse)
+      )
       checks.push({
         metric: 'rmse',
         current: currentRmse,
         candidate: candidateRmse,
         delta: rmseDelta,
         direction: 'lower_is_better',
-        tolerance: policy.regression_allowed_rmse_degradation
+        tolerance: roundTolerance(rmseTolerance)
       })
-      notWorse = notWorse && rmseDelta <= policy.regression_allowed_rmse_degradation
-      improved = improved || rmseDelta <= -policy.minimum_primary_improvement
+      notWorse = notWorse && rmseDelta <= rmseTolerance
+      improved = improved || (requireImprovement && rmseDelta <= -policy.minimum_primary_improvement)
     }
   }
 
@@ -690,7 +858,8 @@ function evaluateCandidatePromotionEligibility({
       target_results: targetResults
     }
   }
-  if (statuses.every(status => status === 'eligible')) {
+  const servedStatuses = statuses.filter(status => status !== 'not_served')
+  if (servedStatuses.length && servedStatuses.every(status => status === 'eligible')) {
     return {
       promotion_status: 'promotable',
       decision_reason: 'all_targets_pass_policy',
@@ -713,15 +882,61 @@ function copyFile(sourcePath, targetPath) {
   fs.copyFileSync(sourcePath, targetPath)
 }
 
-function copyArtifactBundle({ sourceDir, targetDir, fileNames = [] } = {}) {
+function copyArtifactBundle({ sourceDir, targetDir, fileNames = [], optionalFileNames = [] } = {}) {
   ensureDirectory(targetDir)
   for (const fileName of fileNames) {
     copyFile(path.join(sourceDir, fileName), path.join(targetDir, fileName))
+  }
+  for (const fileName of optionalFileNames) {
+    const sourcePath = path.join(sourceDir, fileName)
+    if (fs.existsSync(sourcePath)) {
+      copyFile(sourcePath, path.join(targetDir, fileName))
+    }
   }
 }
 
 function listMissingArtifacts(baseDir, fileNames = []) {
   return fileNames.filter(fileName => !fs.existsSync(path.join(baseDir, fileName)))
+}
+
+// Meme formule que build_artifacts_content_signature (api_ia.py).
+function buildLoadedArtifactsSignature(baseDir) {
+  const resolvedBaseDir = path.resolve(baseDir || __dirname)
+  const parts = LOADED_ARTIFACT_FILES.map(fileName => {
+    const filePath = path.join(resolvedBaseDir, fileName)
+    if (!fs.existsSync(filePath)) return `${fileName}:missing`
+    return `${fileName}:${crypto.createHash('sha1').update(fs.readFileSync(filePath)).digest('hex')}`
+  })
+  return `sig:${crypto.createHash('sha1').update(parts.join('|'), 'utf8').digest('hex').slice(0, 20)}`
+}
+
+function isFullBundleCandidate(candidate = {}) {
+  return candidate?.artifact_manifest?.bundle_kind === 'full'
+}
+
+// Un candidat feedback remplace le modele Achat par un XGBoost NON calibre : le flag de
+// calibration de model_strategy.json doit suivre, sinon api_ia applique les poids
+// "calibre" (proba servie telle quelle, sans blend) a un modele dont la calibration n'a
+// pas ete mesuree.
+function markStagedPurchaseModelUncalibrated(stageDirectory) {
+  const strategyPath = path.join(stageDirectory, 'model_strategy.json')
+  if (!fs.existsSync(strategyPath)) return false
+  let strategy
+  try {
+    strategy = JSON.parse(fs.readFileSync(strategyPath, 'utf8'))
+  } catch {
+    return false
+  }
+  if (!strategy || typeof strategy !== 'object') return false
+  strategy.purchase = {
+    ...(strategy.purchase && typeof strategy.purchase === 'object' ? strategy.purchase : {}),
+    calibration: {
+      applied: false,
+      reason: 'purchase_model_replaced_by_feedback_candidate'
+    }
+  }
+  fs.writeFileSync(strategyPath, JSON.stringify(strategy, null, 2), 'utf8')
+  return true
 }
 
 function validateCandidateArtifacts(candidate = {}) {
@@ -766,18 +981,43 @@ function buildStagedProductionBundle({
     throw new Error(`Candidate artifacts missing: ${validation.missing_targets.join(', ')}`)
   }
 
+  const fullBundle = isFullBundleCandidate(candidate)
+  const fullBundleDir = fullBundle ? normalizeNullableText(candidate.artifact_manifest.artifacts_dir) : null
+  if (fullBundle) {
+    const missingFullBundleFiles = fullBundleDir
+      ? listMissingArtifacts(fullBundleDir, FULL_BUNDLE_REQUIRED_FILES)
+      : FULL_BUNDLE_REQUIRED_FILES
+    if (missingFullBundleFiles.length) {
+      throw new Error(`Full retrain bundle incomplete: ${missingFullBundleFiles.join(', ')}`)
+    }
+  }
+
   const stageDirectory = fs.mkdtempSync(path.join(os.tmpdir(), 'sales-v2-promote-stage-'))
   copyArtifactBundle({
     sourceDir: resolvedBaseDir,
     targetDir: stageDirectory,
-    fileNames: MODEL_ARTIFACT_FILES
+    fileNames: MODEL_ARTIFACT_FILES,
+    optionalFileNames: OPTIONAL_BUNDLE_FILES
   })
 
-  for (const targetConfig of Object.values(validation.validated_targets)) {
-    copyFile(
-      targetConfig.candidate_file_path,
-      path.join(stageDirectory, targetConfig.production_file_name)
-    )
+  if (fullBundle) {
+    // Retrain complet : tout ce que train_auto a produit remplace la production
+    // (modeles, colonnes, strategie, CSV). Ce qu'il n'a pas produit reste celui de prod.
+    copyArtifactBundle({
+      sourceDir: fullBundleDir,
+      targetDir: stageDirectory,
+      optionalFileNames: [...MODEL_ARTIFACT_FILES, ...OPTIONAL_BUNDLE_FILES]
+    })
+  } else {
+    for (const targetConfig of Object.values(validation.validated_targets)) {
+      copyFile(
+        targetConfig.candidate_file_path,
+        path.join(stageDirectory, targetConfig.production_file_name)
+      )
+    }
+    if (validation.validated_targets.purchase_probability) {
+      markStagedPurchaseModelUncalibrated(stageDirectory)
+    }
   }
 
   const stagedModelVersion = buildArtifactVersionFromFiles(stageDirectory, MODEL_ARTIFACT_FILES)
@@ -785,6 +1025,8 @@ function buildStagedProductionBundle({
     stage_directory: stageDirectory,
     current_model_version: currentModelVersion,
     staged_model_version: stagedModelVersion,
+    staged_artifacts_signature: buildLoadedArtifactsSignature(stageDirectory),
+    bundle_kind: fullBundle ? 'full' : 'targets',
     validated_targets: validation.validated_targets
   }
 }
@@ -797,7 +1039,14 @@ function ensureCurrentModelArchived(baseDir, currentModelVersion) {
     copyArtifactBundle({
       sourceDir: resolvedBaseDir,
       targetDir: archiveDirectory,
-      fileNames: MODEL_ARTIFACT_FILES
+      fileNames: MODEL_ARTIFACT_FILES,
+      optionalFileNames: OPTIONAL_BUNDLE_FILES
+    })
+  } else {
+    copyArtifactBundle({
+      sourceDir: resolvedBaseDir,
+      targetDir: archiveDirectory,
+      optionalFileNames: listMissingArtifacts(archiveDirectory, OPTIONAL_BUNDLE_FILES)
     })
   }
 
@@ -818,7 +1067,8 @@ function applyStagedProductionBundle(baseDir, stageDirectory) {
   copyArtifactBundle({
     sourceDir: stageDirectory,
     targetDir: resolvedBaseDir,
-    fileNames: MODEL_ARTIFACT_FILES
+    fileNames: MODEL_ARTIFACT_FILES,
+    optionalFileNames: OPTIONAL_BUNDLE_FILES
   })
 }
 
@@ -830,13 +1080,39 @@ function restoreArchivedProductionBundle(baseDir, modelVersion) {
     throw new Error(`Rollback archive missing artifacts for ${modelVersion}: ${missingArchivedArtifacts.join(', ')}`)
   }
 
+  // Les archives anterieures a OPTIONAL_BUNDLE_FILES n'ont pas model_strategy.json :
+  // on garde alors la strategie en place plutot que d'echouer le rollback.
   copyArtifactBundle({
     sourceDir: archiveDirectory,
     targetDir: resolvedBaseDir,
-    fileNames: MODEL_ARTIFACT_FILES
+    fileNames: MODEL_ARTIFACT_FILES,
+    optionalFileNames: OPTIONAL_BUNDLE_FILES
   })
 
   return archiveDirectory
+}
+
+function pruneModelArchives(baseDir, { keep = DEFAULT_MODEL_ARCHIVE_KEEP, protectedVersions = [] } = {}) {
+  const archivesRoot = path.join(path.resolve(baseDir || __dirname), 'model_archives')
+  if (!fs.existsSync(archivesRoot)) return []
+  const protectedDirectories = new Set(
+    protectedVersions.filter(Boolean).map(version => encodeVersionPathSegment(version))
+  )
+  const archives = fs.readdirSync(archivesRoot, { withFileTypes: true })
+    .filter(entry => entry.isDirectory())
+    .map(entry => ({
+      name: entry.name,
+      mtimeMs: fs.statSync(path.join(archivesRoot, entry.name)).mtimeMs
+    }))
+    .sort((left, right) => right.mtimeMs - left.mtimeMs)
+
+  const removed = []
+  archives.slice(Math.max(1, Number(keep) || 1)).forEach(archive => {
+    if (protectedDirectories.has(archive.name)) return
+    cleanupDirectory(path.join(archivesRoot, archive.name))
+    removed.push(archive.name)
+  })
+  return removed
 }
 
 function cleanupDirectory(targetDirectory) {
@@ -870,11 +1146,23 @@ function createLearningRunnerPayload({
   }
 }
 
+// Les erreurs Python embarquent parfois la requete SQL entiere (plusieurs Mo) : au-dela
+// de la colonne error_message (TEXT, 64 Ko) et de max_allowed_packet, l'enregistrement de
+// l'echec echouait a son tour. On garde la FIN, la plus utile d'un traceback.
+const MAX_STORED_ERROR_LENGTH = 8000
+
+function truncateForStorage(value, maxLength = MAX_STORED_ERROR_LENGTH) {
+  const text = normalizeNullableText(value)
+  if (!text || text.length <= maxLength) return text
+  return `[...${text.length - maxLength} caracteres tronques...]
+${text.slice(-maxLength)}`
+}
+
 function execFileAsync(command, args, options = {}) {
   return new Promise((resolve, reject) => {
     execFile(command, args, options, (error, stdout, stderr) => {
       if (error) {
-        const wrappedError = new Error(stderr || stdout || error.message || 'Candidate training failed.')
+        const wrappedError = new Error(truncateForStorage(stderr || stdout || error.message) || 'Candidate training failed.')
         wrappedError.cause = error
         wrappedError.stdout = stdout
         wrappedError.stderr = stderr
@@ -1116,7 +1404,7 @@ async function saveCandidateLearningRecord(queryAsync, {
       status: normalizedStatus
     }),
     JSON.stringify(result.artifact_manifest || null),
-    result.error || null
+    truncateForStorage(result.error)
   ])
 
   return persistedStatus
@@ -1257,7 +1545,7 @@ async function savePromotionAuditRecord(queryAsync, payload = {}) {
     JSON.stringify(payload.evaluation || null),
     JSON.stringify(payload.artifact_manifest || null),
     normalizeNullableText(payload.decision_reason),
-    normalizeNullableText(payload.error_message)
+    truncateForStorage(payload.error_message)
   ])
 }
 
@@ -1498,7 +1786,7 @@ async function getSalesLearningStatus(queryAsync, {
 } = {}) {
   await ensureSalesLearningTables(queryAsync)
 
-  const { records } = await fetchSalesVisitFeedbackMonitoringRecords(queryAsync, feedbackFilters)
+  const { records, source_counts: feedbackSourceCounts } = await fetchLearningFeedbackRecords(queryAsync, feedbackFilters)
   const feedbackAvailability = summarizeFeedbackAvailability(records)
   const cycleState = await fetchLearningCycleState(queryAsync)
   const eligibleFeedbackState = buildLearningEligibleFeedbackState(records, cycleState)
@@ -1507,17 +1795,22 @@ async function getSalesLearningStatus(queryAsync, {
   const latestPromotion = await fetchLatestPromotionAuditRecord(queryAsync)
   const learningCycleStatus = normalizeLearningCycleStatus(cycleState?.cycle_status)
   const latestComparisonSummary = cycleState?.latest_comparison || latestPromotion?.evaluation || null
+  const fullRetrainSchedule = await resolveFullRetrainSchedule(queryAsync, { baseDir })
 
   return {
     status: learningCycleStatus || latestCandidate?.status || 'ready',
     current_model: currentModel,
     latest_candidate: latestCandidate,
     latest_promotion: latestPromotion,
+    full_retrain: fullRetrainSchedule,
     feedback: {
       ...feedbackAvailability,
       min_valid_feedback_rows: Number(minValidFeedbackRows || DEFAULT_MIN_VALID_FEEDBACK_ROWS),
       valid_feedback_rows_available: eligibleFeedbackState.valid_feedback_rows_available,
-      new_valid_feedback_count: eligibleFeedbackState.new_valid_feedback_count
+      new_valid_feedback_count: eligibleFeedbackState.new_valid_feedback_count,
+      // D'ou vient le feedback : tournees Plan V2 et/ou Dashboard.
+      by_source: summarizeFeedbackBySource(records),
+      duplicates_removed: feedbackSourceCounts.duplicates_removed
     },
     promotion_policy: cloneJson(promotionPolicy),
     learning_cycle_status: learningCycleStatus,
@@ -1559,7 +1852,7 @@ async function retrainSalesLearningCandidate({
   const normalizedHoldoutRatio = Number(holdoutRatio || DEFAULT_HOLDOUT_RATIO)
   const normalizedMinHoldoutRows = Number(minHoldoutRows || DEFAULT_MIN_HOLDOUT_ROWS)
 
-  const { filters, records } = await fetchSalesVisitFeedbackMonitoringRecords(queryAsync, feedbackFilters)
+  const { filters, records } = await fetchLearningFeedbackRecords(queryAsync, feedbackFilters)
   const normalizedRecords = records.map(normalizeFeedbackLearningRecord)
   const feedbackAvailability = summarizeFeedbackAvailability(normalizedRecords)
   const purchaseEligibleRecords = sortLearningRecords(normalizedRecords.filter(isPurchaseLearningEligible))
@@ -1685,10 +1978,15 @@ async function retrainSalesLearningCandidate({
   }
 }
 
+// Flask et Node ne calculent PAS model_version / features_version de la meme facon
+// (hash mtime 16 car. vs hash contenu 20 car.) : les comparer faisait echouer toute
+// promotion reelle. On compare donc la signature de contenu des fichiers CHARGES par
+// Flask (meme formule des deux cotes) et le schema de features, seul critere de
+// compatibilite (features_version bouge a chaque refresh du feature store).
 async function verifyPredictionServiceStatus({
   fetchPredictionServiceStatus,
-  expectedModelVersion,
-  expectedFeaturesVersion
+  expectedArtifactsSignature,
+  expectedFeatureSchemaVersion
 } = {}) {
   if (typeof fetchPredictionServiceStatus !== 'function') {
     throw new Error('Prediction service status hook is missing.')
@@ -1698,11 +1996,13 @@ async function verifyPredictionServiceStatus({
   if (!normalizeBoolean(status?.ready, false)) {
     throw new Error('Prediction service is not ready after model reload.')
   }
-  if (expectedModelVersion && normalizeNullableText(status?.model_version) !== expectedModelVersion) {
-    throw new Error(`Prediction service loaded model version ${status?.model_version || 'unknown'} instead of ${expectedModelVersion}.`)
+  const loadedSignature = normalizeNullableText(status?.loaded_artifacts_signature)
+  if (expectedArtifactsSignature && loadedSignature !== expectedArtifactsSignature) {
+    throw new Error(`Prediction service loaded artifacts ${loadedSignature || 'unknown'} instead of ${expectedArtifactsSignature}.`)
   }
-  if (expectedFeaturesVersion && normalizeNullableText(status?.features_version) !== expectedFeaturesVersion) {
-    throw new Error(`Prediction service loaded feature schema ${status?.features_version || 'unknown'} instead of ${expectedFeaturesVersion}.`)
+  const loadedSchema = normalizeNullableText(status?.feature_schema_version)
+  if (expectedFeatureSchemaVersion && loadedSchema && loadedSchema !== expectedFeatureSchemaVersion) {
+    throw new Error(`Prediction service feature schema ${loadedSchema} instead of ${expectedFeatureSchemaVersion}.`)
   }
   return cloneJson(status)
 }
@@ -1799,8 +2099,8 @@ async function promoteSalesLearningCandidate({
     })
     const predictionServiceStatus = await verifyPredictionServiceStatus({
       fetchPredictionServiceStatus,
-      expectedModelVersion: stagedBundle.staged_model_version,
-      expectedFeaturesVersion: currentModel.features_version
+      expectedArtifactsSignature: stagedBundle.staged_artifacts_signature,
+      expectedFeatureSchemaVersion: currentModel.feature_schema_version
     })
     const cacheInvalidation = await invalidateModelDependentCaches({
       action: 'promote',
@@ -1809,6 +2109,9 @@ async function promoteSalesLearningCandidate({
     })
     const promotedModel = await loadCurrentModelMetadata(queryAsync, baseDir)
     await updateCandidateLearningStatus(queryAsync, candidate.candidate_version, 'promoted')
+    const prunedArchives = pruneModelArchives(baseDir, {
+      protectedVersions: [currentModel.model_version, promotedModel.model_version]
+    })
     await savePromotionAuditRecord(queryAsync, {
       action_type: 'promote',
       status: 'successful',
@@ -1825,8 +2128,10 @@ async function promoteSalesLearningCandidate({
       },
       artifact_manifest: {
         archive_directory: archiveDirectory,
+        bundle_kind: stagedBundle.bundle_kind,
         promoted_targets: stagedBundle.validated_targets,
-        candidate_manifest: candidate.artifact_manifest || null
+        candidate_manifest: candidate.artifact_manifest || null,
+        pruned_archives: prunedArchives
       },
       decision_reason: 'candidate_promoted'
     })
@@ -1852,8 +2157,8 @@ async function promoteSalesLearningCandidate({
       })
       rollbackStatus = await verifyPredictionServiceStatus({
         fetchPredictionServiceStatus,
-        expectedModelVersion: currentModel.model_version,
-        expectedFeaturesVersion: currentModel.features_version
+        expectedArtifactsSignature: buildLoadedArtifactsSignature(baseDir),
+        expectedFeatureSchemaVersion: currentModel.feature_schema_version
       })
     } catch (restoreError) {
       rollbackStatus = {
@@ -1946,8 +2251,8 @@ async function rollbackSalesLearningModel({
     })
     const predictionServiceStatus = await verifyPredictionServiceStatus({
       fetchPredictionServiceStatus,
-      expectedModelVersion: targetVersion,
-      expectedFeaturesVersion: currentModel.features_version
+      expectedArtifactsSignature: buildLoadedArtifactsSignature(baseDir),
+      expectedFeatureSchemaVersion: currentModel.feature_schema_version
     })
     const cacheInvalidation = await invalidateModelDependentCaches({
       action: 'rollback',
@@ -2007,8 +2312,8 @@ async function rollbackSalesLearningModel({
       })
       restoreStatus = await verifyPredictionServiceStatus({
         fetchPredictionServiceStatus,
-        expectedModelVersion: currentModel.model_version,
-        expectedFeaturesVersion: currentModel.features_version
+        expectedArtifactsSignature: buildLoadedArtifactsSignature(baseDir),
+        expectedFeatureSchemaVersion: currentModel.feature_schema_version
       })
     } catch (restoreError) {
       restoreStatus = {
@@ -2026,6 +2331,386 @@ async function rollbackSalesLearningModel({
       restore_status: restoreStatus
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// Retrain complet (train_auto.py) : meme porte de promotion que les candidats feedback.
+// Declenche par le bouton "Forcer un reentrainement IA" ou par le planning periodique.
+// train_auto ecrit dans candidate_models/<version>/, jamais directement en production.
+// ---------------------------------------------------------------------------
+
+function buildFullRetrainCandidateVersion(currentModelVersion, startedAt) {
+  return `${FULL_RETRAIN_CANDIDATE_PREFIX}${hashVersionPayload({
+    current_model_version: currentModelVersion || 'missing',
+    started_at: startedAt
+  }).slice(0, 20)}`
+}
+
+function hasProductionModelArtifacts(baseDir) {
+  return listMissingArtifacts(path.resolve(baseDir || __dirname), [
+    'modele_nomadis_achat.pkl',
+    'modele_nomadis_ca.pkl',
+    'modele_nomadis_qte.pkl',
+    'modele_nomadis_price.pkl',
+    'colonnes_ia.pkl'
+  ]).length === 0
+}
+
+function buildTargetMetricDelta(currentMetrics = {}, candidateMetrics = {}) {
+  const delta = {}
+  for (const targetName of Object.keys(PROMOTABLE_TARGETS)) {
+    delta[targetName] = {}
+    for (const metricName of ['auc', 'logloss', 'mae', 'rmse', 'bias', 'mape']) {
+      const current = readNumericMetric(currentMetrics?.[targetName], metricName)
+      const candidate = readNumericMetric(candidateMetrics?.[targetName], metricName)
+      if (current != null && candidate != null) {
+        delta[targetName][metricName] = Number((candidate - current).toFixed(6))
+      }
+    }
+  }
+  return delta
+}
+
+async function runPythonFullRetrain({
+  baseDir = __dirname,
+  outputDir,
+  pythonCommand = process.env.PYTHON_COMMAND || 'python'
+} = {}) {
+  const resolvedBaseDir = path.resolve(baseDir || __dirname)
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sales-full-retrain-'))
+  const resultPath = path.join(tempDir, 'full_retrain_result.json')
+  try {
+    const { stdout } = await execFileAsync(pythonCommand, [
+      path.join(resolvedBaseDir, 'train_auto.py'),
+      '--output-dir', outputDir,
+      '--production-dir', resolvedBaseDir,
+      '--result-json', resultPath
+    ], {
+      cwd: resolvedBaseDir,
+      maxBuffer: 50 * 1024 * 1024
+    })
+    return {
+      ...JSON.parse(fs.readFileSync(resultPath, 'utf8')),
+      stdout
+    }
+  } finally {
+    cleanupTempDirectory(tempDir)
+  }
+}
+
+async function reloadAndVerifyPredictionService({
+  baseDir,
+  action,
+  expectedFeatureSchemaVersion,
+  reloadPredictionService,
+  fetchPredictionServiceStatus
+} = {}) {
+  if (typeof reloadPredictionService !== 'function') {
+    throw new Error('Prediction service reload hook is missing.')
+  }
+  await reloadPredictionService({ action })
+  return verifyPredictionServiceStatus({
+    fetchPredictionServiceStatus,
+    expectedArtifactsSignature: buildLoadedArtifactsSignature(baseDir),
+    expectedFeatureSchemaVersion
+  })
+}
+
+// Retrain complet : candidat et production sont compares a horizon de donnees EGAL (voir
+// train_auto). Le candidat n'a pas a etre strictement meilleur : il doit ne pas regresser
+// (bruit toleré 2%) ; son gain est d'avoir appris les ventes les plus recentes.
+const FULL_RETRAIN_POLICY_OVERRIDES = Object.freeze({
+  regression_allowed_relative_degradation: 0.02,
+  classification_allowed_relative_logloss_degradation: 0.02,
+  classification_allowed_auc_degradation: 0.005,
+  require_improvement: false
+})
+
+async function retrainAndPromoteFullModel({
+  queryAsync,
+  baseDir = __dirname,
+  trigger = 'manual',
+  fullRetrainRunner = runPythonFullRetrain,
+  promotionPolicy = resolvePromotionPolicy(FULL_RETRAIN_POLICY_OVERRIDES),
+  reloadPredictionService,
+  fetchPredictionServiceStatus,
+  invalidateModelDependentCaches = async () => ({ status: 'not_requested' })
+} = {}) {
+  await ensureSalesLearningTables(queryAsync)
+
+  const resolvedBaseDir = path.resolve(baseDir || __dirname)
+  const startedAt = new Date().toISOString()
+  const currentModel = await loadCurrentModelMetadata(queryAsync, resolvedBaseDir)
+
+  // Premiere installation : rien a proteger ni a comparer, on ecrit directement en production.
+  if (!hasProductionModelArtifacts(resolvedBaseDir)) {
+    try {
+      await fullRetrainRunner({ baseDir: resolvedBaseDir, outputDir: resolvedBaseDir })
+      const predictionService = await reloadAndVerifyPredictionService({
+        baseDir: resolvedBaseDir,
+        action: 'bootstrap',
+        reloadPredictionService,
+        fetchPredictionServiceStatus
+      })
+      await invalidateModelDependentCaches({ action: 'bootstrap' })
+      return {
+        status: 'bootstrapped',
+        trigger,
+        message: 'Premier entrainement termine : les modeles IA sont maintenant en production.',
+        current_model: await loadCurrentModelMetadata(queryAsync, resolvedBaseDir),
+        prediction_service: predictionService
+      }
+    } catch (error) {
+      return {
+        status: 'failed',
+        trigger,
+        message: 'Le premier entrainement a echoue.',
+        error: error.message || String(error)
+      }
+    }
+  }
+
+  const candidateVersion = buildFullRetrainCandidateVersion(currentModel.model_version, startedAt)
+  const outputDir = buildCandidateArtifactsDirectory(resolvedBaseDir, candidateVersion)
+  const baseManifest = {
+    bundle_kind: 'full',
+    trigger,
+    artifacts_dir: outputDir
+  }
+
+  let rawResult
+  try {
+    rawResult = await fullRetrainRunner({ baseDir: resolvedBaseDir, outputDir })
+  } catch (error) {
+    const failedResult = normalizeLearningResult({
+      status: 'failed',
+      candidate_version: candidateVersion,
+      recommendation: 'current_better',
+      artifact_manifest: baseManifest,
+      error: error.message || String(error)
+    })
+    cleanupDirectory(outputDir)
+    await saveCandidateLearningRecord(queryAsync, { currentModel, result: failedResult })
+    return {
+      status: 'failed',
+      trigger,
+      message: "Le reentrainement complet a echoue. Le modele actuel reste en production.",
+      current_model: currentModel,
+      error: failedResult.error
+    }
+  }
+
+  const targetsRetrained = Object.keys(PROMOTABLE_TARGETS)
+  const currentMetrics = rawResult.current_model || {}
+  const candidateMetrics = rawResult.candidate_model || {}
+  const comparison = rawResult.comparison && typeof rawResult.comparison === 'object' ? rawResult.comparison : null
+
+  // Trop peu de ventes nouvelles depuis la date d'apprentissage de la production : aucune
+  // comparaison honnete possible, la production reste (rien de neuf a apprendre).
+  if (comparison?.status === 'insufficient_data') {
+    const insufficientResult = normalizeLearningResult({
+      status: 'success',
+      candidate_version: candidateVersion,
+      trained_at: rawResult.trained_at,
+      training_data_cutoff: rawResult.training_data_cutoff,
+      targets_retrained: targetsRetrained,
+      recommendation: 'insufficient_data',
+      artifact_manifest: { ...baseManifest, comparison }
+    })
+    await saveCandidateLearningRecord(queryAsync, { currentModel, result: insufficientResult })
+    await savePromotionAuditRecord(queryAsync, {
+      action_type: 'promote',
+      status: 'insufficient_evidence',
+      candidate_version: candidateVersion,
+      previous_model_version: currentModel.model_version,
+      resulting_model_version: currentModel.model_version,
+      feature_schema_version: currentModel.feature_schema_version,
+      policy: promotionPolicy,
+      evaluation: { comparison },
+      artifact_manifest: insufficientResult.artifact_manifest,
+      decision_reason: 'not_enough_new_sales_since_production_cutoff'
+    })
+    cleanupDirectory(outputDir)
+    return {
+      status: 'insufficient_evidence',
+      trigger,
+      message: `Pas assez de nouvelles ventes depuis le ${comparison.production_data_cutoff} ` +
+        `(${comparison.window_purchases} achats, minimum ${comparison.min_purchases}) : le modele actuel est conserve.`,
+      current_model: currentModel,
+      comparison
+    }
+  }
+  // train_auto synchronise lui-meme le feature store (et peut en changer le schema) : la
+  // production se relit APRES l'entrainement, et le candidat porte le schema avec lequel
+  // il a REELLEMENT ete entraine. Avant, on lui attribuait celui du debut : si le store
+  // changeait pendant l'entrainement, la promotion echouait en feature_schema_mismatch.
+  const servingModel = await loadCurrentModelMetadata(queryAsync, resolvedBaseDir)
+  const candidateFeatureSchemaVersion = normalizeNullableText(rawResult.feature_schema_version) ||
+    currentModel.feature_schema_version
+  const evaluation = evaluateCandidatePromotionEligibility({
+    candidate: {
+      status: 'candidate',
+      comparison_status: 'success',
+      base_current_model_version: currentModel.model_version,
+      feature_schema_version: candidateFeatureSchemaVersion,
+      targets_retrained: targetsRetrained,
+      current_model: currentMetrics,
+      candidate_model: candidateMetrics
+    },
+    currentModel: servingModel,
+    policy: promotionPolicy
+  })
+  const recommendation = evaluation.promotion_status === 'promotable'
+    ? 'candidate_better'
+    : (evaluation.promotion_status === 'insufficient_evidence' ? 'insufficient_data' : 'current_better')
+
+  const learningResult = normalizeLearningResult({
+    status: 'success',
+    candidate_version: candidateVersion,
+    trained_at: rawResult.trained_at,
+    training_data_cutoff: rawResult.training_data_cutoff,
+    feedback_rows_used: 0,
+    feedback_rows_holdout: rawResult.test_rows,
+    holdout_window: rawResult.holdout_window,
+    targets_retrained: targetsRetrained,
+    current_model: currentMetrics,
+    candidate_model: candidateMetrics,
+    delta: buildTargetMetricDelta(currentMetrics, candidateMetrics),
+    recommendation,
+    artifact_manifest: {
+      ...baseManifest,
+      comparison,
+      final_model: rawResult.final_model || null,
+      files: Object.fromEntries(targetsRetrained.map(targetName => [
+        targetName,
+        path.join(outputDir, PROMOTABLE_TARGETS[targetName].production_file_name)
+      ]))
+    },
+    metrics: {
+      train_rows: rawResult.train_rows ?? null,
+      test_rows: rawResult.test_rows ?? null,
+      purchase_calibration: rawResult.purchase_calibration ?? null
+    }
+  })
+  await saveCandidateLearningRecord(queryAsync, {
+    currentModel: { ...currentModel, feature_schema_version: candidateFeatureSchemaVersion },
+    result: learningResult
+  })
+
+  try {
+    if (evaluation.promotion_status !== 'promotable') {
+      await savePromotionAuditRecord(queryAsync, {
+        action_type: 'promote',
+        status: evaluation.promotion_status,
+        candidate_version: candidateVersion,
+        previous_model_version: currentModel.model_version,
+        resulting_model_version: currentModel.model_version,
+        feature_schema_version: currentModel.feature_schema_version,
+        policy: promotionPolicy,
+        evaluation,
+        artifact_manifest: learningResult.artifact_manifest,
+        decision_reason: evaluation.decision_reason
+      })
+      return {
+        status: evaluation.promotion_status,
+        trigger,
+        message: "Le nouveau modele n'est pas meilleur sur les ventes recentes : le modele actuel reste en production.",
+        current_model: currentModel,
+        candidate: learningResult,
+        evaluation
+      }
+    }
+
+    const promotion = await promoteSalesLearningCandidate({
+      queryAsync,
+      baseDir: resolvedBaseDir,
+      candidateVersion,
+      promotionPolicy,
+      reloadPredictionService,
+      fetchPredictionServiceStatus,
+      invalidateModelDependentCaches
+    })
+    return {
+      ...promotion,
+      trigger,
+      message: promotion.status === 'successful'
+        ? 'Nouveau modele meilleur sur les ventes recentes : il est maintenant en production.'
+        : promotion.message,
+      candidate: learningResult
+    }
+  } finally {
+    // Promu : copie dans la production + archive de l'ancien. Rejete : inutile.
+    cleanupDirectory(outputDir)
+  }
+}
+
+function startFullModelRetrain(options = {}) {
+  if (fullRetrainPromise) {
+    return fullRetrainPromise
+  }
+
+  fullRetrainPromise = withProductionModelLock(() => retrainAndPromoteFullModel(options))
+    .finally(() => {
+      fullRetrainPromise = null
+    })
+
+  return fullRetrainPromise
+}
+
+async function fetchLatestFullRetrainAttemptAt(queryAsync) {
+  const rows = await queryAsync(`
+    SELECT MAX(created_at) AS latest_attempt_at
+    FROM sales_v2_learning_candidates
+    WHERE candidate_version LIKE ?
+  `, [`${FULL_RETRAIN_CANDIDATE_PREFIX}%`])
+  return normalizeNullableIsoTimestamp(Array.isArray(rows) ? rows[0]?.latest_attempt_at : null)
+}
+
+async function resolveFullRetrainSchedule(queryAsync, {
+  baseDir = __dirname,
+  intervalDays = DEFAULT_FULL_RETRAIN_INTERVAL_DAYS,
+  now = new Date()
+} = {}) {
+  const lastAttemptAt = await fetchLatestFullRetrainAttemptAt(queryAsync)
+  // Sans tentative connue, les artefacts de production font foi : pas de retrain au
+  // premier demarrage d'un serveur dont les modeles sont recents.
+  const referenceAt = lastAttemptAt ||
+    findLatestArtifactTimestamp(path.resolve(baseDir || __dirname), MODEL_ARTIFACT_FILES)
+  const nextDueAt = referenceAt
+    ? new Date(new Date(referenceAt).getTime() + Number(intervalDays) * 24 * 60 * 60 * 1000)
+    : null
+  return {
+    interval_days: Number(intervalDays),
+    last_attempt_at: lastAttemptAt,
+    reference_at: referenceAt,
+    next_due_at: nextDueAt ? nextDueAt.toISOString() : null,
+    due: !nextDueAt || now.getTime() >= nextDueAt.getTime(),
+    running: Boolean(fullRetrainPromise)
+  }
+}
+
+async function runScheduledFullRetrainIfDue({
+  queryAsync,
+  baseDir = __dirname,
+  intervalDays = DEFAULT_FULL_RETRAIN_INTERVAL_DAYS,
+  now = new Date(),
+  ...retrainOptions
+} = {}) {
+  await ensureSalesLearningTables(queryAsync)
+  const schedule = await resolveFullRetrainSchedule(queryAsync, { baseDir, intervalDays, now })
+  if (schedule.running) {
+    return { status: 'already_running', schedule }
+  }
+  if (!schedule.due) {
+    return { status: 'not_due', schedule }
+  }
+  const result = await startFullModelRetrain({
+    ...retrainOptions,
+    queryAsync,
+    baseDir,
+    trigger: 'scheduled'
+  })
+  return { status: 'ran', schedule, result }
 }
 
 async function executeAutomaticSalesLearningCycle({
@@ -2052,7 +2737,7 @@ async function executeAutomaticSalesLearningCycle({
   const cycleState = await fetchLearningCycleState(queryAsync)
   const latestCandidate = await fetchLatestCandidateLearningRecord(queryAsync)
   const latestPromotion = await fetchLatestPromotionAuditRecord(queryAsync)
-  const { records } = await fetchSalesVisitFeedbackMonitoringRecords(queryAsync, feedbackFilters)
+  const { records } = await fetchLearningFeedbackRecords(queryAsync, feedbackFilters)
   const feedbackAvailability = summarizeFeedbackAvailability(records)
   const eligibleFeedbackState = buildLearningEligibleFeedbackState(records, cycleState)
   const cycleContextPatch = {
@@ -2331,7 +3016,7 @@ function startAutomaticSalesLearningCycle(options = {}) {
     return automaticLearningCyclePromise
   }
 
-  automaticLearningCyclePromise = executeAutomaticSalesLearningCycle(options)
+  automaticLearningCyclePromise = withProductionModelLock(() => executeAutomaticSalesLearningCycle(options))
     .finally(() => {
       automaticLearningCyclePromise = null
     })
@@ -2353,12 +3038,25 @@ module.exports = {
   promoteSalesLearningCandidate,
   retrainSalesLearningCandidate,
   rollbackSalesLearningModel,
+  runScheduledFullRetrainIfDue,
+  FULL_RETRAIN_POLICY_OVERRIDES,
   saveLearningCycleState,
   startAutomaticSalesLearningCycle,
+  startFullModelRetrain,
+  DEFAULT_FULL_RETRAIN_INTERVAL_DAYS,
   __testables: {
     MODEL_ARTIFACT_FILES,
     FEATURE_ARTIFACT_FILES,
+    LOADED_ARTIFACT_FILES,
+    OPTIONAL_BUNDLE_FILES,
     PROMOTABLE_TARGETS,
+    buildLoadedArtifactsSignature,
+    deduplicateLearningRecords,
+    fetchLearningFeedbackRecords,
+    markStagedPurchaseModelUncalibrated,
+    pruneModelArchives,
+    resolveFullRetrainSchedule,
+    retrainAndPromoteFullModel,
     buildCandidateArtifactsDirectory,
     buildCandidateVersion,
     buildCurrentModelMetadata: deriveCurrentModelMetadataFromFeatureIdentity,

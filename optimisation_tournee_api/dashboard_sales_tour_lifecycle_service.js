@@ -289,6 +289,90 @@ const OUTCOME_SELECT_COLUMNS = `
   visit_date_actual, recorded_by_commercial, reconciled_at, updated_at
 `
 
+function normalizeLearningDate(value) {
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null
+    const month = String(value.getMonth() + 1).padStart(2, '0')
+    const day = String(value.getDate()).padStart(2, '0')
+    return `${value.getFullYear()}-${month}-${day}`
+  }
+  return normalizeSqlDateOnly(value)
+}
+
+// Resultats reels saisis sur les tournees validees depuis le Dashboard, mis au format des
+// lignes sales_v2_visit_feedback (mapFeedbackRow) : l'apprentissage automatique apprend
+// ainsi des visites des DEUX ecrans vente. `filters` est deja normalise
+// (parseMonitoringFilters : start_date, end_date, commercial_codes).
+async function fetchDashboardSalesLearningRecords(queryExecutor, filters = {}) {
+  const whereClauses = []
+  const params = []
+  if (filters.start_date) {
+    whereClauses.push('planned_date >= ?')
+    params.push(filters.start_date)
+  }
+  if (filters.end_date) {
+    whereClauses.push('planned_date <= ?')
+    params.push(filters.end_date)
+  }
+  const commercialCodes = Array.isArray(filters.commercial_codes) ? filters.commercial_codes : []
+  if (commercialCodes.length) {
+    whereClauses.push(`commercial_code IN (${commercialCodes.map(() => '?').join(', ')})`)
+    params.push(...commercialCodes)
+  }
+
+  let rows
+  try {
+    rows = await queryExecutor(
+      `SELECT tournee_code, client_code, client_id, commercial_code, planned_date,
+              predicted_ca, predicted_qte, prob_achat, score_ia,
+              execution_status, purchase_made, actual_ca, actual_quantity,
+              visit_date_actual, no_purchase_reason, non_visit_reason, note,
+              created_at, updated_at
+       FROM dashboard_sales_visit_outcome
+       ${whereClauses.length ? `WHERE ${whereClauses.join(' AND ')}` : ''}
+       ORDER BY planned_date ASC, commercial_code ASC, client_code ASC, tournee_code ASC`,
+      params
+    )
+  } catch (error) {
+    // Aucune tournee Dashboard jamais validee sur cette base : rien a apprendre.
+    if (error?.code === 'ER_NO_SUCH_TABLE') return []
+    throw error
+  }
+
+  return (Array.isArray(rows) ? rows : []).map(row => {
+    const tourneeCode = normalizeText(row.tournee_code)
+    const clientCode = normalizeText(row.client_code)
+    const plannedDate = normalizeLearningDate(row.planned_date)
+    return {
+      source_engine: 'dashboard',
+      planned_visit_id: `dashboard:${tourneeCode}:${clientCode}`,
+      client_id: normalizeText(row.client_id),
+      client_code: clientCode,
+      commercial_code: normalizeText(row.commercial_code),
+      planned_date: plannedDate,
+      tournee_code: tourneeCode,
+      execution_status: normalizeExecutionStatus(row.execution_status),
+      purchase_made: normalizeBooleanOrNull(row.purchase_made),
+      actual_ca: toFiniteOrNull(row.actual_ca),
+      actual_quantity: toFiniteOrNull(row.actual_quantity),
+      visit_date_actual: row.visit_date_actual == null ? null : String(row.visit_date_actual),
+      note: normalizeText(row.note),
+      non_visit_reason: normalizeText(row.non_visit_reason),
+      no_purchase_reason: normalizeText(row.no_purchase_reason),
+      // Predictions figees a la validation (meme unite que le snapshot V2 : prob en %).
+      prediction_snapshot: {
+        predicted_ca: toFiniteOrNull(row.predicted_ca),
+        recommended_quantity: toFiniteOrNull(row.predicted_qte),
+        purchase_probability: toFiniteOrNull(row.prob_achat),
+        priority: toFiniteOrNull(row.score_ia),
+        planned_date: plannedDate
+      },
+      created_at: row.created_at == null ? null : String(row.created_at),
+      updated_at: row.updated_at == null ? null : String(row.updated_at)
+    }
+  })
+}
+
 async function loadDashboardSalesVisitOutcomes(queryExecutor, tourneeCode) {
   const code = normalizeText(tourneeCode)
   if (!code) return []
@@ -571,6 +655,7 @@ module.exports = {
   loadDashboardSalesTourLifecycle,
   ensureDashboardSalesTourLifecycleRow,
   seedDashboardSalesVisitOutcomes,
+  fetchDashboardSalesLearningRecords,
   loadDashboardSalesVisitOutcomes,
   loadDashboardSalesVisitOutcomeRow,
   startDashboardSalesTour,

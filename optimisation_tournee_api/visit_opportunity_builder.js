@@ -6,6 +6,10 @@ const {
   normalizeDateOnly,
   parseDate
 } = require('./client_cadence_intelligence')
+const {
+  isHighExpectedCa,
+  isHighPurchaseProbability
+} = require('./prediction_reference')
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
@@ -784,6 +788,8 @@ function buildVisitOpportunities({
   predictionsByClientDate = new Map(),
   compatibleCommercialCodesByClientId = new Map(),
   depotByCommercialDate = new Map(),
+  // Reference apprise par le modele : "proba haute" = 3x la moyenne au lieu de >= 60%.
+  predictionReference = null,
   options = {}
 }) {
   const {
@@ -905,10 +911,10 @@ function buildVisitOpportunities({
       const confidence = predictionConfidence != null
         ? Math.min(predictionConfidence, cadenceConfidence)
         : cadenceConfidence
-      if (purchaseProbability != null && purchaseProbability >= 60) {
+      if (purchaseProbability != null && isHighPurchaseProbability(purchaseProbability, predictionReference, 60)) {
         explanationCodes.push('HIGH_PURCHASE_PROBABILITY')
       }
-      if (expectedOrderValue != null && expectedOrderValue >= 100) {
+      if (expectedOrderValue != null && isHighExpectedCa(expectedOrderValue, predictionReference, 100)) {
         explanationCodes.push('HIGH_EXPECTED_CA')
       }
       if (String(profile.inactivity_risk || '').trim().toLowerCase() === 'high') {

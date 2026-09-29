@@ -7,5 +7,8 @@ logs/
 __pycache__/
 *.pyc
 dataset_features_clients_jour.csv
+# Artefacts produits a l'execution par l'apprentissage (candidats + archives de rollback)
+candidate_models/
+model_archives/
 dist_utic*.sql
 .cache/
