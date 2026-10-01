@@ -2875,6 +2875,70 @@ async function resolveDepotOrigin(route, commercial) {
   }
 }
 
+// Capacite journaliere reelle d'un commercial pour le dashboard recouvrement : meme source
+// que le Plan de Recouvrement (visites validees si assez d'historique, sinon activite de
+// vente), par jour de semaine, sommee sur la periode. Sans commercial ou sans historique :
+// aucune limite (applied=false).
+async function resolveDashboardRecoveryCapacity({
+  commercialCode,
+  startDate,
+  endDate,
+  loadVisitProfiles = fetchCoverageValidatedVisitCapacityProfiles,
+  loadSalesProfiles = fetchCoverageCommercialCapacityProfiles
+} = {}) {
+  const code = String(commercialCode || '').trim()
+  if (!code || !startDate) {
+    return { applied: false, reason: 'no_commercial_selected', max_clients: null }
+  }
+
+  let visitProfiles = new Map()
+  let salesProfiles = new Map()
+  try {
+    visitProfiles = await loadVisitProfiles([code], startDate)
+  } catch (error) {
+    visitProfiles = new Map()
+  }
+  try {
+    salesProfiles = await loadSalesProfiles([code], startDate)
+  } catch (error) {
+    salesProfiles = new Map()
+  }
+
+  const { capacityMode } = resolveCoverageCapacityMode({ visitProfiles, salesProfiles })
+  const profiles = capacityMode === COVERAGE_CAPACITY_MODE_VALIDATED_VISIT ? visitProfiles : salesProfiles
+  const profile = profiles instanceof Map ? profiles.get(code) : null
+  if (!profile) {
+    return { applied: false, reason: 'no_capacity_history', max_clients: null, capacity_mode: capacityMode }
+  }
+
+  const days = []
+  const start = parseLocalDate(startDate)
+  const end = parseLocalDate(endDate || startDate)
+  for (let day = new Date(start); day <= end && days.length < 31; day = addLocalDays(day, 1)) {
+    const dayProfile = profile.byDayIndex?.get(day.getDay()) || null
+    const dayCapacity = Number(dayProfile?.client_capacity_limit || profile.overall?.client_capacity_limit || 0)
+    days.push({
+      date: formatLocalDate(day),
+      max_clients: dayCapacity > 0 ? dayCapacity : null,
+      source: dayProfile?.client_capacity_limit ? 'commercial_weekday' : 'commercial_overall'
+    })
+  }
+
+  const total = days.reduce((sum, day) => sum + (Number(day.max_clients) || 0), 0)
+  if (!(total > 0)) {
+    return { applied: false, reason: 'no_capacity_history', max_clients: null, capacity_mode: capacityMode }
+  }
+
+  return {
+    applied: true,
+    reason: 'commercial_historical_capacity',
+    max_clients: total,
+    capacity_mode: capacityMode,
+    confidence: String(profile.overall?.confidence || 'low'),
+    days
+  }
+}
+
 function splitClientObjective(sortedClients, maxClients, targetChiffre, { accrualField = 'chiffre_brut' } = {}) {
   const hasMaxClients = Number.isFinite(maxClients) && maxClients > 0
   const cappedClients = hasMaxClients ? sortedClients.slice(0, maxClients) : [...sortedClients]
@@ -3795,8 +3859,31 @@ function buildCoverageCapacityPrecheck(planningContext) {
   }
 }
 
-function decorateCoverageBlocks(blocks = [], planningContext) {
+// L'optimiseur Python ne renvoie qu'un sous-ensemble des champs recovery_* (ceux qu'il
+// utilise). Les champs d'affichage (montant prevu du jour, confiance, paiement habituel,
+// cadence...) sont repris du payload envoye, sinon le front retombe sur
+// recovery_expected_collection_amount avec une confiance par defaut "non estimable".
+// Seuls les champs ABSENTS de la reponse sont completes.
+function restoreCoverageRecoveryClientFields(clients = [], payloadClientById = new Map()) {
+  return clients.map(client => {
+    const payloadClient = payloadClientById.get(String(client?.client_id ?? '').trim())
+    if (!payloadClient) return client
+    const restored = { ...client }
+    Object.keys(payloadClient).forEach(key => {
+      if (key.startsWith('recovery_') && restored[key] === undefined) {
+        restored[key] = payloadClient[key]
+      }
+    })
+    return restored
+  })
+}
+
+function decorateCoverageBlocks(blocks = [], planningContext, payloadClients = []) {
   const requestedUserMaxVisits = Math.max(0, Number(planningContext?.requestedUserMaxVisits || 0))
+  const payloadClientById = new Map(
+    (Array.isArray(payloadClients) ? payloadClients : [])
+      .map(client => [String(client?.client_id ?? '').trim(), client])
+  )
 
   return (Array.isArray(blocks) ? blocks : []).map(block => {
     const clientsCount = Number(block?.clients_count || 0)
@@ -3814,6 +3901,9 @@ function decorateCoverageBlocks(blocks = [], planningContext) {
 
     return {
       ...block,
+      ...(Array.isArray(block?.clients)
+        ? { clients: restoreCoverageRecoveryClientFields(block.clients, payloadClientById) }
+        : {}),
       total_estimated_minutes: totalEstimatedMinutes,
       workday_limit_known: workdayLimitKnown,
       exceeds_workday: exceedsWorkday,
@@ -10397,7 +10487,7 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
   assertCoverageConstraintResult(optimizerPayload, optimizerResult)
 
   const baseResponsePayload = await runCoveragePerfStage(perfTracker, 'serialize_response', async () => {
-    const decoratedBlocks = decorateCoverageBlocks(optimizerResult?.blocks, planningContext)
+    const decoratedBlocks = decorateCoverageBlocks(optimizerResult?.blocks, planningContext, optimizerPayload?.clients)
     const decoratedSummary = decorateCoverageSummary(optimizerResult?.summary || {}, planningContext, decoratedBlocks)
     const optimizerDiagnostics = optimizerResult?.diagnostics && typeof optimizerResult.diagnostics === 'object'
       ? optimizerResult.diagnostics
@@ -11585,7 +11675,18 @@ app.get('/api/tournees/plan', async (req, res) => {
 
         // En recouvrement, le "seuil" saisi est un seuil d'ENCOURS (dette cumulee), pas un
         // objectif de collecte : on cumule donc encours_credit.
-        const recoverySelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre, { accrualField: 'encours_credit' })
+        // Sans "Nombre de clients" saisi, on plafonne a la capacite reelle du commercial
+        // (meme source que le Plan de Recouvrement) : les N plus urgents sont retenus, le
+        // reste est renvoye "a reporter" (suggestions_ajout).
+        const recoveryCapacity = topClients
+          ? { applied: false, reason: 'user_top_clients', max_clients: topClients }
+          : await resolveDashboardRecoveryCapacity({
+              commercialCode: commercial,
+              startDate: useRange ? date_debut : dateReference,
+              endDate: useRange ? date_fin : dateReference
+            })
+        const recoveryMaxClients = topClients || (recoveryCapacity.applied ? recoveryCapacity.max_clients : null)
+        const recoverySelection = splitClientObjective(tourneesFormattees, recoveryMaxClients, targetChiffre, { accrualField: 'encours_credit' })
         tourneesFormattees = recoverySelection.selected
         return envoyerReponse(res, tourneesFormattees, dateReference, 0, 0, 0, depotOrigin, {
           mode: modeTournee,
@@ -11593,6 +11694,11 @@ app.get('/api/tournees/plan', async (req, res) => {
           recovery_filter_mode: recoveryBuild.recoveryFilterMode,
           recovery_strict_count: recoveryBuild.strict_count,
           recovery_relaxed_count: recoveryBuild.relaxed_count,
+          recovery_eligible_count: recoveryBuild.rows.length,
+          recovery_capacity: {
+            ...recoveryCapacity,
+            deferred_count: recoverySelection.suggestions.length
+          },
           suggestions_ajout: recoverySelection.suggestions
         })
       } catch (errRecouvrement) {
@@ -12069,6 +12175,7 @@ module.exports = {
     computeStableObjectHash,
     computeCoverageFunctionalResultHash,
     decorateCoverageBlocks,
+    resolveDashboardRecoveryCapacity,
     decorateCoverageSummary,
     buildSalesV2ValidationSeeds,
     fetchCommercialOptions,

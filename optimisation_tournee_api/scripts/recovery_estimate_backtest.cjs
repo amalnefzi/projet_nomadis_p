@@ -177,6 +177,14 @@ async function main() {
       const sub = summarize(records.filter(r => r.confidence === conf))
       if (sub) process.stdout.write(`  ${conf.padEnd(13)} ${JSON.stringify(sub)}\n`)
     }
+    // L'estimation est un montant "SI le client paie" : on la juge aussi sur les seuls
+    // clients qui ont effectivement paye dans la fenetre.
+    const payers = summarize(records.filter(r => r.actual > 1))
+    if (payers) process.stdout.write(`PAYEURS  ${JSON.stringify(payers)}\n`)
+    for (const reason of [...new Set(records.map(r => r.reason))].sort()) {
+      const sub = summarize(records.filter(r => r.reason === reason && r.actual > 1))
+      if (sub) process.stdout.write(`  payeurs/${reason.padEnd(36)} ${JSON.stringify(sub)}\n`)
+    }
     if (h === maxH) csvRows.push(...records)
   }
 

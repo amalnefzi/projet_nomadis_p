@@ -6,6 +6,7 @@ const {
   buildRecoveryNonCancelledDocumentSqlCondition,
   buildRecoveryPlanRowsFromProfiles,
   buildValidRecoveryPaymentSqlCondition,
+  buildRecoveryPaymentMovementSqlCondition,
   classifyRecoveryProfilesForPeriod,
   computeSmartRecoveryScore,
   computeRecoveryMissedPaymentCycles,
@@ -191,7 +192,9 @@ test('invalid payments are excluded by the SQL filter and do not change payment 
 
   const paymentSql = capturedSql.find(sql => sql.includes('FROM paiements p'))
   assert.ok(paymentSql)
-  assert.match(paymentSql, /CAST\(COALESCE\(p\.montant, '0'\) AS DECIMAL\(15,3\)\) > 0/)
+  // Le solde lit aussi les remboursements (montant < 0) ; seuls les montants nuls sont ignores.
+  assert.match(paymentSql, /CAST\(COALESCE\(p\.montant, '0'\) AS DECIMAL\(15,3\)\) <> 0/)
+  assert.match(buildValidRecoveryPaymentSqlCondition('p'), /CAST\(COALESCE\(p\.montant, '0'\) AS DECIMAL\(15,3\)\) > 0/)
   assert.match(paymentSql, /p\.codeAnnulation IS NULL/)
   assert.doesNotMatch(buildValidRecoveryPaymentSqlCondition('p'), /impaye/)
   assert.doesNotMatch(buildValidRecoveryPaymentSqlCondition('p'), /recouvrement/)
@@ -514,6 +517,57 @@ test('allocateRecoveryPayments: les avoirs réduisent la dette (FIFO du plus anc
   assert.equal(invoices[1].remaining, 150)
 })
 
+test('avoir: la colonne annule contient la reference du BL retourne, l avoir reste valide', () => {
+  const condition = buildRecoveryNonCancelledDocumentSqlCondition('e.annule', 'e.type_norm')
+  assert.match(condition, /e\.type_norm = 'avoir' AND TRIM\(e\.annule\) <> '1'/)
+  assert.match(condition, /TRIM\(e\.annule\) = '0'/)
+  assert.match(buildRecoveryPaymentMovementSqlCondition('p'), /<> 0/)
+})
+
+test('allocateRecoveryPayments: les remboursements reduisent le pool (argent rendu au client)', () => {
+  const invoices = [
+    { doc_code: 'A', doc_date: '2026-01-01', original_amount: 200, remaining: 200, matched_echeance: null }
+  ]
+  const payments = [{ payment_code_bl: null, allocatable: 150, echeance: null }]
+  allocateRecoveryPayments({ invoices, payments, creditNotesTotal: 40, refundsTotal: 30 })
+  assert.equal(invoices[0].remaining, 40) // 200 - (150 + 40 - 30)
+})
+
+// Cas reel dist_utic1, client 07010 (KROUMA HENAYA) au 2026-09-30 : BL2 entierement
+// retourne (avoir dont annule = reference du BL) et la partie deja payee rendue par un
+// paiement negatif. Solde reel = 331.252 + 34.699 - 34.699 - (243.568 + 25.514 - 25.514).
+test('loadRecoveryProfiles: avoir + remboursement d un BL retourne (cas reel 07010)', async () => {
+  const capturedSql = []
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['7286'],
+    referenceDate: '2026-09-30',
+    clientRows: [{ client_id: '7286', nbr_client: '07010', plafond: 0, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '07010', doc_code: '6-BLV 14000098BA12', doc_type: 'bl', doc_date: '2025-02-14', net_a_payer: 331.252 },
+        { client_code: '07010', doc_code: '6-BLV 19002195BA12', doc_type: 'bl', doc_date: '2025-02-15', net_a_payer: 34.699 },
+        { client_code: '07010', doc_code: '6-DVMAG VL 19000005BA12', doc_type: 'avoir', doc_date: '2025-02-15', net_a_payer: -34.699 }
+      ],
+      paymentRows: [
+        { payment_id: '168697', client_code: '07010', payment_date: '2025-02-14', payment_montant: 243.568, payment_code_bl: '6-BLV 14000098' },
+        { payment_id: '168769', client_code: '07010', payment_date: '2025-02-15', payment_montant: 25.514, payment_code_bl: '6-BLV 19002195' },
+        { payment_id: '168771', client_code: '07010', payment_date: '2025-02-15', payment_montant: -25.514, payment_code_bl: '6-DVMAG VL 19000005' },
+        // Negatif sur un BL = contre-passation d'un paiement annule : ignore.
+        { payment_id: 'x-1', client_code: '07010', payment_date: '2025-02-16', payment_montant: -50, payment_code_bl: '6-BLV 14000098' }
+      ],
+      inspectSql: sql => capturedSql.push(sql)
+    })
+  })
+
+  const documentSql = capturedSql.find(sql => sql.includes('FROM entetecommercials e'))
+  assert.match(documentSql, /e\.type_norm = 'avoir' AND TRIM\(e\.annule\) <> '1'/)
+  assert.equal(profile.credit.total_balance, 87.7)
+  assert.equal(profile.credit.days_past_due, 586)
+  // Le remboursement n'est pas un paiement : l'historique ne compte que les encaissements.
+  assert.equal(profile.payment_behavior.payment_count, 2)
+  assert.equal(profile.payment_behavior.total_paid_history, 269.1)
+})
+
 test('loadRecoveryProfiles: paiement à crédit (montant vs credit) ne solde pas le BL', async () => {
   const [profile] = await loadRecoveryProfiles({
     clientIds: ['c-credit'],
@@ -687,7 +741,7 @@ test('loadRecoveryProfiles: dette 2896.2 echue + paiement habituel 150 => montan
   assert.equal(typeof profile.recovery.collection_priority_score, 'number')
 })
 
-test('loadRecoveryProfiles: preuve de paiement integral => montant prevu peut atteindre la dette', async () => {
+test('loadRecoveryProfiles: un gros versement passe ne fait plus sauter le montant prevu au solde complet', async () => {
   const [profile] = await loadRecoveryProfiles({
     clientIds: ['full'],
     referenceDate: '2026-08-31',
@@ -704,8 +758,36 @@ test('loadRecoveryProfiles: preuve de paiement integral => montant prevu peut at
     })
   })
   assert.equal(profile.recovery.expected_collection_confidence !== 'not_estimable', true)
-  assert.equal(profile.recovery.expected_collection_reason, 'historical_full_payment_evidence')
-  assert.equal(profile.recovery.expected_collection_today, profile.credit.due_credit_balance)
+  assert.notEqual(profile.recovery.expected_collection_reason, 'historical_full_payment_evidence')
+  // Paiement habituel 500 (+ rattrapage plafonne), jamais le solde complet (1500 - 1000 = 500 ici
+  // est le reste du : le montant reste borne par la dette).
+  assert.ok(profile.recovery.expected_collection_today <= profile.credit.due_credit_balance)
+})
+
+test('estimation: cas reel TORMSI - un versement exceptionnel ne vaut pas preuve de solde complet', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['1433'],
+    referenceDate: '2026-10-01',
+    clientRows: [{ client_id: '1433', nbr_client: '00160', plafond: 0, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '00160', doc_code: 'BL-OLD', doc_type: 'bl', doc_date: '2026-05-01', doc_net_a_payer: 30000 },
+        { client_code: '00160', doc_code: 'BL-NEW', doc_type: 'bl', doc_date: '2026-05-20', doc_net_a_payer: 3500 }
+      ],
+      paymentRows: [
+        // Versement exceptionnel du 26/05 puis paiements habituels de 100 a 500 DT.
+        { payment_id: 't1', client_code: '00160', payment_date: '2026-05-26', payment_montant: 27051.8 },
+        { payment_id: 't2', client_code: '00160', payment_date: '2026-08-18', payment_montant: 124 },
+        { payment_id: 't3', client_code: '00160', payment_date: '2026-08-24', payment_montant: 107 },
+        { payment_id: 't4', client_code: '00160', payment_date: '2026-09-14', payment_montant: 165.5 },
+        { payment_id: 't5', client_code: '00160', payment_date: '2026-09-20', payment_montant: 457.8 },
+        { payment_id: 't6', client_code: '00160', payment_date: '2026-09-28', payment_montant: 119.8 }
+      ]
+    })
+  })
+  assert.ok(profile.credit.due_credit_balance > 3000)
+  assert.ok(profile.recovery.expected_collection_today < 1000,
+    `attendu un montant proche du paiement habituel, recu ${profile.recovery.expected_collection_today}`)
 })
 
 test('loadRecoveryProfiles: grosse dette payee par tranches garde un partiel', async () => {
@@ -1073,4 +1155,25 @@ test('adjustment layer: a follow-up date is ignored once the client left recover
     declared_unreconciled_amount: 0, next_follow_up_date: '2026-12-01', active_in_recovery: false
   }]]))
   assert.equal(profiles[0].recovery.next_follow_up_hold_date, undefined)
+})
+
+test('allocateRecoveryPayments: code_bl cite le BL sans le suffixe ERP BA12 (imputation exacte)', () => {
+  const invoices = [
+    { doc_code: '6-BLV 1000BA12', doc_date: '2026-01-01', original_amount: 100, remaining: 100, matched_echeance: null },
+    { doc_code: '6-BLV 2000BA12', doc_date: '2026-02-01', original_amount: 100, remaining: 100, matched_echeance: null }
+  ]
+  // Le paiement vise le BL recent : le FIFO l'aurait impute a tort au plus ancien.
+  allocateRecoveryPayments({ invoices, payments: [{ payment_code_bl: '6-BLV 2000', allocatable: 100, echeance: null }] })
+  assert.equal(invoices[0].remaining, 100)
+  assert.equal(invoices[1].remaining, 0)
+})
+
+test('allocateRecoveryPayments: pas de rapprochement par simple prefixe', () => {
+  const invoices = [
+    { doc_code: '6-BLV 10001BA12', doc_date: '2026-01-01', original_amount: 100, remaining: 100, matched_echeance: null },
+    { doc_code: '6-BLV 1000BA12', doc_date: '2026-02-01', original_amount: 100, remaining: 100, matched_echeance: null }
+  ]
+  allocateRecoveryPayments({ invoices, payments: [{ payment_code_bl: '6-BLV 1000', allocatable: 100, echeance: null }] })
+  assert.equal(invoices[0].remaining, 100)
+  assert.equal(invoices[1].remaining, 0)
 })

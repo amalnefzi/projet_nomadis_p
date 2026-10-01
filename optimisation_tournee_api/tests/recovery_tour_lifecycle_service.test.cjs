@@ -384,3 +384,80 @@ test('loadRecoveryOutcomeAdjustments sums only unreconciled declared payments', 
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0)
 })
+
+test('loadRecoveryOutcomeAdjustments: reconciliation partielle - seule la part non saisie en compta reste soustraite', async () => {
+  const store = createStore()
+  const code = await seedTour(store, { clients: STOPS })
+  await recordRecoveryVisitOutcome(store.queryExecutor, {
+    tourneeCode: code, clientCode: 'A1', commercialCode: 'C09', outcome: 'PAID_PARTIALLY', amount_collected: 150, visit_date_actual: '2026-09-09'
+  })
+
+  // Un paiement anterieur a la visite ne couvre rien.
+  store.payments.push({ client_code: 'A1', date: '2026-09-01', montant: 500 })
+  // La compta ne saisit que 100 sur les 150 declares : il reste 50 a soustraire, pas 150.
+  store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 100 })
+  let adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
+    clientCodes: ['A1'], referenceDate: '2026-09-12'
+  })
+  assert.equal(adjustments.get('A1').declared_unreconciled_amount, 50)
+  assert.equal(adjustments.get('A1').declared_covered_by_accounting_amount, 100)
+  assert.equal([...store.outcomes.values()].find(row => row.client_code === 'A1').reconciled_at, null)
+
+  // Le reste arrive : la ligne est reconciliee.
+  store.payments.push({ client_code: 'A1', date: '2026-09-11', montant: 50 })
+  adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
+    clientCodes: ['A1'], referenceDate: '2026-09-12'
+  })
+  assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0)
+  assert.notEqual([...store.outcomes.values()].find(row => row.client_code === 'A1').reconciled_at, null)
+})
+
+test('loadRecoveryOutcomeAdjustments: un meme paiement compta ne couvre pas deux visites', async () => {
+  const store = createStore()
+  const codeA = await seedTour(store, { clients: STOPS })
+  await recordRecoveryVisitOutcome(store.queryExecutor, {
+    tourneeCode: codeA, clientCode: 'A1', commercialCode: 'C09', outcome: 'PAID_PARTIALLY', amount_collected: 100, visit_date_actual: '2026-09-09'
+  })
+  // Deuxieme visite (autre tournee) declaree le lendemain.
+  const codeB = await seedTour(store, { clients: STOPS, code: 'recouvrement-C09-2026-09-10' })
+  await recordRecoveryVisitOutcome(store.queryExecutor, {
+    tourneeCode: codeB, clientCode: 'A1', commercialCode: 'C09', outcome: 'PAID_PARTIALLY', amount_collected: 80, visit_date_actual: '2026-09-10'
+  })
+
+  // Un seul paiement de 100 saisi le 10/09 : il couvre la 1re visite, pas la 2e.
+  store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 100 })
+  const adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
+    clientCodes: ['A1'], referenceDate: '2026-09-12'
+  })
+  assert.equal(adjustments.get('A1').declared_unreconciled_amount, 80)
+})
+
+test('loadRecoveryOutcomeAdjustments: dates renvoyees par mysql2 en objets Date (cas reel)', async () => {
+  const updates = []
+  const queryExecutor = async (sql, params = []) => {
+    const s = String(sql).replace(/\s+/g, ' ').trim()
+    if (s.includes('FROM recovery_visit_outcome')) {
+      return [{
+        id: 7, tournee_code: 'recouvrement-20261001-36', client_code: 'Z1', outcome: 'PAID_FULLY',
+        amount_paid: '549.000', remaining_balance: '92.790', next_follow_up_date: null,
+        active_in_recovery: 1, return_reason: 'solde_partiel_restant',
+        // DATETIME / DATE : objets Date en heure locale, comme mysql2.
+        visit_date_actual: new Date(2026, 9, 1, 13, 56, 24),
+        reconciled_at: null, updated_at: new Date(2026, 9, 1, 13, 56, 24)
+      }]
+    }
+    if (s.includes('FROM paiements p')) {
+      return [{ client_code: 'Z1', pay_date: new Date(2026, 9, 2), day_total: '549.000' }]
+    }
+    if (s.startsWith('UPDATE recovery_visit_outcome SET reconciled_at')) {
+      updates.push(params)
+      return { affectedRows: params.length }
+    }
+    throw new Error(`Unexpected SQL: ${s.slice(0, 80)}`)
+  }
+
+  const adjustments = await loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes: ['Z1'], referenceDate: '2026-10-02' })
+  assert.equal(adjustments.get('Z1').last_visit_date, '2026-10-01')
+  assert.equal(adjustments.get('Z1').declared_unreconciled_amount, 0)
+  assert.deepEqual(updates, [[7]])
+})

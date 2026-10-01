@@ -1363,6 +1363,47 @@ function App() {
               </div>
             )}
 
+            {isRecouvrementMode && donneesTournee?.recovery_capacity?.applied && (
+              <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
+                <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>A reporter</h3>
+                <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: '#667085', fontWeight: '600' }}>
+                  Capacite du commercial : {donneesTournee.recovery_capacity.max_clients} client(s)
+                  {' '}(moyenne historique de ses visites). Les {tournees.length} plus urgents sont retenus
+                  {suggestionRows.length > 0 ? `, ${suggestionRows.length} client(s) eligible(s) a reporter.` : '.'}
+                </p>
+
+                {suggestionRows.length > 0 && (
+                  <div style={{ maxHeight: '280px', overflowY: 'auto', paddingRight: '4px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                    {suggestionRows.map((row, idx) => (
+                      <div
+                        key={`${getClientSelectionKey(row)}-${idx}`}
+                        style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', border: '1px solid #e4e7ec', backgroundColor: '#fcfcfd' }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontWeight: '800', color: '#1d2939', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${row.nom} (${row.nbr_client})`}>
+                            {row.nom} ({row.nbr_client})
+                          </div>
+                          <div style={{ marginTop: '4px', fontSize: '12px', color: '#667085' }}>
+                            Encours : {Number(row.encours_credit || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })} TND
+                          </div>
+                          <div style={{ marginTop: '2px', fontSize: '11px', color: '#98a2b3', fontWeight: '700' }}>
+                            Score IA: {Number(row.score_ia || 0).toFixed(1)} / 100
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleAddSuggestedClient(row)}
+                          style={{ padding: '8px 12px', border: 'none', borderRadius: '8px', backgroundColor: '#198754', color: 'white', fontWeight: '800', cursor: 'pointer', whiteSpace: 'nowrap' }}
+                        >
+                          Ajouter
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             <div style={{ backgroundColor: '#1a2b4c', color: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.1)' }}>
               <h3 style={{ marginTop: 0, color: '#0d6efd', borderBottom: '1px solid #334466', paddingBottom: '10px' }}>
                 {isRecouvrementMode ? 'Recouvrement a traiter' : 'Prediction Chargement IA'}

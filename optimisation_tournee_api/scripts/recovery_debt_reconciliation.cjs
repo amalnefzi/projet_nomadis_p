@@ -9,7 +9,7 @@
 // independante.
 //
 // Trois references possibles (--reference=) :
-//   naive  (defaut) : SUM(BL+BLF net_a_payer) - SUM(paiements encaisses) - SUM(avoir),
+//   naive  (defaut) : SUM(BL+BLF net_a_payer) - SUM(paiements encaisses - remboursements) - SUM(avoir),
 //                     recalcul simple SANS imputation FIFO ni echeances. Detecte les
 //                     bugs de filtre de documents, de signe, de type, d'agregation.
 //   erp             : clients.encours_actuelement (souvent NON maintenu / a 0 : ne
@@ -137,7 +137,11 @@ async function buildNaiveReferenceByClientId(clientRows, referenceDate) {
      FROM entetecommercials e
      WHERE e.deleted_at IS NULL
        AND LOWER(TRIM(COALESCE(e.type,''))) IN ('bl','blf','avoir')
-       AND (e.annule IS NULL OR TRIM(e.annule) = '' OR TRIM(e.annule) = '0')
+       AND (
+         e.annule IS NULL OR TRIM(e.annule) = '' OR TRIM(e.annule) = '0'
+         -- sur un avoir, annule = reference du BL retourne (pas un drapeau)
+         OR (LOWER(TRIM(COALESCE(e.type,''))) = 'avoir' AND TRIM(e.annule) <> '1')
+       )
        AND DATE(e.date) <= ?
        AND TRIM(e.client_code) IN (${placeholders})
      GROUP BY TRIM(e.client_code), LOWER(TRIM(COALESCE(e.type,'')))`,
@@ -146,11 +150,24 @@ async function buildNaiveReferenceByClientId(clientRows, referenceDate) {
 
   const payRows = await queryAsync(
     `SELECT TRIM(p.client_code) AS client_code,
-            CAST(COALESCE(SUM(CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3)) - CAST(COALESCE(p.credit,'0') AS DECIMAL(15,3))),0) AS DECIMAL(15,3)) AS collected
+            -- encaissements (montant - credit) moins remboursements : negatif rattache a un
+            -- avoir du client. Un negatif sur un BL contre-passe un paiement deja annule.
+            CAST(COALESCE(SUM(CASE
+              WHEN CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3)) > 0
+                THEN GREATEST(0, CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3)) - CAST(COALESCE(p.credit,'0') AS DECIMAL(15,3)))
+              WHEN TRIM(COALESCE(p.code_bl,'')) <> '' AND EXISTS (
+                SELECT 1 FROM entetecommercials av
+                WHERE av.deleted_at IS NULL
+                  AND TRIM(av.client_code) = TRIM(p.client_code)
+                  AND LOWER(TRIM(COALESCE(av.type,''))) = 'avoir'
+                  AND av.code LIKE CONCAT(TRIM(p.code_bl), '%')
+              ) THEN CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3))
+              ELSE 0
+            END),0) AS DECIMAL(15,3)) AS collected
      FROM paiements p
      WHERE p.deleted_at IS NULL
        AND p.date IS NOT NULL
-       AND CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3)) > 0
+       AND CAST(COALESCE(p.montant,'0') AS DECIMAL(15,3)) <> 0
        AND (p.codeAnnulation IS NULL OR TRIM(p.codeAnnulation) = '')
        AND DATE(p.date) <= ?
        AND TRIM(p.client_code) IN (${placeholders})
@@ -168,7 +185,7 @@ async function buildNaiveReferenceByClientId(clientRows, referenceDate) {
   }
   for (const row of (payRows || [])) {
     const entry = byCode.get(String(row.client_code).trim())
-    if (entry) entry.paid += Math.max(0, Number(row.collected) || 0)
+    if (entry) entry.paid += Number(row.collected) || 0
   }
 
   const byClientId = new Map()

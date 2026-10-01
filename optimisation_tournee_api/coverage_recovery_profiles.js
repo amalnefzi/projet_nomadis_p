@@ -5,6 +5,8 @@ const RECOVERY_CREDIT_NOTE_DOC_TYPE = 'avoir'
 const RECOVERY_CREDIT_SOURCE = 'entetecommercials.net_a_payer_minus_paiements'
 const RECOVERY_PAYMENT_SOURCE = 'paiements.client_code_exact'
 const RECOVERY_DEFAULT_GRACE_DAYS = 7
+// Suffixe ajoute par l'ERP aux codes documents, absent de paiements.code_bl.
+const RECOVERY_ERP_DOC_CODE_SUFFIX = 'BA12'
 const RECOVERY_MIN_DEBT_DAYS = 2
 const RECOVERY_MIN_SALE_GAP_DAYS = 2
 const RECOVERY_MIN_PAYMENT_GAP_DAYS = 3
@@ -124,11 +126,24 @@ function firstDefinedSqlDate(...values) {
 }
 
 // Impute une file de paiements sur une liste de BL triés par date (du plus ancien au plus
-// récent). Imputation exacte d'abord via code_bl, puis FIFO pour le reliquat + les avoirs.
-function allocateRecoveryPayments({ invoices = [], payments = [], creditNotesTotal = 0 }) {
-  const invoicesByCode = new Map(
-    invoices.filter(invoice => invoice.doc_code).map(invoice => [String(invoice.doc_code), invoice])
-  )
+// récent). Imputation exacte d'abord via code_bl, puis FIFO pour le reliquat + les avoirs,
+// diminue des remboursements (argent rendu au client, qui ne reduit plus sa dette).
+function allocateRecoveryPayments({ invoices = [], payments = [], creditNotesTotal = 0, refundsTotal = 0 }) {
+  // L'ERP suffixe le code du document par 'BA12' alors que paiements.code_bl le cite sans
+  // (ex. BL '6-BLV 14000098BA12' <- code_bl '6-BLV 14000098') : 12 833 paiements sur 13 195
+  // dans dist_utic1, contre 277 egalites exactes. On indexe donc aussi le code sans ce
+  // suffixe ; l'egalite exacte reste prioritaire.
+  const invoicesByCode = new Map()
+  invoices.filter(invoice => invoice.doc_code).forEach(invoice => {
+    invoicesByCode.set(String(invoice.doc_code), invoice)
+  })
+  invoices.filter(invoice => invoice.doc_code).forEach(invoice => {
+    const code = String(invoice.doc_code)
+    if (code.endsWith(RECOVERY_ERP_DOC_CODE_SUFFIX)) {
+      const baseCode = code.slice(0, -RECOVERY_ERP_DOC_CODE_SUFFIX.length)
+      if (baseCode && !invoicesByCode.has(baseCode)) invoicesByCode.set(baseCode, invoice)
+    }
+  })
 
   payments.forEach(payment => {
     if (!(payment.allocatable > 0) || !payment.payment_code_bl) return
@@ -142,10 +157,11 @@ function allocateRecoveryPayments({ invoices = [], payments = [], creditNotesTot
     }
   })
 
-  let fifoPool = roundMoney(
+  let fifoPool = Math.max(0, roundMoney(
     payments.reduce((sum, payment) => sum + Math.max(0, payment.allocatable), 0) +
-    Math.max(0, Number(creditNotesTotal) || 0)
-  )
+    Math.max(0, Number(creditNotesTotal) || 0) -
+    Math.max(0, Number(refundsTotal) || 0)
+  ))
   for (const invoice of invoices) {
     if (fifoPool <= 0) break
     const applied = Math.min(invoice.remaining, fifoPool)
@@ -242,17 +258,36 @@ function normalizeExactClientCode(value) {
   return normalized || null
 }
 
-function buildRecoveryNonCancelledDocumentSqlCondition(columnName = 'e.annule') {
-  return `(${columnName} IS NULL OR TRIM(${columnName}) = '' OR TRIM(${columnName}) = '0')`
+// Sur un BL/BLF, `annule` est un drapeau ('1' = annule). Sur un AVOIR, la meme colonne
+// contient la reference du BL retourne (ex. '6-BLMAG VL 19002195') : l'avoir reste valide.
+// Sans `typeColumnName`, seul le drapeau est lu (comportement historique).
+function buildRecoveryNonCancelledDocumentSqlCondition(columnName = 'e.annule', typeColumnName = null) {
+  const flagCondition = `${columnName} IS NULL OR TRIM(${columnName}) = '' OR TRIM(${columnName}) = '0'`
+  if (!typeColumnName) return `(${flagCondition})`
+  return `(${flagCondition} OR (${typeColumnName} = '${RECOVERY_CREDIT_NOTE_DOC_TYPE}' AND TRIM(${columnName}) <> '1'))`
 }
 
-function buildValidRecoveryPaymentSqlCondition(alias = 'p') {
+function buildRecoveryPaymentBaseSqlConditions(alias) {
   return [
     `${alias}.deleted_at IS NULL`,
     `${alias}.date IS NOT NULL`,
-    `CAST(COALESCE(${alias}.montant, '0') AS DECIMAL(15,3)) > 0`,
     `(${alias}.codeAnnulation IS NULL OR TRIM(${alias}.codeAnnulation) = '')`
-  ].join(' AND ')
+  ]
+}
+
+// Encaissements reels uniquement (montant > 0).
+function buildValidRecoveryPaymentSqlCondition(alias = 'p') {
+  const [deleted, dated, notCancelled] = buildRecoveryPaymentBaseSqlConditions(alias)
+  return [deleted, dated, `CAST(COALESCE(${alias}.montant, '0') AS DECIMAL(15,3)) > 0`, notCancelled].join(' AND ')
+}
+
+// Mouvements de paiement pour le calcul du solde : encaissements (montant > 0) ET
+// negatifs (montant < 0). L'ERP ecrit un paiement negatif sur l'avoir quand la partie
+// deja payee d'un BL retourne est rendue au client : l'ignorer sous-estime la dette.
+// Seuls les negatifs rattaches a un avoir sont retenus (cf. loadRecoveryProfiles).
+function buildRecoveryPaymentMovementSqlCondition(alias = 'p') {
+  const [deleted, dated, notCancelled] = buildRecoveryPaymentBaseSqlConditions(alias)
+  return [deleted, dated, `CAST(COALESCE(${alias}.montant, '0') AS DECIMAL(15,3)) <> 0`, notCancelled].join(' AND ')
 }
 
 function buildSqlPlaceholders(values = []) {
@@ -359,7 +394,6 @@ function estimateExpectedCollectionToday({
   dueBalance,
   usualPaymentAmount,
   averagePaymentAmount,
-  maxPaymentAmount,
   paymentCount = 0,
   totalPaid30d = 0,
   paymentCadenceDays = null,
@@ -370,7 +404,6 @@ function estimateExpectedCollectionToday({
     ? Number(usualPaymentAmount)
     : (Number(averagePaymentAmount) > 0 ? Number(averagePaymentAmount) : 0)
   const payments = Math.max(0, Math.round(Number(paymentCount) || 0))
-  const maxPaid = Math.max(0, Number(maxPaymentAmount) || 0)
 
   // Historique insuffisant : au moins 2 jours de paiement distincts, ou 1 paiement recent
   // (30 j) avec un montant habituel connu.
@@ -389,12 +422,9 @@ function estimateExpectedCollectionToday({
   const clampedMissed = clamp(Number(missedPaymentCycles) || 0, 0, 3)
   let estimate = usual * (1 + (0.35 * Math.min(clampedMissed, 2)))
 
-  // Solde total en un seul versement : autorise SEULEMENT si le client a deja paye au
-  // moins autant en une seule fois (preuve historique reelle).
-  const hasFullPaymentEvidence = maxPaid > 0 && maxPaid >= due * 0.95
-  if (hasFullPaymentEvidence) {
-    estimate = Math.max(estimate, due)
-  }
+  // Pas de saut au solde complet sur la base d'UN gros versement passe : au backtest
+  // (dist_utic1, T0 2026-06-30 / 2026-08-31) cette regle sur-estimait x3.7 a x5.4 parmi les
+  // clients qui ont reellement paye, contre x1.0 a x1.6 pour le paiement habituel.
 
   // Plafond dur : jamais plus que le montant du.
   estimate = clamp(estimate, 0, due)
@@ -409,9 +439,7 @@ function estimateExpectedCollectionToday({
     confidence = 'medium'
     reason = 'recent_payment_pattern'
   }
-  if (hasFullPaymentEvidence && estimate >= due) {
-    reason = 'historical_full_payment_evidence'
-  } else if (clampedMissed >= 1) {
+  if (clampedMissed >= 1) {
     reason = 'usual_payment_amount_with_catch_up'
   }
 
@@ -912,7 +940,7 @@ async function loadRecoveryProfiles({
   }
 
   const codePlaceholders = buildSqlPlaceholders(exactClientCodes)
-  const nonCancelledDocumentCondition = buildRecoveryNonCancelledDocumentSqlCondition('e.annule')
+  const nonCancelledDocumentCondition = buildRecoveryNonCancelledDocumentSqlCondition('e.annule', 'e.type_norm')
 
   const docTypePlaceholders = [...RECOVERY_CREDIT_DOC_TYPES, RECOVERY_CREDIT_NOTE_DOC_TYPE]
     .map(() => '?')
@@ -969,7 +997,7 @@ async function loadRecoveryProfiles({
         p.recouvrement,
         p.impaye
       FROM paiements p
-      WHERE ${buildValidRecoveryPaymentSqlCondition('p')}
+      WHERE ${buildRecoveryPaymentMovementSqlCondition('p')}
         AND p.date <= ?
         AND p.client_code_trimmed IN (${codePlaceholders})
     `, [referenceDate, ...exactClientCodes], connection)
@@ -1038,6 +1066,7 @@ async function loadRecoveryProfiles({
         payment_montant: safeMontant,
         payment_credit: creditPart,
         payment_collected: Math.max(0, roundMoney(safeMontant - creditPart)),
+        payment_refunded: safeMontant < 0 ? roundMoney(-safeMontant) : 0,
         payment_code_bl: row.payment_code_bl ? String(row.payment_code_bl).trim() : null,
         echeance: firstDefinedSqlDate(row.echeance_credit, row.echeance_traite, row.echeance_cheque),
         codeAnnulation: row.codeAnnulation,
@@ -1083,7 +1112,18 @@ async function loadRecoveryProfiles({
       .map(payment => ({ ...payment, allocatable: Math.max(0, Number(payment.payment_collected) || 0) }))
       .sort((left, right) => String(left.payment_date).localeCompare(String(right.payment_date)))
 
-    allocateRecoveryPayments({ invoices, payments: rawPayments, creditNotesTotal })
+    // Remboursement = paiement negatif rattache a un AVOIR du client (code_bl = code de
+    // l'avoir, parfois sans le suffixe 'BA12'). Un negatif sur un BL est la contre-passation
+    // d'un paiement deja annule (codeAnnulation) : le compter doublerait l'annulation.
+    const creditNoteCodes = rawDocs
+      .filter(doc => doc.doc_type === RECOVERY_CREDIT_NOTE_DOC_TYPE && doc.doc_code)
+      .map(doc => String(doc.doc_code))
+    const refundsTotal = rawPayments
+      .filter(payment => payment.payment_refunded > 0 && payment.payment_code_bl &&
+        creditNoteCodes.some(code => code.startsWith(String(payment.payment_code_bl))))
+      .reduce((sum, payment) => sum + payment.payment_refunded, 0)
+
+    allocateRecoveryPayments({ invoices, payments: rawPayments, creditNotesTotal, refundsTotal })
 
     const outstanding = invoices.filter(invoice => invoice.remaining > 0.009)
 
@@ -1328,7 +1368,6 @@ async function loadRecoveryProfiles({
         dueBalance,
         usualPaymentAmount: Number(profile.payment_behavior.usual_payment_amount || 0),
         averagePaymentAmount: Number(profile.payment_behavior.average_payment_amount || 0),
-        maxPaymentAmount: Number(profile.payment_behavior.maximum_payment_amount || 0),
         paymentCount: Number(profile.payment_behavior.payment_count || 0),
         totalPaid30d: Number(profile.legacy.total_paid_30d || 0),
         paymentCadenceDays: profile.payment_behavior.payment_cadence_days,
@@ -1581,6 +1620,7 @@ module.exports = {
   applyRecoveryOutcomeAdjustmentsToProfiles,
   buildRecoveryNonCancelledDocumentSqlCondition,
   buildValidRecoveryPaymentSqlCondition,
+  buildRecoveryPaymentMovementSqlCondition,
   classifyRecoveryProfilesForPeriod,
   buildRecoveryPlanRowsFromProfiles,
   computeSmartRecoveryScore,

@@ -1383,3 +1383,80 @@ test('recovery_coverage response carries plan_integrity with recomputed collecti
   assert.equal(result.payload.plan_validatable, true)
   assert.equal(result.payload.result_status, 'OK')
 })
+
+test('decorateCoverageBlocks restores recovery display fields that the python optimizer drops', () => {
+  // Reponse Python : seulement le sous-ensemble recovery_* utilise par l'optimiseur.
+  const blocks = [{
+    clients_count: 1,
+    clients: [{
+      client_id: '7286',
+      recovery_total_balance: 87.7,
+      recovery_expected_collection_amount: 87.7,
+      recovery_payment_behavior_score: 0.8,
+      recovery_priority_score: 60.6
+    }]
+  }]
+  const payloadClients = [{
+    client_id: '7286',
+    recovery_total_balance: 87.69,
+    recovery_expected_collection_amount: 87.69,
+    recovery_expected_collection_today: 87.7,
+    recovery_expected_collection_confidence: 'medium',
+    recovery_expected_collection_reason: 'stable_cadence_and_amount',
+    recovery_usual_payment_amount: 134.5,
+    recovery_payment_cadence_available: true,
+    recovery_remaining_balance_after_expected_payment: 0,
+    predicted_load_units: 1
+  }]
+
+  const [block] = __testables.decorateCoverageBlocks(blocks, {}, payloadClients)
+  const [client] = block.clients
+  assert.equal(client.recovery_expected_collection_today, 87.7)
+  assert.equal(client.recovery_expected_collection_confidence, 'medium')
+  assert.equal(client.recovery_usual_payment_amount, 134.5)
+  assert.equal(client.recovery_payment_cadence_available, true)
+  assert.equal(client.recovery_remaining_balance_after_expected_payment, 0)
+  // Les valeurs renvoyees par Python ne sont jamais ecrasees ; hors recovery_* rien n'est copie.
+  assert.equal(client.recovery_total_balance, 87.7)
+  assert.equal(client.predicted_load_units, undefined)
+  // Sans payload, les blocks restent intacts.
+  assert.equal(__testables.decorateCoverageBlocks(blocks, {})[0].clients[0].recovery_usual_payment_amount, undefined)
+})
+
+test('dashboard recouvrement: capacite par defaut = capacite historique du commercial par jour de semaine', async () => {
+  const salesProfiles = new Map([[
+    '1',
+    {
+      overall: { count: 40, client_capacity_limit: 12, confidence: 'medium' },
+      // 2026-10-01 est un jeudi (4), 2026-10-02 un vendredi (5) sans profil -> repli overall.
+      byDayIndex: new Map([[4, { client_capacity_limit: 9 }]])
+    }
+  ]])
+  const loaders = {
+    loadVisitProfiles: async () => new Map(),
+    loadSalesProfiles: async () => salesProfiles
+  }
+
+  const oneDay = await __testables.resolveDashboardRecoveryCapacity({
+    commercialCode: '1', startDate: '2026-10-01', endDate: '2026-10-01', ...loaders
+  })
+  assert.equal(oneDay.applied, true)
+  assert.equal(oneDay.max_clients, 9)
+  assert.equal(oneDay.days[0].source, 'commercial_weekday')
+
+  const twoDays = await __testables.resolveDashboardRecoveryCapacity({
+    commercialCode: '1', startDate: '2026-10-01', endDate: '2026-10-02', ...loaders
+  })
+  assert.equal(twoDays.max_clients, 9 + 12)
+  assert.equal(twoDays.days[1].source, 'commercial_overall')
+
+  const noCommercial = await __testables.resolveDashboardRecoveryCapacity({ startDate: '2026-10-01', ...loaders })
+  assert.equal(noCommercial.applied, false)
+  assert.equal(noCommercial.reason, 'no_commercial_selected')
+
+  const noHistory = await __testables.resolveDashboardRecoveryCapacity({
+    commercialCode: '9', startDate: '2026-10-01', loadVisitProfiles: async () => new Map(), loadSalesProfiles: async () => new Map()
+  })
+  assert.equal(noHistory.applied, false)
+  assert.equal(noHistory.max_clients, null)
+})

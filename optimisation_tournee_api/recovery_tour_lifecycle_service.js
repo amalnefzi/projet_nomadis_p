@@ -90,6 +90,21 @@ function formatDateTime(date) {
     `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`
 }
 
+// mysql2 renvoie les DATETIME en objets Date (heure locale du serveur) : String(date)
+// donnerait "Thu Oct 01 2026 ...", illisible par normalizeSqlDate (la reconciliation ne
+// trouvait alors jamais la date de visite). On reconstitue la valeur stockee
+// (YYYY-MM-DD HH:MM:SS) avec les getters locaux, comme mysql2 l'a interpretee.
+function toDateTimeTextOrNull(value) {
+  if (value === null || value === undefined) return null
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null
+    const pad = num => String(num).padStart(2, '0')
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ` +
+      `${pad(value.getHours())}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`
+  }
+  return String(value)
+}
+
 function dateOnlyFromDateTime(value) {
   const normalized = normalizeSqlDate(String(value || '').slice(0, 10))
   return normalized || formatSqlDate(new Date())
@@ -365,10 +380,10 @@ function mapOutcomeRow(row = {}) {
     return_reason: normalizeText(row.return_reason),
     removed_from_tour: Boolean(Number(row.removed_from_tour || 0)),
     note: normalizeText(row.note),
-    visit_date_actual: row.visit_date_actual == null ? null : String(row.visit_date_actual),
+    visit_date_actual: toDateTimeTextOrNull(row.visit_date_actual),
     recorded_by_commercial: normalizeText(row.recorded_by_commercial),
-    reconciled_at: row.reconciled_at == null ? null : String(row.reconciled_at),
-    updated_at: row.updated_at == null ? null : String(row.updated_at)
+    reconciled_at: toDateTimeTextOrNull(row.reconciled_at),
+    updated_at: toDateTimeTextOrNull(row.updated_at)
   }
 }
 
@@ -701,8 +716,9 @@ async function recordRecoveryVisitOutcome(queryExecutor, {
 // Pour chaque client, renvoie la somme des encaissements DECLARES en visite qui ne sont pas
 // encore reconcilies dans `paiements`, plus le dernier resultat / la prochaine relance /
 // la raison de retour pour l'audit et l'affichage.
-// Effet de bord opportuniste : marque `reconciled_at` quand la comptabilite a saisi le vrai
-// paiement (somme des `paiements` valides depuis la visite >= montant declare).
+// Reconciliation partielle : seule la part du montant declare pas encore couverte par les
+// `paiements` saisis depuis la visite reste soustraite. Effet de bord opportuniste :
+// `reconciled_at` est rempli quand la compta couvre tout le montant declare.
 async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [], referenceDate = null } = {}) {
   const normalizedCodes = [...new Set(
     (Array.isArray(clientCodes) ? clientCodes : []).map(normalizeText).filter(Boolean)
@@ -729,22 +745,28 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
     id: Array.isArray(rows) ? rows[index]?.id : null
   }))
 
-  // Reconciliation opportuniste : un paiement valide saisi depuis la visite couvre le
-  // montant declare -> on arrete de soustraire. Calcul BATCH : une seule requete `paiements`
-  // (somme par client + jour) au lieu d'une requete par ligne, puis un seul UPDATE.
-  const reconcileCandidates = outcomeRows
+  // Reconciliation PARTIELLE : les paiements valides saisis en compta depuis la visite
+  // (date >= date de visite, <= date de reference) couvrent le montant declare. Seule la part
+  // NON couverte reste soustraite du solde vivant ; la ligne est marquee `reconciled_at` quand
+  // tout est couvert. Les paiements sont consommes par client, visite la plus ancienne d'abord
+  // (lignes deja reconciliees comprises), pour qu'un meme paiement ne couvre pas deux visites.
+  const declaredItems = outcomeRows
     .map(row => ({
       row,
       sinceDate: normalizeSqlDate(String(row.visit_date_actual || '').slice(0, 10)),
       declared: Number(row.amount_paid) || 0
     }))
-    .filter(item => !item.row.reconciled_at && item.declared > 0 && item.sinceDate)
+    .filter(item => item.declared > 0 && item.sinceDate)
+  const pendingItems = declaredItems.filter(item => !item.row.reconciled_at)
+  // Map<row, montant declare encore non couvert par la compta>
+  const outstandingByRow = new Map(pendingItems.map(item => [item.row, item.declared]))
 
-  if (reconcileCandidates.length > 0) {
-    const candidateCodes = [...new Set(reconcileCandidates.map(item => item.row.client_code))]
-    const minSince = reconcileCandidates.reduce(
+  if (pendingItems.length > 0) {
+    const candidateCodes = [...new Set(pendingItems.map(item => item.row.client_code))]
+    const candidateItems = declaredItems.filter(item => candidateCodes.includes(item.row.client_code))
+    const minSince = candidateItems.reduce(
       (min, item) => (item.sinceDate < min ? item.sinceDate : min),
-      reconcileCandidates[0].sinceDate
+      candidateItems[0].sinceDate
     )
     // Map<client_code, Array<{ date, total }>>
     const paymentsByClient = new Map()
@@ -766,24 +788,43 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
         if (!code) return
         if (!paymentsByClient.has(code)) paymentsByClient.set(code, [])
         paymentsByClient.get(code).push({
-          date: normalizeSqlDate(String(dayRow.pay_date || '').slice(0, 10)),
-          total: Number(dayRow.day_total) || 0
+          // DATE() revient en objet Date : normalizeSqlDate le lit directement.
+          date: normalizeSqlDate(dayRow.pay_date),
+          remaining: Number(dayRow.day_total) || 0
         })
       })
     } catch (error) {
-      // Table absente / requete impossible : on ne reconcilie rien (comportement inchange).
+      // Table absente / requete impossible : rien n'est couvert (comportement inchange).
     }
 
     const reconciledIds = []
-    for (const { row, sinceDate, declared } of reconcileCandidates) {
-      const days = paymentsByClient.get(row.client_code) || []
-      const paidSince = days.reduce(
-        (sum, entry) => ((entry.date && entry.date >= sinceDate && entry.date <= reference) ? sum + entry.total : sum),
-        0
-      )
-      if (paidSince + RECONCILIATION_TOLERANCE_TND >= declared) {
-        row.reconciled_at = formatDateTime(new Date())
-        if (row.id != null) reconciledIds.push(row.id)
+    for (const code of candidateCodes) {
+      const days = (paymentsByClient.get(code) || [])
+        .filter(entry => entry.date && entry.date <= reference)
+        .sort((left, right) => String(left.date).localeCompare(String(right.date)))
+      const items = candidateItems
+        .filter(item => item.row.client_code === code)
+        .sort((left, right) =>
+          String(left.sinceDate).localeCompare(String(right.sinceDate)) ||
+          (Number(left.row.id) || 0) - (Number(right.row.id) || 0)
+        )
+      for (const item of items) {
+        let uncovered = item.declared
+        for (const day of days) {
+          if (uncovered <= 0) break
+          if (day.date < item.sinceDate || day.remaining <= 0) continue
+          const used = Math.min(day.remaining, uncovered)
+          day.remaining = round3(day.remaining - used)
+          uncovered = round3(uncovered - used)
+        }
+        if (item.row.reconciled_at) continue
+        if (uncovered <= RECONCILIATION_TOLERANCE_TND) {
+          item.row.reconciled_at = formatDateTime(new Date())
+          outstandingByRow.delete(item.row)
+          if (item.row.id != null) reconciledIds.push(item.row.id)
+        } else {
+          outstandingByRow.set(item.row, uncovered)
+        }
       }
     }
 
@@ -805,6 +846,7 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
     const key = row.client_code
     const current = byClient.get(key) || {
       declared_unreconciled_amount: 0,
+      declared_covered_by_accounting_amount: 0,
       last_outcome: null,
       last_visit_date: null,
       next_follow_up_date: null,
@@ -813,7 +855,11 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
     }
     const declared = Number(row.amount_paid) || 0
     if (declared > 0 && !row.reconciled_at) {
-      current.declared_unreconciled_amount = round3(current.declared_unreconciled_amount + declared)
+      const uncovered = outstandingByRow.has(row) ? outstandingByRow.get(row) : declared
+      current.declared_unreconciled_amount = round3(current.declared_unreconciled_amount + uncovered)
+      current.declared_covered_by_accounting_amount = round3(
+        current.declared_covered_by_accounting_amount + (declared - uncovered)
+      )
     }
     // Le dernier resultat connu (les lignes sont triees par updated_at croissant).
     if (row.outcome && row.outcome !== OUTCOME_NOT_RECORDED) {

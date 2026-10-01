@@ -101,7 +101,8 @@ export default function CoverageTourClientTable({ block }) {
                 <td>
                   <div className="coverage-priority-stack">
                     <span>Paiement habituel : {formatNullableCurrency(row.usualPaymentAmount)}</span>
-                    <span>Comportement (0-100) : {renderPriority(row.paymentBehaviorScore)}</span>
+                    {/* Score de comportement fourni sur 0..1 : affiche sur 100. */}
+                    <span>Comportement (0-100) : {renderPriority(row.paymentBehaviorScore == null ? null : Math.round(Number(row.paymentBehaviorScore) * 100))}</span>
                     <span>Echeance facture : {row.invoiceDueDate || 'Non disponible'}</span>
                     {row.paymentCadenceAvailable ? (
                       <>
