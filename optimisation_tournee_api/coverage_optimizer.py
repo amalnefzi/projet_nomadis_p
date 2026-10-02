@@ -25,6 +25,7 @@ DEFAULT_DRIVE_SPEED_KMH = 30.0
 DEFAULT_STOP_HANDLING_MINUTES = 5.0
 RATIO_SCALE = 100
 GREEDY_CP_SAT_CANDIDATE_THRESHOLD = 150_000
+RECOVERY_DEFAULT_SOLVER_SECONDS = 8.0
 CAPACITY_MODE_VALIDATED_VISIT = "validated_visit_capacity"
 CAPACITY_MODE_SALES_PROXY = "sales_activity_proxy"
 CAPACITY_MODE_CONFIGURED_HARD = "configured_hard_capacity"
@@ -76,6 +77,12 @@ def _attach_perf_meta(result: dict[str, Any], performance_entries: list[dict[str
         "context_finalize",
         "python_solver_build_assignment_records",
         "python_solver_build_candidate_indexes",
+        "python_solver_initial_plan",
+        "python_solver_initial_hint",
+        "python_solver_build_variables",
+        "python_solver_build_constraints",
+        "python_solver_build_objective",
+        "python_solver_cp_sat_solve",
         "python_greedy_total",
         "python_solver_build_visit_order",
         "python_solver_build_statistics",
@@ -1007,6 +1014,7 @@ class CoverageOptimizationContext:
     candidate_planning_context: CandidatePlanningContext | None = None
     distance_cache: dict[tuple[Any, Any, Any, Any], float | None] = field(default_factory=dict)
     estimated_stop_minutes_cache: dict[tuple[str, str], float | None] = field(default_factory=dict)
+    client_priority_cache: dict[str, tuple[dict[str, Any], list[str]]] = field(default_factory=dict)
 
 
 @dataclass
@@ -3096,15 +3104,11 @@ def resolve_client_estimated_stop_minutes(
     return value
 
 
-def build_client_priority_breakdown(
+def _build_client_static_priority(
     payload: dict[str, Any],
-    slot: NormalizedSlot,
     client: NormalizedClient,
-    context: CoverageOptimizationContext | None = None
 ) -> tuple[dict[str, Any], list[str]]:
     sales_mode = is_sales_coverage_mode(payload)
-    depot_lat, depot_lon = resolve_slot_depot_coordinates(payload, slot)
-    distance_km = _get_context_distance_km(context, depot_lat, depot_lon, client.latitude, client.longitude)
     coverage_urgency = resolve_client_coverage_urgency_component(client, payload.get("planning_start_date"))
     recovery_urgency = None if sales_mode else (
         round(resolve_client_recovery_urgency_value(client), 2) if client.recovery_data_known else None
@@ -3126,10 +3130,6 @@ def build_client_priority_breakdown(
         else None
     )
     purchase_timing_urgency = round(resolve_client_purchase_timing_urgency(client), 2) if client.purchase_prediction_known else None
-    habitual_bonus = None
-    if client.historical_commercial_code:
-        habitual_bonus = 1 if client.historical_commercial_code == slot.commercial_code else 0
-
     reasons: list[str] = []
     if not sales_mode and client.recovery_data_known:
         if client.recovery_days_past_due is not None and client.recovery_days_past_due > 0:
@@ -3151,9 +3151,6 @@ def build_client_priority_breakdown(
         reasons.append("purchase_prediction_unavailable")
     if client.is_critical:
         reasons.append("coverage_deadline_near")
-    if habitual_bonus == 1:
-        reasons.append("habitual_commercial")
-
     return {
         "coverage_urgency": round(coverage_urgency, 2),
         "recovery_urgency": recovery_urgency,
@@ -3162,9 +3159,34 @@ def build_client_priority_breakdown(
         "purchase_prediction_score": purchase_prediction_score,
         "expected_order_value": expected_order_value,
         "purchase_timing_urgency": purchase_timing_urgency,
-        "distance_penalty": round(distance_km, 2) if distance_km is not None else None,
-        "habitual_commercial_bonus": habitual_bonus
     }, reasons
+
+
+def build_client_priority_breakdown(
+    payload: dict[str, Any],
+    slot: NormalizedSlot,
+    client: NormalizedClient,
+    context: CoverageOptimizationContext | None = None
+) -> tuple[dict[str, Any], list[str]]:
+    # Client scores do not vary by day or commercial within one planning request.
+    if context is None:
+        static_breakdown, static_reasons = _build_client_static_priority(payload, client)
+    else:
+        if client.client_id not in context.client_priority_cache:
+            context.client_priority_cache[client.client_id] = _build_client_static_priority(payload, client)
+        static_breakdown, static_reasons = context.client_priority_cache[client.client_id]
+    breakdown = dict(static_breakdown)
+    reasons = list(static_reasons)
+    depot_lat, depot_lon = resolve_slot_depot_coordinates(payload, slot)
+    distance_km = _get_context_distance_km(context, depot_lat, depot_lon, client.latitude, client.longitude)
+    habitual_bonus = None
+    if client.historical_commercial_code:
+        habitual_bonus = int(client.historical_commercial_code == slot.commercial_code)
+    breakdown["distance_penalty"] = round(distance_km, 2) if distance_km is not None else None
+    breakdown["habitual_commercial_bonus"] = habitual_bonus
+    if habitual_bonus == 1:
+        reasons.append("habitual_commercial")
+    return breakdown, reasons
 
 
 ASSIGNMENT_REASON_LABELS = {
@@ -3765,13 +3787,14 @@ def build_feasible_slot_ids_by_client(
 
     _increment_context_counter(context, "build_feasible_slot_ids_by_client_calls")
     slot_ids_by_client: dict[str, list[str]] = {}
+    slot_dates = {slot.slot_id: parse_iso_date(slot.date_iso) for slot in slots}
     for client in clients:
         deadline = parse_iso_date(client.next_visit_deadline)
         feasible_slots = []
         for slot in slots:
             if client.allowed_commercial_codes and slot.commercial_code not in client.allowed_commercial_codes:
                 continue
-            slot_date = parse_iso_date(slot.date_iso)
+            slot_date = slot_dates[slot.slot_id]
             if deadline and slot_date and slot_date > deadline:
                 continue
             if (
@@ -4136,6 +4159,12 @@ def build_candidate_planning_context(
     slot_by_id = {slot.slot_id: slot for slot in slots}
     client_index_by_id = {client.client_id: index for index, client in enumerate(mandatory_clients)}
     planning_start = parse_iso_date(payload.get("planning_start_date"))
+    slot_dates = {slot.slot_id: parse_iso_date(slot.date_iso) for slot in slots}
+    slot_date_offsets = {
+        slot_id: max(0, (slot_date - planning_start).days) if slot_date and planning_start else 0
+        for slot_id, slot_date in slot_dates.items()
+    }
+    slot_depots = {slot.slot_id: resolve_slot_depot_coordinates(payload, slot) for slot in slots}
     candidate_records: list[dict[str, Any]] = []
     candidate_record_by_key: dict[tuple[str, str], dict[str, Any]] = {}
     candidate_record_index_by_key: dict[tuple[str, str], int] = {}
@@ -4149,13 +4178,16 @@ def build_candidate_planning_context(
     context_build_stop_minutes_seconds = 0.0
 
     for client in mandatory_clients:
+        deadline = parse_iso_date(client.next_visit_deadline)
+        predicted_ca_cents = int(round(resolve_client_predicted_ca_value(client) * 100))
+        predicted_load_units_centi = int(round(client.predicted_load_units * 100))
         for slot_id in feasible_slots_by_client.get(client.client_id, []):
             record_started_at = time.perf_counter()
             slot = slot_by_id[slot_id]
             candidate_key = (client.client_id, slot_id)
             priority_breakdown, priority_reasons = build_client_priority_breakdown(payload, slot, client, context=context)
-            slot_date = parse_iso_date(slot.date_iso)
-            date_offset_days = max(0, (slot_date - planning_start).days) if slot_date and planning_start else 0
+            slot_date = slot_dates[slot_id]
+            date_offset_days = slot_date_offsets[slot_id]
             coverage_urgency_component = float(priority_breakdown.get("coverage_urgency") or 0.0)
             recovery_urgency_component = 0.0 if sales_mode else float(priority_breakdown.get("recovery_urgency") or 0.0)
             recovery_priority_component = 0.0 if sales_mode else float(priority_breakdown.get("recovery_priority") or 0.0)
@@ -4166,9 +4198,8 @@ def build_candidate_planning_context(
             stop_minutes_started_at = time.perf_counter()
             estimated_stop_minutes = resolve_client_estimated_stop_minutes(slot, client, context=context) or 0.0
             context_build_stop_minutes_seconds += time.perf_counter() - stop_minutes_started_at
-            deadline = parse_iso_date(client.next_visit_deadline)
             deadline_gap = max(0, (deadline - slot_date).days) if deadline and slot_date else 0
-            depot_lat, depot_lon = resolve_slot_depot_coordinates(payload, slot)
+            depot_lat, depot_lon = slot_depots[slot_id]
             distance_km = _get_context_distance_km(context, depot_lat, depot_lon, client.latitude, client.longitude) or 0.0
             distance_penalty = int(round((priority_breakdown.get("distance_penalty") or 0.0) * 100))
 
@@ -4178,8 +4209,8 @@ def build_candidate_planning_context(
                 "slot_id": slot_id,
                 "slot_index": slot_index_by_id[slot_id],
                 "commercial_code": slot.commercial_code,
-                "predicted_ca_cents": int(round(resolve_client_predicted_ca_value(client) * 100)),
-                "predicted_load_units_centi": int(round(client.predicted_load_units * 100)),
+                "predicted_ca_cents": predicted_ca_cents,
+                "predicted_load_units_centi": predicted_load_units_centi,
                 "predicted_stop_minutes_centi": int(round(estimated_stop_minutes * 100)),
                 "distance_penalty": distance_penalty,
                 "coverage_urgency_component": coverage_urgency_component,
@@ -6019,7 +6050,10 @@ def build_coverage_cp_sat_model_artifacts(
     stage_entries.append(_build_perf_entry("python_solver_build_objective", objective_started_at))
 
     solver_parameters = {
-        "max_time_in_seconds": max(5.0, min(90.0, _safe_float(raw_payload.get("max_solver_seconds"), 30.0))),
+        "max_time_in_seconds": max(5.0, min(90.0, _safe_float(
+            raw_payload.get("max_solver_seconds"),
+            30.0 if is_sales_coverage_mode(payload) else RECOVERY_DEFAULT_SOLVER_SECONDS,
+        ))),
         "num_search_workers": max(1, min(8, 4)),
         "random_seed": None,
         "relative_gap_limit": None,
@@ -6035,56 +6069,60 @@ def build_coverage_cp_sat_model_artifacts(
         str(key): int(value)
         for key, value in sorted(builder.constraint_category_counts.items(), key=lambda item: str(item[0]))
     }
-    logical_model_payload = {
-        "clients": sorted(client.client_id for client in mandatory_clients),
-        "slots": sorted(slot.slot_id for slot in slots),
-        "candidate_pairs": sorted(
-            (
-                {
-                    "client_id": assignment["client_id"],
-                    "slot_id": assignment["slot_id"],
-                    "slot_index": int(assignment["slot_index"] or 0),
-                    "predicted_ca_cents": int(assignment["predicted_ca_cents"] or 0),
-                    "predicted_load_units_centi": int(assignment["predicted_load_units_centi"] or 0),
-                    "predicted_stop_minutes_centi": int(assignment["predicted_stop_minutes_centi"] or 0),
-                    "distance_penalty": int(assignment["distance_penalty"] or 0),
-                    "coverage_date_penalty": int(assignment["coverage_date_penalty"] or 0),
-                    "recovery_date_penalty": int(assignment["recovery_date_penalty"] or 0),
-                    "expected_collection_date_penalty": int(assignment["expected_collection_date_penalty"] or 0),
-                    "purchase_score_date_penalty": int(assignment["purchase_score_date_penalty"] or 0),
-                    "purchase_timing_date_penalty": int(assignment["purchase_timing_date_penalty"] or 0),
-                    "expected_order_date_penalty": int(assignment["expected_order_date_penalty"] or 0),
-                    "reassignment_penalty": int(assignment["reassignment_penalty"] or 0),
-                }
-                for assignment in unique_assignments
+    logical_model_payload = None
+    model_fingerprint = None
+    # Diagnostic snapshots are large and are only exposed in debug mode.
+    if include_fingerprint_payload or is_perf_debug_enabled():
+        logical_model_payload = {
+            "clients": sorted(client.client_id for client in mandatory_clients),
+            "slots": sorted(slot.slot_id for slot in slots),
+            "candidate_pairs": sorted(
+                (
+                    {
+                        "client_id": assignment["client_id"],
+                        "slot_id": assignment["slot_id"],
+                        "slot_index": int(assignment["slot_index"] or 0),
+                        "predicted_ca_cents": int(assignment["predicted_ca_cents"] or 0),
+                        "predicted_load_units_centi": int(assignment["predicted_load_units_centi"] or 0),
+                        "predicted_stop_minutes_centi": int(assignment["predicted_stop_minutes_centi"] or 0),
+                        "distance_penalty": int(assignment["distance_penalty"] or 0),
+                        "coverage_date_penalty": int(assignment["coverage_date_penalty"] or 0),
+                        "recovery_date_penalty": int(assignment["recovery_date_penalty"] or 0),
+                        "expected_collection_date_penalty": int(assignment["expected_collection_date_penalty"] or 0),
+                        "purchase_score_date_penalty": int(assignment["purchase_score_date_penalty"] or 0),
+                        "purchase_timing_date_penalty": int(assignment["purchase_timing_date_penalty"] or 0),
+                        "expected_order_date_penalty": int(assignment["expected_order_date_penalty"] or 0),
+                        "reassignment_penalty": int(assignment["reassignment_penalty"] or 0),
+                    }
+                    for assignment in unique_assignments
+                ),
+                key=lambda item: (item["client_id"], item["slot_id"])
             ),
-            key=lambda item: (item["client_id"], item["slot_id"])
-        ),
-        "variables": [
-            {
-                "key": list(key),
-                "kind": value["kind"],
-                "domain": value["domain"],
-            }
-            for key, value in sorted(builder.variable_specs.items(), key=lambda item: tuple(str(part) for part in item[0]))
-        ],
-        "constraints": sorted(
-            [
-                _to_stable_json_value(signature)
-                for signature in builder.constraint_signatures
+            "variables": [
+                {
+                    "key": list(key),
+                    "kind": value["kind"],
+                    "domain": value["domain"],
+                }
+                for key, value in sorted(builder.variable_specs.items(), key=lambda item: tuple(str(part) for part in item[0]))
             ],
-            key=lambda item: json.dumps(item, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
-        ),
-        "objective": [
-            {
-                "key": list(key),
-                "coefficient": int(value[1])
-            }
-            for key, value in sorted(builder.objective_coefficients.items(), key=lambda item: tuple(str(part) for part in item[0]))
-            if int(value[1] or 0) != 0
-        ]
-    }
-    model_fingerprint = compute_coverage_model_fingerprint(logical_model_payload)
+            "constraints": sorted(
+                [
+                    _to_stable_json_value(signature)
+                    for signature in builder.constraint_signatures
+                ],
+                key=lambda item: json.dumps(item, ensure_ascii=True, separators=(",", ":"), sort_keys=True)
+            ),
+            "objective": [
+                {
+                    "key": list(key),
+                    "coefficient": int(value[1])
+                }
+                for key, value in sorted(builder.objective_coefficients.items(), key=lambda item: tuple(str(part) for part in item[0]))
+                if int(value[1] or 0) != 0
+            ]
+        }
+        model_fingerprint = compute_coverage_model_fingerprint(logical_model_payload)
 
     model_stats = {
         "clients_count": len(mandatory_clients),
@@ -6125,6 +6163,47 @@ def build_coverage_cp_sat_model_artifacts(
         secondary_objective_terms=objective_terms,
         target_collection_effective_var=target_collection_effective_var,
     ), stage_entries
+
+
+def add_recovery_solution_hint(
+    artifacts: CoverageCpSatArtifacts,
+    initial_assignments: dict[str, list[NormalizedClient]],
+) -> None:
+    assigned_slot_by_client = {
+        client.client_id: slot_id
+        for slot_id, clients in initial_assignments.items()
+        for client in clients
+    }
+    for index, (client_id, slot_id) in enumerate(artifacts.candidate_keys):
+        artifacts.model.AddHint(
+            artifacts.x_vars_by_index[index],
+            int(assigned_slot_by_client.get(client_id) == slot_id),
+        )
+    for client_id, variable in artifacts.unassigned_vars.items():
+        artifacts.model.AddHint(variable, int(client_id not in assigned_slot_by_client))
+    for slot_id, variable in artifacts.slot_load_vars.items():
+        artifacts.model.AddHint(variable, len(initial_assignments.get(slot_id, [])))
+
+
+def is_valid_initial_recovery_plan(
+    payload: dict[str, Any],
+    slots: list[NormalizedSlot],
+    clients: list[NormalizedClient],
+    assignments: dict[str, list[NormalizedClient]],
+) -> bool:
+    blocks = []
+    for slot in slots:
+        assigned = assignments.get(slot.slot_id, [])
+        blocks.append({
+            "slot_id": slot.slot_id,
+            "clients": [
+                {"client_id": client.client_id, "predicted_load_units": client.predicted_load_units}
+                for client in assigned
+            ],
+            "predicted_ca": summarize_predicted_ca_clients(assigned)["predicted_ca"],
+            "time": build_slot_time_usage(payload, slot, assigned),
+        })
+    return validate_solution(clients, slots, blocks, payload["strict_ca"], payload)["is_valid"]
 
 
 def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
@@ -6494,6 +6573,24 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
             solver_selection["selected_solver"] = "CpSolver.Solve"
             solver_selection["selection_reason"] = "candidate_pairs_within_cp_sat_threshold"
             append_solver_direct_stage("python_solver_select_strategy", select_strategy_started_at)
+            initial_recovery_plan = None
+            if not is_sales_coverage_mode(payload):
+                initial_plan_started_at = time.perf_counter()
+                initial_recovery_plan = solve_greedy_capacity_plan(
+                    payload,
+                    slots,
+                    mandatory_clients,
+                    feasible_slots_by_client,
+                    slot_targets=slot_targets,
+                    context=context,
+                    assignment_candidates=assignments,
+                    assignment_index_by_key=assignment_index_by_key,
+                    candidate_planning_context=candidate_context,
+                )
+                solver_selection["initial_plan_assigned_clients"] = sum(
+                    len(clients) for clients in initial_recovery_plan[0].values()
+                )
+                append_solver_direct_stage("python_solver_initial_plan", initial_plan_started_at)
             cp_sat_artifacts, solver_build_entries = build_coverage_cp_sat_model_artifacts(
                 raw_payload=raw_payload,
                 payload=payload,
@@ -6510,11 +6607,16 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
             )
             performance_entries.extend(solver_build_entries)
             slot_shortfall_vars = cp_sat_artifacts.slot_shortfall_vars
+            if initial_recovery_plan is not None:
+                hint_started_at = time.perf_counter()
+                add_recovery_solution_hint(cp_sat_artifacts, initial_recovery_plan[0])
+                append_solver_direct_stage("python_solver_initial_hint", hint_started_at)
 
             solver = cp_model.CpSolver()
             solver.parameters.max_time_in_seconds = cp_sat_artifacts.solver_parameters["max_time_in_seconds"]
             solver.parameters.num_search_workers = cp_sat_artifacts.solver_parameters["num_search_workers"]
             solver.parameters.log_search_progress = cp_sat_artifacts.solver_parameters["log_search_progress"]
+            solver_selection["search_budget_seconds"] = solver.parameters.max_time_in_seconds
 
             solve_started_at = time.perf_counter()
             debug_path["cp_sat_solve_reached"] = True
@@ -6531,7 +6633,25 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
                         solver.Value(cp_sat_artifacts.target_collection_effective_var)
                     )
                     cp_sat_artifacts.model.Minimize(sum(cp_sat_artifacts.secondary_objective_terms or []))
-                    status = solver.Solve(cp_sat_artifacts.model)
+                    remaining_search_seconds = (
+                        cp_sat_artifacts.solver_parameters["max_time_in_seconds"] -
+                        (time.perf_counter() - solve_started_at)
+                    )
+                    # Both collection-target phases share the recovery search budget.
+                    # Keep the first feasible solution if phase two runs out of time.
+                    if is_sales_coverage_mode(payload) or remaining_search_seconds > 0.01:
+                        if not is_sales_coverage_mode(payload):
+                            solver.parameters.max_time_in_seconds = remaining_search_seconds
+                        improved_solver = cp_model.CpSolver()
+                        improved_solver.parameters.CopyFrom(solver.parameters)
+                        improved_status = improved_solver.Solve(cp_sat_artifacts.model)
+                        if improved_status in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                            solver = improved_solver
+                            status = improved_status
+                        else:
+                            status = first_phase_status
+                    else:
+                        status = first_phase_status
                 else:
                     status = first_phase_status
             else:
@@ -6542,23 +6662,26 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
 
             repair_started_at = time.perf_counter()
             if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                greedy_meta = {}
-                greedy_trace = {}
                 greedy_call_started_at = time.perf_counter()
-                slot_assignments_by_code, unassigned_clients = solve_greedy_capacity_plan(
-                    payload,
-                    slots,
-                    mandatory_clients,
-                    feasible_slots_by_client,
-                    slot_targets=slot_targets,
-                    context=context,
-                    assignment_candidates=assignments,
-                    assignment_index_by_key=assignment_index_by_key,
-                    candidate_planning_context=candidate_context,
-                    performance_entries=performance_entries,
-                    greedy_meta_sink=greedy_meta,
-                    greedy_trace_sink=greedy_trace
-                )
+                if initial_recovery_plan is not None:
+                    slot_assignments_by_code, unassigned_clients = initial_recovery_plan
+                else:
+                    greedy_meta = {}
+                    greedy_trace = {}
+                    slot_assignments_by_code, unassigned_clients = solve_greedy_capacity_plan(
+                        payload,
+                        slots,
+                        mandatory_clients,
+                        feasible_slots_by_client,
+                        slot_targets=slot_targets,
+                        context=context,
+                        assignment_candidates=assignments,
+                        assignment_index_by_key=assignment_index_by_key,
+                        candidate_planning_context=candidate_context,
+                        performance_entries=performance_entries,
+                        greedy_meta_sink=greedy_meta,
+                        greedy_trace_sink=greedy_trace
+                    )
                 append_solver_direct_stage("python_solver_greedy_call", greedy_call_started_at)
                 solver_selection["selected_solver"] = "solve_greedy_capacity_plan"
                 solver_selection["selection_reason"] = f"cp_sat_status_{_status_name(status).lower()}_fallback"
@@ -6584,6 +6707,20 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
                 for client in mandatory_clients:
                     if solver.Value(cp_sat_artifacts.unassigned_vars[client.client_id]) == 1:
                         unassigned_clients.append(client.client_id)
+                # A short search must not lose coverage already achieved by a valid seed.
+                if (
+                    initial_recovery_plan is not None and
+                    not target_collection_mode and
+                    len(initial_recovery_plan[1]) < len(unassigned_clients) and
+                    is_valid_initial_recovery_plan(
+                        payload, slots, mandatory_clients, initial_recovery_plan[0],
+                    )
+                ):
+                    slot_assignments_by_code, unassigned_clients = initial_recovery_plan
+                    solver_selection["selected_solver"] = "solve_greedy_capacity_plan"
+                    solver_selection["selection_reason"] = "initial_plan_has_better_coverage"
+                    status = cp_model.FEASIBLE
+                    slot_shortfall_vars = {slot.slot_id: None for slot in slots}
                 performance_entries.append(_build_perf_entry("python_solver_extract_solution", extract_started_at))
 
             solver_response = solver.ResponseProto() if solver is not None else None
