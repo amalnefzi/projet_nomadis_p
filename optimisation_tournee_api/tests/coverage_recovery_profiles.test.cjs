@@ -814,17 +814,32 @@ test('loadRecoveryProfiles: grosse dette payee par tranches garde un partiel', a
 
 // --- Score deterministe : dette / retard / cadence / comportement, SANS montant prevu ----
 
-test('computeSmartRecoveryScore: poids fixes = debt 35 / retard-cadence 40 / comportement 20 / impaye 5, somme = 1, sans montant prevu', () => {
-  assert.deepEqual(RECOVERY_SCORE_WEIGHTS, {
-    debt_amount: 0.35,
-    delay_and_missed_cadence: 0.40,
-    payment_behavior: 0.20,
-    unpaid_signal: 0.05
-  })
-  const total = Object.values(RECOVERY_SCORE_WEIGHTS).reduce((sum, value) => sum + value, 0)
-  assert.ok(Math.abs(total - 1) < 1e-9)
-  // Le montant prevu n'est plus une composante du score.
-  assert.ok(!Object.prototype.hasOwnProperty.call(RECOVERY_SCORE_WEIGHTS, 'estimated_collection_ratio'))
+test('computeSmartRecoveryScore: regle fixe 70 % dette + 30 % retard, rien d autre', () => {
+  assert.deepEqual(RECOVERY_SCORE_WEIGHTS, { debt_amount: 0.7, overdue_days: 0.3 })
+  // 100 000 DT et 90 jours => 100.
+  assert.equal(computeSmartRecoveryScore({ dueBalance: 100000, daysOverdue: 90 }), 100)
+  // Aucune dette, aucun retard => 0.
+  assert.equal(computeSmartRecoveryScore({ dueBalance: 0, daysOverdue: 0 }), 0)
+  // Chaque dette x10 rapporte +14 points (70 / 5 decades).
+  assert.equal(computeSmartRecoveryScore({ dueBalance: 999, daysOverdue: 0 }), 42)
+  assert.equal(computeSmartRecoveryScore({ dueBalance: 9999, daysOverdue: 0 }), 56)
+  // 45 jours de retard = la moitie des 30 points.
+  assert.equal(computeSmartRecoveryScore({ dueBalance: 0, daysOverdue: 45 }), 15)
+  // Comportement, impaye et cadence ne changent rien.
+  assert.equal(
+    computeSmartRecoveryScore({ dueBalance: 500, daysOverdue: 20, paymentBehaviorScore: 1, hasImpaye: true, paymentCadenceDays: 3 }),
+    computeSmartRecoveryScore({ dueBalance: 500, daysOverdue: 20 })
+  )
+})
+
+test('computeSmartRecoveryScore: une grosse dette passe devant une petite au meme retard (cas reel 3 DT vs 76 000 DT)', () => {
+  const small = computeSmartRecoveryScore({ dueBalance: 3.3, daysOverdue: 491 })
+  const big = computeSmartRecoveryScore({ dueBalance: 76345, daysOverdue: 491 })
+  const huge = computeSmartRecoveryScore({ dueBalance: 2000000, daysOverdue: 30 })
+  assert.ok(big > small, `${big} > ${small}`)
+  assert.ok(small < 40, `une dette de 3 DT ne doit pas etre prioritaire (recu ${small})`)
+  // 2 millions, meme peu en retard, reste devant 3 DT tres en retard.
+  assert.ok(huge > small)
 })
 
 test('computeSmartRecoveryScore: le montant prevu n\'influence pas le score', () => {
@@ -1176,4 +1191,33 @@ test('allocateRecoveryPayments: pas de rapprochement par simple prefixe', () => 
   allocateRecoveryPayments({ invoices, payments: [{ payment_code_bl: '6-BLV 1000', allocatable: 100, echeance: null }] })
   assert.equal(invoices[0].remaining, 100)
   assert.equal(invoices[1].remaining, 0)
+})
+
+test('loadRecoveryProfiles: client qui a paye plus que ses BL = credit en sa faveur, pas une dette', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['over'],
+    referenceDate: '2026-10-01',
+    clientRows: [{ client_id: 'over', nbr_client: '55001', plafond: 0, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [{ client_code: '55001', doc_code: 'BL-1BA12', doc_type: 'bl', doc_date: '2026-09-01', net_a_payer: 100 }],
+      paymentRows: [{ payment_id: 'o1', client_code: '55001', payment_date: '2026-09-05', payment_montant: 150, payment_code_bl: 'BL-1' }]
+    })
+  })
+  assert.equal(profile.credit.total_balance, null)
+  assert.equal(profile.credit.client_credit_balance, 50)
+})
+
+test('loadRecoveryProfiles: une facture ne s ajoute pas a la dette (elle facture des BL deja comptes)', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['fac'],
+    referenceDate: '2026-10-01',
+    clientRows: [{ client_id: 'fac', nbr_client: '55002', plafond: 0, delai_paiement: 7 }],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '55002', doc_code: 'BL-9BA12', doc_type: 'bl', doc_date: '2026-09-01', net_a_payer: 200 },
+        { client_code: '55002', doc_code: 'FAC-9', doc_type: 'facture', doc_date: '2026-09-02', net_a_payer: 200 }
+      ]
+    })
+  })
+  assert.equal(profile.credit.total_balance, 200)
 })

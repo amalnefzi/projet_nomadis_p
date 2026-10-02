@@ -49,6 +49,35 @@ class TrainCandidateFeedbackCanonicalLookupTest(unittest.TestCase):
         else:
             sys.modules.pop("api_ia", None)
 
+    def test_historical_frame_accepts_the_renamed_feature_store_columns(self):
+        # load_active_feature_store_frame renvoie vente_nette / qte_totale / date (et non
+        # ca_jour / qte_jour / date_doc) : tout cycle d'apprentissage echouait en KeyError.
+        from unittest import mock
+        store_frame = pd.DataFrame({
+            "client_code": ["00158", "00158"],
+            "date": pd.to_datetime(["2026-08-11", "2026-08-12"]),
+            "history_date": pd.to_datetime(["2026-08-11", "2026-08-12"]),
+            "vente_nette": [0.0, 120.5],
+            "qte_totale": [0.0, 7.0],
+            "achat_target": [0, 1],
+            "jour_semaine": [2, 3],
+            "vente_last": [80.0, 80.0],
+            "qte_last": [5.0, 5.0],
+            "ca_last_30d": [80.0, 80.0],
+            "orders_last_30d": [1, 1],
+            "region": ["R1", "R1"],
+            "delegation": ["D1", "D1"],
+            "routing_code": ["20", "20"],
+            "home_commercial": ["36", "36"],
+        })
+        state = {"status": "ready", "active_source_max_date": "2026-08-12"}
+        with mock.patch.object(self.module, "create_engine", return_value=object()),              mock.patch.object(self.module, "ensure_feature_store_tables"),              mock.patch.object(self.module, "read_feature_store_state", return_value=state),              mock.patch.object(self.module, "load_active_feature_store_frame", return_value=(store_frame.copy(), state)):
+            frame = self.module.load_historical_training_frame(API_DIR)
+
+        self.assertEqual(frame[self.module.CA_TARGET].tolist(), [0.0, 120.5])
+        self.assertEqual(frame[self.module.QTY_TARGET].tolist(), [0.0, 7.0])
+        self.assertEqual(frame["date"].dt.strftime("%Y-%m-%d").tolist(), ["2026-08-11", "2026-08-12"])
+
     def test_build_feedback_training_rows_uses_canonical_feature_store_frame(self):
         feedback_rows = [{
             "planned_visit_id": "pv-00158",

@@ -191,10 +191,11 @@ async function seedTour(store, { code = 'recouvrement-C09-2026-09-09', clients }
 // normalizeRecoveryOutcomeInput
 // ---------------------------------------------------------------------------
 
-test('PAID_FULLY defaults the amount to the frozen due/total balance', () => {
+test('PAID_FULLY defaults to the full frozen balance, including debt not yet due', () => {
   const record = normalizeRecoveryOutcomeInput({ outcome: 'PAID_FULLY' }, { frozenClient: { total_balance: 500, due_amount: 320 } })
   assert.equal(record.outcome, 'PAID_FULLY')
-  assert.equal(record.amount_paid, 320)
+  assert.equal(record.amount_paid, 500)
+  assert.equal(computeRecoveryOutcomeEffect(record, { total_balance: 500, due_amount: 320 }).remaining_balance, 0)
 })
 
 test('PAID_PARTIALLY requires a positive amount strictly below the balance', () => {

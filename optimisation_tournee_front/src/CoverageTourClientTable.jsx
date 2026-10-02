@@ -77,7 +77,7 @@ export default function CoverageTourClientTable({ block }) {
                 </td>
                 <td>
                   <strong>{renderScoreIa(row.recoveryPriorityScore)}</strong>
-                  <div className="coverage-detail-metric-label">dette + retard + cadence + comportement</div>
+                  <div className="coverage-detail-metric-label">70 % dette + 30 % retard</div>
                 </td>
                 <td>
                   <div className="coverage-client-ident">

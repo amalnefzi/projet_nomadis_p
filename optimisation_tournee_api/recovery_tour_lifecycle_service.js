@@ -154,7 +154,7 @@ function normalizeRecoveryOutcomeInput(raw = {}, { frozenClient = {} } = {}) {
   if (outcome === 'PAID_FULLY') {
     const amount = requestedAmount !== null && requestedAmount > 0
       ? requestedAmount
-      : round3(Math.max(0, frozenDue ?? frozenTotal ?? 0))
+      : round3(Math.max(0, totalReference))
     if (!(amount > 0)) {
       const error = new Error('PAID_FULLY requiert un montant encaisse positif.')
       error.statusCode = 400
@@ -454,10 +454,11 @@ async function seedRecoveryVisitOutcomes(queryExecutor, { tourneeCode, commercia
          client_id = COALESCE(VALUES(client_id), client_id),
          commercial_code = COALESCE(VALUES(commercial_code), commercial_code),
          planned_date = COALESCE(VALUES(planned_date), planned_date),
-         planned_collection_amount = VALUES(planned_collection_amount),
-         frozen_total_balance = VALUES(frozen_total_balance),
-         frozen_due_amount = VALUES(frozen_due_amount),
-         payment_cadence_days = VALUES(payment_cadence_days),
+         remaining_balance = IF(outcome = 'OUTCOME_NOT_RECORDED', VALUES(remaining_balance), remaining_balance),
+         planned_collection_amount = IF(outcome = 'OUTCOME_NOT_RECORDED', VALUES(planned_collection_amount), planned_collection_amount),
+         frozen_total_balance = IF(outcome = 'OUTCOME_NOT_RECORDED', VALUES(frozen_total_balance), frozen_total_balance),
+         frozen_due_amount = IF(outcome = 'OUTCOME_NOT_RECORDED', VALUES(frozen_due_amount), frozen_due_amount),
+         payment_cadence_days = IF(outcome = 'OUTCOME_NOT_RECORDED', VALUES(payment_cadence_days), payment_cadence_days),
          updated_at = CURRENT_TIMESTAMP`,
       [
         code,

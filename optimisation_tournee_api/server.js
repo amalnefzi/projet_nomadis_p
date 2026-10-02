@@ -3385,11 +3385,10 @@ const RECOVERY_SCORE_DESCRIPTOR = Object.freeze({
   includes_expected_collection: false,
   range: [0, 100],
   weights: { ...RECOVERY_SCORE_WEIGHTS },
+  formula: 'score = 70 x min(log10(1 + dette) / log10(1 + 100000), 1) + 30 x min(retard_jours / 90, 1)',
   components: {
-    debt_amount: 'Palier fixe sur la dette echue (ou reelle) en DT',
-    delay_and_missed_cadence: 'Pire signal entre jours de retard et cycles de paiement manques',
-    payment_behavior: 'Capacite et regularite de paiement historique (0..1)',
-    unpaid_signal: 'Presence d au moins un paiement impaye connu'
+    debt_amount: 'Montant du (echu, ou total si rien n est echu) en DT, echelle logarithmique plafonnee a 100 000 DT',
+    overdue_days: 'Jours de retard du plus ancien BL non solde, plafonnes a 90 jours'
   }
 })
 
@@ -8068,8 +8067,9 @@ async function fetchValidatedRecoveryTourDetail(tourneeCode, queryExecutor = que
     stop.planned_collection = plannedCollection
     stop.visit_outcome = outcome?.outcome ?? OUTCOME_NOT_RECORDED
     stop.amount_paid = outcome?.amount_paid ?? null
-    stop.remaining_balance = outcome?.remaining_balance
-      ?? (frozenTotalBalance == null ? null : frozenTotalBalance)
+    stop.remaining_balance = stop.visit_outcome === OUTCOME_NOT_RECORDED
+      ? frozenTotalBalance
+      : outcome?.remaining_balance ?? frozenTotalBalance
     stop.next_follow_up_date = outcome?.next_follow_up_date ?? null
     stop.promised_date = outcome?.promised_date ?? null
     stop.return_reason = outcome?.return_reason

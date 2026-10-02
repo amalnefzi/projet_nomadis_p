@@ -107,6 +107,14 @@ def load_historical_training_frame(base_dir):
     df, _loaded_state = load_active_feature_store_frame(engine)
     if df.empty:
         raise RuntimeError("Canonical feature store snapshot missing for candidate training.")
+    # load_active_feature_store_frame renomme ca_jour/qte_jour en vente_nette/qte_totale
+    # (convention du panel d'entrainement) : sans ce retour aux noms des cibles, chaque
+    # cycle d'apprentissage echouait en KeyError 'ca_jour'.
+    df = df.rename(columns={
+        name: target
+        for name, target in (('vente_nette', CA_TARGET), ('qte_totale', QTY_TARGET))
+        if name in df.columns and target not in df.columns
+    })
     if state.get("status") != "ready":
         raise RuntimeError(f"Canonical feature store is not ready (status={state.get('status') or 'unknown'}).")
     source_max_date = normalize_date(state.get("active_source_max_date"))

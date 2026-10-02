@@ -12,3 +12,4 @@ candidate_models/
 model_archives/
 dist_utic*.sql
 .cache/
+repair_backups/

@@ -30,6 +30,7 @@ import {
 } from './tourRouteUtils'
 import { filterVisibleDashboardRows } from './dashboardRows.js'
 import { useAuth } from './useAuth.js'
+import { recoveryFinancialStop } from './recoveryFinancialStop.js'
 import Login from './Login.jsx'
 
 const JOURS_TO_INDEX = {
@@ -484,11 +485,11 @@ function App() {
     () => tourneesAffichees
       .map(row => ({
         nom: row.nom,
-        collecte: Number(row.collecte_prevue || row.chiffre_brut || 0),
+        collecte: row.collecte_prevue == null ? null : Number(row.collecte_prevue),
         encours: Number(row.encours_credit || 0),
         isDueToday: Number(row.is_due_today || 0)
       }))
-      .sort((a, b) => (b.collecte - a.collecte) || (b.encours - a.encours)),
+      .sort((a, b) => b.encours - a.encours),
     [tourneesAffichees]
   )
   const routeNavigationUrl = useMemo(
@@ -571,8 +572,7 @@ function App() {
               prob_achat: row?.prob_achat ?? null,
               score_ia: row?.score_ia ?? null,
               predicted_products: row?.produits ?? [],
-              recovery_total_balance: row?.encours_credit ?? null,
-              recovery_expected_collection_today: row?.collecte_prevue_ponderee ?? row?.collecte_prevue ?? null
+              ...recoveryFinancialStop(row ?? {})
             }
           })
           .filter(Boolean)
@@ -589,8 +589,7 @@ function App() {
           prob_achat: row.prob_achat ?? null,
           score_ia: row.score_ia ?? null,
           predicted_products: row.produits ?? [],
-          recovery_total_balance: row.encours_credit ?? null,
-          recovery_expected_collection_today: row.collecte_prevue_ponderee ?? row.collecte_prevue ?? null
+          ...recoveryFinancialStop(row)
         }))
 
     return routeStops.filter(stop => stop.client_id || stop.client_code)
@@ -1096,7 +1095,7 @@ function App() {
               <thead style={{ position: 'sticky', top: 0, backgroundColor: '#f8f9fa' }}>
                 <tr>
                   <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>{isRecouvrementMode ? 'PRIORITE' : 'SCORE VIP'}</th>
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>{isRecouvrementMode ? 'A RECUPERER' : 'QTE. RECO'}</th>
+                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>{isRecouvrementMode ? 'MONTANT ECHU' : 'QTE. RECO'}</th>
                   <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>JOUR</th>
                   <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>CLIENT</th>
                   {!isRecouvrementMode && (
@@ -1128,48 +1127,34 @@ function App() {
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid #e9ecef' }}>
                           {isRecouvrementMode ? (
                             <div>
-                              {row.expected_collection_confidence === 'not_estimable' ? (
+                              {/* Montant principal = dette echue EXACTE (verifiable en base) ;
+                                  l'estimation "si le client paie" n'est qu'une indication. */}
+                              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                 <div
                                   style={{
-                                    display: 'inline-block',
+                                    minWidth: '96px',
                                     padding: '6px 8px',
                                     borderRadius: '6px',
-                                    border: '1px solid #f3d9a8',
-                                    backgroundColor: '#fff8ec',
+                                    border: '1px solid #e4e7ec',
+                                    backgroundColor: '#f8fafc',
                                     fontWeight: '700',
-                                    color: '#a15c00'
+                                    color: '#0d6efd',
+                                    textAlign: 'right'
                                   }}
                                 >
-                                  Non estimable
+                                  {Number(row.encours_credit || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
                                 </div>
-                              ) : (
-                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
-                                  <div
-                                    style={{
-                                      minWidth: '96px',
-                                      padding: '6px 8px',
-                                      borderRadius: '6px',
-                                      border: '1px solid #e4e7ec',
-                                      backgroundColor: '#f8fafc',
-                                      fontWeight: '700',
-                                      color: '#0d6efd',
-                                      textAlign: 'right'
-                                    }}
-                                  >
-                                    {Number(row.collecte_prevue || row.chiffre_brut || row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
-                                  </div>
-                                  <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
-                                </div>
-                              )}
-                              <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
-                                Encours: {(Number(row.encours_credit || 0)).toFixed(1)} TND
-                                {Number(row.is_due_today || 0) === 1 ? ' - Echeance atteinte' : ''}
+                                <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
                               </div>
-                              {row.expected_collection_confidence === 'not_estimable' ? (
-                                <div style={{ fontSize: '11px', color: '#a15c00', marginTop: '2px' }}>
-                                  Verifier le montant sur place (historique insuffisant)
-                                </div>
-                              ) : null}
+                              <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
+                                Dette totale : {Number(row.encours_total ?? row.encours_credit ?? 0).toFixed(1)} TND
+                                {row.days_overdue != null ? ` - ${Math.round(Number(row.days_overdue))} j de retard` : ''}
+                              </div>
+                              <div style={{ fontSize: '11px', color: '#98a2b3', marginTop: '2px' }}>
+                                {row.collecte_prevue == null
+                                  ? 'Paiement habituel : historique insuffisant'
+                                  : `Paiement habituel estime : ${Number(row.collecte_prevue).toFixed(1)} TND`}
+                              </div>
                             </div>
                           ) : (
                             <>
@@ -1410,7 +1395,7 @@ function App() {
               </h3>
               <p style={{ fontSize: '13px', color: '#adb5bd' }}>
                 {isRecouvrementMode
-                  ? "Clients a visiter aujourd'hui (montant prevu):"
+                  ? "Clients a visiter aujourd'hui (montant echu) :"
                   : "L'IA suggere ce chargement detaille par produit :"}
               </p>
 
@@ -1421,10 +1406,10 @@ function App() {
                       <div style={{ minWidth: 0 }}>
                         <div style={{ fontWeight: 'bold', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={item.nom}>{item.nom}</div>
                         <div style={{ fontSize: '11px', color: '#9fb3c8' }}>
-                          Encours: {item.encours.toFixed(1)} TND{item.isDueToday ? ' - due' : ''}
+                          {item.collecte == null ? 'Paiement habituel : non estimable' : `Paiement habituel estime : ${item.collecte.toFixed(1)} TND`}
                         </div>
                       </div>
-                      <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#20c997', whiteSpace: 'nowrap' }}>{item.collecte.toFixed(1)} TND</span>
+                      <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#20c997', whiteSpace: 'nowrap' }}>{item.encours.toFixed(1)} TND</span>
                     </div>
                   )) : (
                     <div style={{ color: '#adb5bd', fontSize: '13px' }}>Aucun encours de recouvrement pour cette selection.</div>

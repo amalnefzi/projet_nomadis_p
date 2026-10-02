@@ -1,5 +1,8 @@
 // Documents de vente livrés qui génèrent une dette client (le BL est le document réel ;
 // la facture est marginale et atypique dans les données observées).
+// Les FACTURES ne comptent pas : elles facturent des BL deja comptes (code_commande pointe
+// vers le BL) et aucun paiement n'est jamais impute sur une facture (dist_utic1 : 0 sur 96,
+// tous les paiements citent un BL). Les ajouter compterait la dette deux fois.
 const RECOVERY_CREDIT_DOC_TYPES = Object.freeze(['bl', 'blf'])
 const RECOVERY_CREDIT_NOTE_DOC_TYPE = 'avoir'
 const RECOVERY_CREDIT_SOURCE = 'entetecommercials.net_a_payer_minus_paiements'
@@ -11,32 +14,21 @@ const RECOVERY_MIN_DEBT_DAYS = 2
 const RECOVERY_MIN_SALE_GAP_DAYS = 2
 const RECOVERY_MIN_PAYMENT_GAP_DAYS = 3
 
-// Score de recouvrement (0-100) : DETERMINISTE et base sur des seuils fixes, jamais sur
-// la population selectionnee. Le meme client garde le meme score quel que soit le
-// commercial choisi ou le nombre de clients affiches (pas de normalisation min/max).
-// AUCUNE composante distance : la distance sert uniquement au calcul de l'itineraire.
-// Le score de priorite N'UTILISE PAS le montant prevu aujourd'hui : il reste separe de
-// l'estimation d'encaissement. Composantes : dette, retard/cadence manquee, comportement
-// de paiement historique, signal impaye.
+// Score de recouvrement (0-100) : DETERMINISTE, regle fixe sur l'ARGENT du et son RETARD.
+// Meme client => meme score quel que soit le commercial ou la population affichee.
+// Pas de distance, pas de montant prevu, pas de comportement de paiement :
+//   score = 70 x part_dette + 30 x part_retard
+//   part_dette  = log10(1 + montant_du) / log10(1 + 100 000)   (plafonnee a 1)
+//                 => chaque dette x10 rapporte +14 points ; 100 000 DT et plus = 70 points
+//   part_retard = min(jours de retard / 90, 1)                  => 90 jours et plus = 30 points
+// Une grosse dette passe toujours devant une petite dette au meme retard ; a dette egale,
+// le plus en retard passe devant. En cas d'egalite de score, la plus grosse dette d'abord.
 const RECOVERY_SCORE_WEIGHTS = Object.freeze({
-  debt_amount: 0.35,
-  delay_and_missed_cadence: 0.40,
-  payment_behavior: 0.20,
-  unpaid_signal: 0.05
+  debt_amount: 0.7,
+  overdue_days: 0.3
 })
-// Paliers fixes : montant du (DT) -> sous-score 0..1 (interpolation lineaire entre points).
-const RECOVERY_DEBT_AMOUNT_THRESHOLDS = Object.freeze([
-  [0, 0], [100, 0.15], [500, 0.4], [1000, 0.6], [3000, 0.85], [8000, 1]
-])
-// Paliers fixes : jours de retard (echeance depassee) -> sous-score 0..1.
-const RECOVERY_DELAY_DAYS_THRESHOLDS = Object.freeze([
-  [0, 0], [7, 0.25], [15, 0.4], [30, 0.6], [60, 0.8], [90, 1]
-])
-// Paliers fixes : cycles de paiement manques (retard / cadence) -> sous-score 0..1.
-// Exemple : cadence 7 j et 7 j sans paiement => 1 cycle manque => 0.5.
-const RECOVERY_MISSED_CYCLE_THRESHOLDS = Object.freeze([
-  [0, 0], [1, 0.5], [2, 0.8], [3, 1]
-])
+const RECOVERY_SCORE_DEBT_REFERENCE_DT = 100000
+const RECOVERY_SCORE_OVERDUE_REFERENCE_DAYS = 90
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value))
@@ -350,40 +342,22 @@ function estimateLikelyRecoveryAmount({
 //  - Signal impaye existant (5%) : 1 si au moins un paiement impaye connu.
 // La distance n'entre jamais dans ce score. Le montant prevu aujourd'hui non plus : le
 // score et l'estimation d'encaissement sont deux valeurs distinctes.
-function computeSmartRecoveryScore({
-  dueBalance,
-  daysOverdue,
-  daysSinceExpectedPayment,
-  paymentCadenceDays,
-  missedPaymentCycles,
-  paymentBehaviorScore,
-  hasImpaye
-} = {}) {
+function computeRecoveryDebtScorePart(dueBalance) {
   const due = Math.max(0, Number(dueBalance) || 0)
-  const debtScore = interpolateThresholds(due, RECOVERY_DEBT_AMOUNT_THRESHOLDS)
+  return clamp(Math.log10(1 + due) / Math.log10(1 + RECOVERY_SCORE_DEBT_REFERENCE_DT), 0, 1)
+}
 
-  const overdueScore = interpolateThresholds(
-    Math.max(0, Number(daysOverdue) || 0),
-    RECOVERY_DELAY_DAYS_THRESHOLDS
-  )
-  const cycles = (missedPaymentCycles !== null && missedPaymentCycles !== undefined && Number.isFinite(Number(missedPaymentCycles)))
-    ? Number(missedPaymentCycles)
-    : computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment, paymentCadenceDays })
-  const missedCycleScore = interpolateThresholds(
-    Math.max(0, cycles),
-    RECOVERY_MISSED_CYCLE_THRESHOLDS
-  )
-  const delayScore = clamp(Math.max(overdueScore, missedCycleScore), 0, 1)
+function computeRecoveryOverdueScorePart(daysOverdue) {
+  const days = Math.max(0, Number(daysOverdue) || 0)
+  return clamp(days / RECOVERY_SCORE_OVERDUE_REFERENCE_DAYS, 0, 1)
+}
 
-  const behaviorScore = clamp(Number(paymentBehaviorScore) || 0, 0, 1)
-  const unpaidSignal = hasImpaye ? 1 : 0
-
+// Les autres champs eventuellement passes (cadence, comportement, impaye, montant prevu)
+// sont ignores : seuls le montant du et les jours de retard comptent.
+function computeSmartRecoveryScore({ dueBalance, daysOverdue } = {}) {
   const composite =
-    (RECOVERY_SCORE_WEIGHTS.debt_amount * debtScore) +
-    (RECOVERY_SCORE_WEIGHTS.delay_and_missed_cadence * delayScore) +
-    (RECOVERY_SCORE_WEIGHTS.payment_behavior * behaviorScore) +
-    (RECOVERY_SCORE_WEIGHTS.unpaid_signal * unpaidSignal)
-
+    (RECOVERY_SCORE_WEIGHTS.debt_amount * computeRecoveryDebtScorePart(dueBalance)) +
+    (RECOVERY_SCORE_WEIGHTS.overdue_days * computeRecoveryOverdueScorePart(daysOverdue))
   return roundScore(clamp(composite * 100, 0, 100))
 }
 
@@ -550,7 +524,9 @@ function buildDefaultProfile(clientRow = {}) {
       age_bucket_0_30: null,
       age_bucket_31_60: null,
       age_bucket_61_90: null,
-      age_bucket_90_plus: null
+      age_bucket_90_plus: null,
+      // Montant paye en trop (credit en faveur du client), 0 sinon.
+      client_credit_balance: null
     },
     payment_behavior: {
       last_payment_date: null,
@@ -1123,7 +1099,11 @@ async function loadRecoveryProfiles({
         creditNoteCodes.some(code => code.startsWith(String(payment.payment_code_bl))))
       .reduce((sum, payment) => sum + payment.payment_refunded, 0)
 
-    allocateRecoveryPayments({ invoices, payments: rawPayments, creditNotesTotal, refundsTotal })
+    const { unallocatedPool } = allocateRecoveryPayments({ invoices, payments: rawPayments, creditNotesTotal, refundsTotal })
+    // Paiements + avoirs non absorbes par les BL : le client a paye PLUS que ses BL. Ce
+    // n'est pas une dette (total_balance reste vide/0) mais un credit en sa faveur, expose
+    // pour ne pas le perdre (et pour que la reconciliation retrouve un solde negatif).
+    profile.credit.client_credit_balance = roundScore(Math.max(0, Number(unallocatedPool) || 0))
 
     const outstanding = invoices.filter(invoice => invoice.remaining > 0.009)
 
@@ -1588,7 +1568,11 @@ function buildRecoveryPlanRowsFromProfiles({
   const rows = [
     ...strictItems.map(item => buildRow(item, Number(item.profile.credit?.due_amount || 0), false)),
     ...relaxedOnlyItems.map(item => buildRow(item, Number(item.profile.legacy?.effective_due_balance || 0), true))
-  ].sort((left, right) => Number(right.score_ia || 0) - Number(left.score_ia || 0))
+  ].sort((left, right) =>
+    Number(right.score_ia || 0) - Number(left.score_ia || 0) ||
+    // A score egal (dette au plafond, retard au plafond) : la plus grosse dette d'abord.
+    Number(right.encours_credit || 0) - Number(left.encours_credit || 0)
+  )
 
   let recoveryFilterMode = 'strict'
   if (strictItems.length === 0 && relaxedOnlyItems.length > 0) {
@@ -1612,9 +1596,8 @@ module.exports = {
   RECOVERY_PAYMENT_SOURCE,
   RECOVERY_DEFAULT_GRACE_DAYS,
   RECOVERY_SCORE_WEIGHTS,
-  RECOVERY_DEBT_AMOUNT_THRESHOLDS,
-  RECOVERY_DELAY_DAYS_THRESHOLDS,
-  RECOVERY_MISSED_CYCLE_THRESHOLDS,
+  RECOVERY_SCORE_DEBT_REFERENCE_DT,
+  RECOVERY_SCORE_OVERDUE_REFERENCE_DAYS,
   addRoundedDays,
   allocateRecoveryPayments,
   applyRecoveryOutcomeAdjustmentsToProfiles,

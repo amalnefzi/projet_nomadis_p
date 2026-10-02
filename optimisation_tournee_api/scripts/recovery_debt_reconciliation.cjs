@@ -191,7 +191,108 @@ async function buildNaiveReferenceByClientId(clientRows, referenceDate) {
   const byClientId = new Map()
   for (const clientRow of clientRows) {
     const entry = byCode.get(String(clientRow.client_code).trim()) || { bl: 0, avoir: 0, paid: 0 }
-    byClientId.set(String(clientRow.client_id), round3(Math.max(0, entry.bl - entry.avoir - entry.paid)))
+    // Pas de plancher a 0 : un solde negatif = client qui a paye plus que ses BL.
+    byClientId.set(String(clientRow.client_id), round3(entry.bl - entry.avoir - entry.paid))
+  }
+  return byClientId
+}
+
+// Verification independante du MONTANT ECHU et du RETARD, BL par BL, en SQL. Uniquement
+// sur les clients "propres" : sans avoir, sans paiement negatif, chaque paiement rattache a
+// un BL (code exact ou + 'BA12') et aucun BL paye en trop. Pour eux le moteur n'a rien a
+// repartir (pas de FIFO) : son echu et son retard doivent etre identiques a ce calcul.
+// Regles : reste du BL = net_a_payer - paiements rattaches ; echeance = echeance du paiement
+// rattache (credit, puis traite, puis cheque) sinon date du BL + delai de paiement du client
+// (7 j si 0) ; echu = somme des restes dont l'echeance est passee ; retard = plus ancienne
+// echeance depassee parmi les BL non soldes.
+async function buildIndependentDueCheckByClientId(clientRows, referenceDate) {
+  const codes = [...new Set(clientRows.map(r => String(r.client_code).trim()).filter(Boolean))]
+  if (codes.length === 0) return new Map()
+  const placeholders = codes.map(() => '?').join(', ')
+  const validPayment = `p.deleted_at IS NULL AND p.date IS NOT NULL
+       AND (p.codeAnnulation IS NULL OR TRIM(p.codeAnnulation) = '') AND DATE(p.date) <= ?`
+  const docDate = "COALESCE(NULLIF(DATE(e.date),'0000-00-00'), DATE(e.created_at))"
+  const linked = "(TRIM(p.code_bl) = e.code OR CONCAT(TRIM(p.code_bl), 'BA12') = e.code)"
+
+  const blRows = await queryAsync(
+    `SELECT TRIM(e.client_code) AS client_code, e.code, ${docDate} AS doc_date,
+            CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3)) AS due,
+            (SELECT COALESCE(SUM(GREATEST(0, CAST(p.montant AS DECIMAL(15,3)) - CAST(COALESCE(p.credit, '0') AS DECIMAL(15,3)))), 0)
+               FROM paiements p WHERE ${validPayment} AND p.montant > 0
+                 AND p.client_code_trimmed = e.client_code_trimmed AND ${linked}) AS paid,
+            (SELECT DATE_FORMAT(MIN(DATE(COALESCE(p.date_echeance_credit, p.date_echeance_traite, p.date_echeance_cheque))), '%Y-%m-%d')
+               FROM paiements p WHERE ${validPayment} AND p.montant > 0
+                 AND p.client_code_trimmed = e.client_code_trimmed AND ${linked}) AS echeance
+     FROM entetecommercials e
+     WHERE e.deleted_at IS NULL
+       AND LOWER(TRIM(COALESCE(e.type, ''))) IN ('bl', 'blf')
+       AND (e.annule IS NULL OR TRIM(e.annule) IN ('', '0'))
+       AND ${docDate} <= ?
+       AND e.client_code_trimmed IN (${placeholders})`,
+    [referenceDate, referenceDate, referenceDate, ...codes]
+  )
+
+  const clientFlags = await queryAsync(
+    `SELECT TRIM(c.code) AS client_code,
+            CAST(COALESCE(c.delai_paiement, '0') AS DECIMAL(15,3)) AS delai,
+            (SELECT COUNT(*) FROM entetecommercials e
+              WHERE e.deleted_at IS NULL AND e.client_code_trimmed = TRIM(c.code)
+                AND LOWER(TRIM(COALESCE(e.type, ''))) = 'avoir' AND ${docDate} <= ?) AS nb_avoirs,
+            (SELECT COUNT(*) FROM paiements p
+              WHERE ${validPayment} AND p.client_code_trimmed = TRIM(c.code) AND p.montant < 0) AS nb_negatifs,
+            (SELECT COUNT(*) FROM paiements p
+              WHERE ${validPayment} AND p.client_code_trimmed = TRIM(c.code) AND p.montant > 0
+                AND NOT EXISTS (SELECT 1 FROM entetecommercials e
+                                WHERE e.deleted_at IS NULL AND e.client_code_trimmed = TRIM(c.code)
+                                  AND LOWER(TRIM(COALESCE(e.type, ''))) IN ('bl', 'blf')
+                                  AND ${linked})) AS nb_non_rattaches
+     FROM clients c
+     WHERE c.deleted_at IS NULL AND TRIM(c.code) IN (${placeholders})`,
+    [referenceDate, referenceDate, referenceDate, ...codes]
+  )
+
+  const dayMs = 86400000
+  const ref = Date.parse(`${referenceDate}T00:00:00Z`)
+  const toDays = iso => Math.floor((ref - Date.parse(`${iso}T00:00:00Z`)) / dayMs)
+  const addDays = (iso, n) => new Date(Date.parse(`${iso}T00:00:00Z`) + n * dayMs).toISOString().slice(0, 10)
+  const isoOf = value => (value instanceof Date
+    ? `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+    : String(value || '').slice(0, 10))
+
+  const blsByCode = new Map()
+  for (const row of (blRows || [])) {
+    const code = String(row.client_code).trim()
+    if (!blsByCode.has(code)) blsByCode.set(code, [])
+    blsByCode.get(code).push(row)
+  }
+
+  const byCode = new Map()
+  for (const flags of (clientFlags || [])) {
+    const code = String(flags.client_code).trim()
+    const bls = blsByCode.get(code) || []
+    const overpaid = bls.some(bl => Number(bl.paid) > Number(bl.due) + 0.01)
+    const clean = Number(flags.nb_avoirs) === 0 && Number(flags.nb_negatifs) === 0 &&
+      Number(flags.nb_non_rattaches) === 0 && !overpaid
+    if (!clean) { byCode.set(code, { clean: false }); continue }
+
+    const grace = Math.max(1, Math.round(Number(flags.delai) || 0) || 7)
+    let echu = 0
+    let retard = 0
+    for (const bl of bls) {
+      const remaining = Number(bl.due) - Number(bl.paid)
+      if (remaining <= 0.009) continue
+      const dueDate = (Number(bl.paid) > 0 && bl.echeance) ? isoOf(bl.echeance) : addDays(isoOf(bl.doc_date), grace)
+      const days = Math.max(0, toDays(dueDate))
+      if (days > 0) echu += remaining
+      if (days > retard) retard = days
+    }
+    byCode.set(code, { clean: true, echu: Math.round(echu * 10) / 10, retard })
+  }
+
+  const byClientId = new Map()
+  for (const clientRow of clientRows) {
+    const entry = byCode.get(String(clientRow.client_code).trim())
+    if (entry) byClientId.set(String(clientRow.client_id), entry)
   }
   return byClientId
 }
@@ -246,7 +347,8 @@ async function main() {
 
   const allRows = profiles.map(profile => {
     const info = infoByClientId.get(String(profile.client_id)) || {}
-    const computed = round3(Number(profile?.credit?.total_balance) || 0)
+    // Solde signe du moteur : dette - credit en faveur du client (paye en trop).
+    const computed = round3((Number(profile?.credit?.total_balance) || 0) - (Number(profile?.credit?.client_credit_balance) || 0))
     const hasReference = referenceByClientId.has(String(profile.client_id))
     const reference = round3(Number(referenceByClientId.get(String(profile.client_id))) || 0)
     const diff = round3(computed - reference)
@@ -304,6 +406,48 @@ async function main() {
         `${String(r.computed_total_balance).padStart(12)} | ` +
         `${String(r.reference_balance).padStart(12)} | ` +
         `${String(r.diff).padStart(12)} | ${r.nom}\n`
+      )
+    }
+  }
+
+  const creditClients = profiles.filter(p => Number(p?.credit?.client_credit_balance) > 0.009)
+  process.stdout.write(`Clients ayant paye en trop (credit en leur faveur) : ${creditClients.length}` +
+    ` (${round3(creditClients.reduce((s, p) => s + Number(p.credit.client_credit_balance), 0))} DT)\n`)
+
+  // Echu et retard : verification BL par BL independante du moteur (clients "propres").
+  const dueCheckByClientId = await buildIndependentDueCheckByClientId(clientRows, args.date)
+  const profileById = new Map(profiles.map(p => [String(p.client_id), p]))
+  const dueChecks = [...dueCheckByClientId.entries()]
+    .filter(([, check]) => check.clean)
+    .map(([clientId, check]) => {
+      const profile = profileById.get(clientId)
+      const engineDue = Math.round((Number(profile?.credit?.due_amount) || 0) * 10) / 10
+      const engineDelay = Number(profile?.credit?.days_past_due) || 0
+      return {
+        client_code: profile?.client_code || clientId,
+        echu_moteur: engineDue,
+        echu_sql: check.echu,
+        retard_moteur: engineDelay,
+        retard_sql: check.retard,
+        // Les deux cotes arrondissent au dixieme : 0,1 d'ecart = arrondi, pas une erreur.
+        echu_ok: Math.abs(engineDue - check.echu) <= 0.1 + 1e-9,
+        retard_ok: engineDelay === check.retard
+      }
+    })
+  const dueOk = dueChecks.filter(r => r.echu_ok).length
+  const delayOk = dueChecks.filter(r => r.retard_ok).length
+  process.stdout.write('\n=== Echu et retard (verification BL par BL, independante du moteur) ===\n')
+  process.stdout.write(`Clients verifiables (sans avoir ni paiement non rattache) : ${dueChecks.length}` +
+    ` / ${dueCheckByClientId.size}\n`)
+  process.stdout.write(`Montant echu identique : ${dueOk} / ${dueChecks.length}\n`)
+  process.stdout.write(`Retard identique       : ${delayOk} / ${dueChecks.length}\n`)
+  const dueOffenders = dueChecks.filter(r => !r.echu_ok || !r.retard_ok).slice(0, 15)
+  if (dueOffenders.length > 0) {
+    process.stdout.write('code        | echu moteur | echu SQL | retard moteur | retard SQL\n')
+    for (const r of dueOffenders) {
+      process.stdout.write(
+        `${String(r.client_code).padEnd(11)} | ${String(r.echu_moteur).padStart(11)} | ` +
+        `${String(r.echu_sql).padStart(8)} | ${String(r.retard_moteur).padStart(13)} | ${String(r.retard_sql).padStart(10)}\n`
       )
     }
   }
