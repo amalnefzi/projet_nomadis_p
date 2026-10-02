@@ -175,3 +175,17 @@ def test_incomplete_search_cannot_replace_better_valid_initial_coverage(monkeypa
     assert result['summary']['unique_clients_covered'] == 4
     assert result['summary']['missing_clients_count'] == 0
     assert result['meta']['solver_selection']['selection_reason'] == 'initial_plan_has_better_coverage'
+
+def test_recovery_output_keeps_balance_millimes():
+    clients = build_clients(1, allowed_codes=['C001'])
+    clients[0].update({'recovery_total_balance': 100.005, 'recovery_due_amount': 50.001, 'encours_credit': 50.001,
+                       'recovery_data_known': True, 'recovery_days_past_due': 5, 'recovery_expected_collection_amount': 10})
+    result = optimizer.solve_coverage_plan(base_payload(
+        clients, build_commercials(count=1, days=1, max_visits=2),
+        planning_days=1, planning_mode='recovery_coverage',
+    ))
+    assert result['status'] == 'success'
+    row = result['blocks'][0]['clients'][0]
+    assert row['recovery_total_balance'] == 100.005
+    assert row['recovery_due_amount'] == 50.001
+    assert result['blocks'][0]['overdue_balance_total'] == 50.001

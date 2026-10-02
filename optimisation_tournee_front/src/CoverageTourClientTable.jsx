@@ -90,8 +90,8 @@ export default function CoverageTourClientTable({ block }) {
                 </td>
                 <td>
                   <div className="coverage-priority-stack">
-                    <span>Credit total : {formatNullableCurrency(row.totalBalance)}</span>
-                    <span>Credit echu : {formatNullableCurrency(row.dueAmount)}</span>
+                    <span>Credit total : {formatNullableCurrency(row.totalBalance, 3)}</span>
+                    <span>Credit echu : {formatNullableCurrency(row.dueAmount, 3)}</span>
                     <span>Retard : {row.overdueDays == null ? 'Non disponible' : `${formatInteger(row.overdueDays)} j`}</span>
                     {row.hasImpaye ? (
                       <span className="coverage-inline-badge coverage-inline-badge-warn">Impaye signale</span>
@@ -138,7 +138,7 @@ export default function CoverageTourClientTable({ block }) {
                     <span>Raison : {renderCollectionReason(row.expectedCollectionReason)}</span>
                     {!notEstimable ? (
                       <span>
-                        Reste apres paiement estime : {formatNullableCurrency(row.remainingBalanceAfterExpectedPayment)}
+                        Reste apres paiement estime : {formatNullableCurrency(row.remainingBalanceAfterExpectedPayment, 3)}
                       </span>
                     ) : null}
                   </div>

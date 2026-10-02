@@ -39,7 +39,7 @@ const OUTCOME_NOT_RECORDED = 'OUTCOME_NOT_RECORDED'
 const ALL_RECOVERY_OUTCOMES = Object.freeze([...RECOVERY_VISIT_OUTCOMES, OUTCOME_NOT_RECORDED])
 
 const OUTCOMES_WITH_AMOUNT = new Set(['PAID_FULLY', 'PAID_PARTIALLY'])
-const RECONCILIATION_TOLERANCE_TND = 0.01
+const RECONCILIATION_TOLERANCE_TND = 0.0005
 const DEFAULT_FOLLOW_UP_DAYS = 7
 const PROMISED_FALLBACK_DAYS = 3
 const ABSENT_FOLLOW_UP_DAYS = 2
@@ -720,7 +720,7 @@ async function recordRecoveryVisitOutcome(queryExecutor, {
 // Reconciliation partielle : seule la part du montant declare pas encore couverte par les
 // `paiements` saisis depuis la visite reste soustraite. Effet de bord opportuniste :
 // `reconciled_at` est rempli quand la compta couvre tout le montant declare.
-async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [], referenceDate = null } = {}) {
+async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [], referenceDate = null, strictFinancialReads = false } = {}) {
   const normalizedCodes = [...new Set(
     (Array.isArray(clientCodes) ? clientCodes : []).map(normalizeText).filter(Boolean)
   )]
@@ -775,7 +775,7 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
       const codePlaceholders = candidateCodes.map(() => '?').join(', ')
       const paymentDayRows = await queryExecutor(
         `SELECT TRIM(p.client_code) AS client_code, DATE(p.date) AS pay_date,
-                CAST(COALESCE(SUM(CAST(COALESCE(p.montant, '0') AS DECIMAL(15,3))), 0) AS DECIMAL(15,3)) AS day_total
+                CAST(COALESCE(SUM(GREATEST(0, CAST(COALESCE(p.montant, '0') AS DECIMAL(15,3)) - GREATEST(0, CAST(COALESCE(p.credit, '0') AS DECIMAL(15,3))))), 0) AS DECIMAL(15,3)) AS day_total
          FROM paiements p
          WHERE ${buildValidRecoveryPaymentSqlCondition('p')}
            AND DATE(p.date) >= ?
@@ -795,7 +795,8 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
         })
       })
     } catch (error) {
-      // Table absente / requete impossible : rien n'est couvert (comportement inchange).
+      if (strictFinancialReads) throw error
+      // Legacy readers retain their fallback; planning must fail closed.
     }
 
     const reconciledIds = []

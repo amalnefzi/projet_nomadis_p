@@ -466,23 +466,23 @@ function applyRecoveryOutcomeAdjustmentsToProfiles(profiles = [], outcomeAdjustm
     const oldTotal = Math.max(0, Number(profile.credit?.total_balance) || 0)
     if (oldTotal <= 0) return
 
-    const newTotal = roundScore(Math.max(0, oldTotal - declared))
+    const newTotal = roundMoney(Math.max(0, oldTotal - declared))
     const scale = oldTotal > 0 ? newTotal / oldTotal : 0
     const oldDue = Math.max(0, Number(profile.credit?.due_amount) || 0)
-    const newDue = roundScore(clamp(oldDue - declared, 0, newTotal))
+    const newDue = roundMoney(clamp(oldDue - declared, 0, newTotal))
 
     profile.credit.total_balance = newTotal
     profile.credit.total_credit_balance = newTotal
     profile.credit.due_amount = newDue
     profile.credit.due_credit_balance = newDue
-    profile.credit.age_bucket_0_30 = roundScore((Number(profile.credit.age_bucket_0_30) || 0) * scale)
-    profile.credit.age_bucket_31_60 = roundScore((Number(profile.credit.age_bucket_31_60) || 0) * scale)
-    profile.credit.age_bucket_61_90 = roundScore((Number(profile.credit.age_bucket_61_90) || 0) * scale)
-    profile.credit.age_bucket_90_plus = roundScore((Number(profile.credit.age_bucket_90_plus) || 0) * scale)
+    profile.credit.age_bucket_0_30 = roundMoney((Number(profile.credit.age_bucket_0_30) || 0) * scale)
+    profile.credit.age_bucket_31_60 = roundMoney((Number(profile.credit.age_bucket_31_60) || 0) * scale)
+    profile.credit.age_bucket_61_90 = roundMoney((Number(profile.credit.age_bucket_61_90) || 0) * scale)
+    profile.credit.age_bucket_90_plus = roundMoney((Number(profile.credit.age_bucket_90_plus) || 0) * scale)
 
     profile.legacy = profile.legacy || {}
-    profile.legacy.effective_due_balance = roundScore(newDue > 0 ? newDue : newTotal)
-    profile.legacy.severe_overdue_balance = roundScore((Number(profile.legacy.severe_overdue_balance) || 0) * scale)
+    profile.legacy.effective_due_balance = roundMoney(newDue > 0 ? newDue : newTotal)
+    profile.legacy.severe_overdue_balance = roundMoney((Number(profile.legacy.severe_overdue_balance) || 0) * scale)
     if (newTotal <= 0) {
       profile.legacy.is_due_today = 0
     }
@@ -494,7 +494,7 @@ function applyRecoveryOutcomeAdjustmentsToProfiles(profiles = [], outcomeAdjustm
       const cappedToday = roundScore(clamp(Number(estimatedToday), 0, newTotal))
       profile.recovery.expected_collection_today = cappedToday
       profile.recovery.expected_collection_amount = cappedToday
-      profile.recovery.remaining_balance_after_expected_payment = roundScore(Math.max(0, newTotal - cappedToday))
+      profile.recovery.remaining_balance_after_expected_payment = roundMoney(Math.max(0, newTotal - cappedToday))
       profile.legacy.likely_recovery_amount = cappedToday
       const likelihood = Number(profile.recovery.payment_likelihood)
       if (Number.isFinite(likelihood) && likelihood > 0) {
@@ -1103,9 +1103,9 @@ async function loadRecoveryProfiles({
     // Paiements + avoirs non absorbes par les BL : le client a paye PLUS que ses BL. Ce
     // n'est pas une dette (total_balance reste vide/0) mais un credit en sa faveur, expose
     // pour ne pas le perdre (et pour que la reconciliation retrouve un solde negatif).
-    profile.credit.client_credit_balance = roundScore(Math.max(0, Number(unallocatedPool) || 0))
+    profile.credit.client_credit_balance = roundMoney(Math.max(0, Number(unallocatedPool) || 0))
 
-    const outstanding = invoices.filter(invoice => invoice.remaining > 0.009)
+    const outstanding = invoices.filter(invoice => invoice.remaining > 0)
 
     if (outstanding.length > 0) {
       let totalBalance = 0
@@ -1157,24 +1157,24 @@ async function loadRecoveryProfiles({
       const daysToDue = daysSinceOldestDebt == null ? 0 : Math.max(0, graceDays - daysSinceOldestDebt)
 
       profile.credit = {
-        total_balance: roundScore(totalBalance),
-        total_credit_balance: roundScore(totalBalance),
-        due_amount: roundScore(dueAmount),
-        due_credit_balance: roundScore(dueAmount),
+        total_balance: roundMoney(totalBalance),
+        total_credit_balance: roundMoney(totalBalance),
+        due_amount: roundMoney(dueAmount),
+        due_credit_balance: roundMoney(dueAmount),
         oldest_credit_date: oldestCreditDate,
         last_credit_date: lastCreditDate,
         days_past_due: maxDocPastDue,
-        age_bucket_0_30: roundScore(overdue0to30),
-        age_bucket_31_60: roundScore(overdue31to60),
-        age_bucket_61_90: roundScore(overdue61to90),
-        age_bucket_90_plus: roundScore(overdue90plus)
+        age_bucket_0_30: roundMoney(overdue0to30),
+        age_bucket_31_60: roundMoney(overdue31to60),
+        age_bucket_61_90: roundMoney(overdue61to90),
+        age_bucket_90_plus: roundMoney(overdue90plus)
       }
       profile.sources.credit = RECOVERY_CREDIT_SOURCE
-      profile.legacy.effective_due_balance = roundScore(effectiveDueBalance)
+      profile.legacy.effective_due_balance = roundMoney(effectiveDueBalance)
       profile.legacy.nb_docs_credit = outstanding.length
       profile.legacy.avg_credit_amount = outstanding.length > 0 ? roundScore(totalOriginal / outstanding.length) : null
       profile.legacy.max_credit_amount = roundScore(maxOriginal)
-      profile.legacy.severe_overdue_balance = roundScore(severeOverdueBalance)
+      profile.legacy.severe_overdue_balance = roundMoney(severeOverdueBalance)
       profile.legacy.overdue_weighted_ratio = totalBalance > 0
         ? clamp(((overdue0to30 * 0.25) + (overdue31to60 * 0.55) + (overdue61to90 * 0.8) + (overdue90plus * 1.0)) / totalBalance, 0, 1)
         : null
@@ -1361,8 +1361,8 @@ async function loadRecoveryProfiles({
       // 0 quand non estimable (jamais la dette).
       profile.recovery.expected_collection_amount = estimation.amount === null ? 0 : estimation.amount
       profile.recovery.remaining_balance_after_expected_payment = estimation.amount === null
-        ? roundScore(totalBalanceValue)
-        : roundScore(Math.max(0, totalBalanceValue - estimation.amount))
+        ? roundMoney(totalBalanceValue)
+        : roundMoney(Math.max(0, totalBalanceValue - estimation.amount))
       // likely_recovery_amount conserve pour compat ; = estimation du jour (ou 0).
       profile.legacy.likely_recovery_amount = estimation.amount === null ? 0 : estimation.amount
 
@@ -1468,7 +1468,7 @@ function buildRecoveryPlanRowsFromProfiles({
     const weightedCollectionForTotal = weightedCollection === null ? 0 : Number(weightedCollection)
     const totalBalanceValue = Number(profile.credit?.total_balance ?? selectedDueBalance)
     const remainingAfterPayment = profile.recovery?.remaining_balance_after_expected_payment
-      ?? roundScore(Math.max(0, totalBalanceValue - expectedCollectionForTotal))
+      ?? roundMoney(Math.max(0, totalBalanceValue - expectedCollectionForTotal))
     // Score deterministe : distance (item.distance_km) et montant prevu N'entrent PAS dans le score.
     const scoreIa = computeSmartRecoveryScore({
       dueBalance: selectedDueBalance,
@@ -1509,7 +1509,7 @@ function buildRecoveryPlanRowsFromProfiles({
       longitude: clientRow.longitude ?? null,
       canonical_client_key: profile.client_id,
       // Dette : distincte du montant prevu.
-      encours_credit: roundScore(selectedDueBalance),
+      encours_credit: roundMoney(selectedDueBalance),
       encours_total: profile.credit?.total_balance,
       total_credit_balance: profile.credit?.total_credit_balance ?? profile.credit?.total_balance ?? null,
       due_credit_balance: profile.credit?.due_credit_balance ?? profile.credit?.due_amount ?? null,

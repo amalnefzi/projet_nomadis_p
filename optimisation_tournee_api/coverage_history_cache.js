@@ -542,7 +542,8 @@ class CoverageHistoryCache {
     key,
     type,
     build,
-    metrics = null
+    metrics = null,
+    bypass = false
   } = {}) {
     if (typeof build !== 'function') {
       throw new TypeError('CoverageHistoryCache requires a build function')
@@ -550,7 +551,7 @@ class CoverageHistoryCache {
 
     const keyHash = key ? this.buildKeyHash(key) : ''
 
-    if (!key || this.disabled) {
+    if (!key || this.disabled || bypass) {
       const startedAt = Date.now()
       const value = await build()
       const buildMs = Date.now() - startedAt

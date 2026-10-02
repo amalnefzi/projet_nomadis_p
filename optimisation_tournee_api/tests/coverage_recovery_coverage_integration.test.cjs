@@ -118,6 +118,7 @@ function createRecoveryPlanningDependencies({
     fetchCoverageCommercialCapacityProfiles: async () => new Map(),
     fetchCoverageValidatedVisitCapacityProfiles: async () => new Map(),
     loadRecoveryProfiles: async () => recoveryProfiles,
+    loadRecoveryOutcomeAdjustments: async () => new Map(),
     loadCoveragePurchasePredictionProfiles: async args => {
       if (typeof onPurchasePredictionLoad === 'function') {
         onPurchasePredictionLoad(args)
@@ -163,8 +164,8 @@ test('maps known recovery profile fields for coverage payloads', () => {
   })
 
   assert.deepEqual(mapped, {
-    recovery_total_balance: 1200.5,
-    recovery_total_credit_balance: 1200.5,
+    recovery_total_balance: 1200.456,
+    recovery_total_credit_balance: 1200.456,
     recovery_due_amount: 800.2,
     recovery_due_credit_balance: 800.2,
     recovery_days_past_due: 17,
@@ -181,7 +182,7 @@ test('maps known recovery profile fields for coverage payloads', () => {
     recovery_expected_collection_today: 187.6,
     recovery_expected_collection_confidence: 'medium',
     recovery_expected_collection_reason: 'usual_payment_amount_with_catch_up',
-    recovery_remaining_balance_after_expected_payment: 1012.9,
+    recovery_remaining_balance_after_expected_payment: 1012.91,
     recovery_expected_collection_amount: 187.6,
     recovery_priority_score: 91.4,
     recovery_has_impaye: false,
@@ -1459,4 +1460,44 @@ test('dashboard recouvrement: capacite par defaut = capacite historique du comme
   })
   assert.equal(noHistory.applied, false)
   assert.equal(noHistory.max_clients, null)
+})
+
+test('recovery cache rebuilds financial context on every request and retries after financial read failure', async () => {
+  const { RecoveryOptimizerCache } = require('../recovery_optimizer_cache')
+  const cache = new RecoveryOptimizerCache()
+  const body = { planning_mode: 'recovery_coverage', planning_start_date: '2026-08-03', planning_days: 1, working_days: [1] }
+  let revision = 'first', contextCalls = 0, optimizerCalls = 0
+  const deps = createRecoveryPlanningDependencies({
+    clients: [createCoverageClient({ client_id: '1', client_code: '00152' })],
+    recoveryProfiles: [createRecoveryProfile({ client_id: '1', client_code: '00152', due_amount: 120, total_balance: 120 })]
+  })
+  const overrides = {
+    recoveryOptimizerCache: cache, loadRecoverySourceRevision: async () => revision,
+    buildCoveragePlanningContext: async (request, unused, runtime) => {
+      contextCalls++
+      return __testables.buildCoveragePlanningContext(request, deps, runtime)
+    },
+    fetchOrToolsCoveragePlan: async payload => {
+      optimizerCalls++
+      const date = payload.commercials[0].available_dates[0]
+      return { data: { status: 'success', summary: { clients_to_cover: 1, unique_clients_covered: 1, missing_clients_count: 0 },
+        blocks: [{ slot_id: `${date}::C01`, date, commercial_code: 'C01', clients_count: 1, clients: [{ client_id: '1', client_code: '00152' }] }],
+        diagnostics: {}, analysis: { status: 'feasible' } } }
+    }
+  }
+  await __testables.generateCoveragePlanResponse(body, overrides)
+  const hit = await __testables.generateCoveragePlanResponse(body, overrides)
+  assert.equal(hit.payload.meta.recovery_plan_cache.status, 'hit')
+  assert.equal(contextCalls, 2)
+  assert.equal(optimizerCalls, 1)
+  deps.loadRecoveryOutcomeAdjustments = async () => { throw Error('offline') }
+  await assert.rejects(__testables.generateCoveragePlanResponse(body, overrides), /encaissements declares impossible/)
+  assert.equal(optimizerCalls, 1)
+  deps.loadRecoveryOutcomeAdjustments = async () => new Map()
+  revision = 'one-millime-payment-edit'
+  await __testables.generateCoveragePlanResponse(body, overrides)
+  assert.equal(optimizerCalls, 2)
+  deps.loadRecoveryProfiles = async () => [{ diagnostics: { payment_query_failed: true } }]
+  await assert.rejects(__testables.generateCoveragePlanResponse(body, overrides), /paiements impossible/)
+  assert.equal(optimizerCalls, 2)
 })

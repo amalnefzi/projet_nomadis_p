@@ -625,11 +625,11 @@ export function buildCoverageDetailHeaderModel(block = {}, routePlan = null) {
       : formatNullableCurrency(block.expected_collection_total),
     totalCreditBalanceLabel: totalCreditBalanceTotal == null
       ? 'Non disponible'
-      : formatNullableCurrency(totalCreditBalanceTotal),
+      : formatNullableCurrency(totalCreditBalanceTotal, 3),
     totalCreditBalanceTotal,
     overdueBalanceLabel: block?.overdue_balance_total == null
       ? 'Non disponible'
-      : formatNullableCurrency(block.overdue_balance_total),
+      : formatNullableCurrency(block.overdue_balance_total, 3),
     distanceLabel: driveDistance != null
       ? formatDistanceMeters(driveDistance)
       : formatDistanceKm(block?.estimated_distance_km || 0),

@@ -1810,7 +1810,7 @@ def summarize_recovery_clients(clients: list[NormalizedClient]) -> dict[str, Any
         "recovery_data_known_count": known_count,
         "recovery_data_unknown_count": unknown_count,
         "expected_collection_total": round(sum(expected_collection_values), 2) if expected_collection_values else (None if unknown_count > 0 else 0.0),
-        "overdue_balance_total": round(sum(overdue_balance_values), 2) if overdue_balance_values else (None if unknown_count > 0 else 0.0),
+        "overdue_balance_total": round(sum(overdue_balance_values), 3) if overdue_balance_values else (None if unknown_count > 0 else 0.0),
         "high_recovery_priority_count": high_priority_count,
         "recovery_completeness": unknown_count == 0
     }
@@ -6866,8 +6866,8 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
                 "predicted_products": client.predicted_products,
                 "purchase_prediction_known": client.purchase_prediction_known,
                 "purchase_prediction_source": client.purchase_prediction_source,
-                "recovery_total_balance": round(client.recovery_total_balance, 2) if is_known_recovery_number(client.recovery_total_balance) else None,
-                "recovery_due_amount": round(client.recovery_due_amount, 2) if is_known_recovery_number(client.recovery_due_amount) else None,
+                "recovery_total_balance": round(client.recovery_total_balance, 3) if is_known_recovery_number(client.recovery_total_balance) else None,
+                "recovery_due_amount": round(client.recovery_due_amount, 3) if is_known_recovery_number(client.recovery_due_amount) else None,
                 "recovery_days_past_due": client.recovery_days_past_due,
                 "recovery_expected_next_payment_date": client.recovery_expected_next_payment_date,
                 "recovery_days_since_expected_payment": client.recovery_days_since_expected_payment,

@@ -161,7 +161,7 @@ function createStore() {
         .filter(p => codes.has(p.client_code) && p.date >= sinceDate && p.date <= referenceDate)
         .forEach(p => {
           const key = `${p.client_code}::${p.date}`
-          byKey.set(key, (byKey.get(key) || 0) + p.montant)
+          byKey.set(key, (byKey.get(key) || 0) + Math.max(0, p.montant - Math.max(0, p.credit || 0)))
         })
       return [...byKey.entries()].map(([key, day_total]) => {
         const [client_code, pay_date] = key.split('::')
@@ -461,4 +461,37 @@ test('loadRecoveryOutcomeAdjustments: dates renvoyees par mysql2 en objets Date 
   assert.equal(adjustments.get('Z1').last_visit_date, '2026-10-01')
   assert.equal(adjustments.get('Z1').declared_unreconciled_amount, 0)
   assert.deepEqual(updates, [[7]])
+})
+
+
+test('reconciliation uses actual cash and retains one unpaid millime', async () => {
+  const store = createStore()
+  const code = await seedTour(store, { clients: STOPS })
+  await recordRecoveryVisitOutcome(store.queryExecutor, {
+    tourneeCode: code, clientCode: 'A1', commercialCode: 'C09', outcome: 'PAID_PARTIALLY',
+    amount_collected: 150, visit_date_actual: '2026-09-09'
+  })
+  store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 200, credit: 50.001 })
+  const adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
+    clientCodes: ['A1'], referenceDate: '2026-09-12'
+  })
+  assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0.001)
+  assert.equal(adjustments.get('A1').declared_covered_by_accounting_amount, 149.999)
+  assert.equal([...store.outcomes.values()].find(row => row.client_code === 'A1').reconciled_at, null)
+})
+
+test('strict financial planning rejects a failed accounting reconciliation query', async () => {
+  const store = createStore()
+  const code = await seedTour(store, { clients: STOPS })
+  await recordRecoveryVisitOutcome(store.queryExecutor, {
+    tourneeCode: code, clientCode: 'A1', commercialCode: 'C09', outcome: 'PAID_PARTIALLY',
+    amount_collected: 150, visit_date_actual: '2026-09-09'
+  })
+  const query = async (sql, params) => {
+    if (sql.includes('FROM paiements p')) throw Error('accounting offline')
+    return store.queryExecutor(sql, params)
+  }
+  await assert.rejects(loadRecoveryOutcomeAdjustments(query, {
+    clientCodes: ['A1'], referenceDate: '2026-09-12', strictFinancialReads: true
+  }), /accounting offline/)
 })

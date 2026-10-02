@@ -5,6 +5,8 @@ const express = require('express')
 const mysql = require('mysql2')
 const cors = require('cors')
 const fs = require('fs')
+const { RecoveryOptimizerCache, loadRecoverySourceRevision } = require('./recovery_optimizer_cache')
+const recoveryOptimizerCache = new RecoveryOptimizerCache()
 const {
   computeAdjustedTargetMaxVisits,
   resolveCoverageSlotCapacity
@@ -2559,9 +2561,9 @@ function resolveCoveragePlanningWindow({
   }
 }
 
-async function fetchCommercialOptions() {
+async function fetchCommercialOptions({ fresh = false } = {}) {
   const now = Date.now()
-  if (commercialOptionsCache.data !== null && commercialOptionsCache.expiresAt > now) {
+  if (!fresh && commercialOptionsCache.data !== null && commercialOptionsCache.expiresAt > now) {
     return commercialOptionsCache.data
   }
 
@@ -3267,6 +3269,10 @@ function assertCoverageConstraintResult(payload = {}, result = {}) {
   })
 }
 
+function roundRecoveryMoney(value) {
+  return Math.round((Number(value) || 0) * 1000) / 1000
+}
+
 function buildCoverageRecoveryPayloadFields(profile = null) {
   const credit = profile?.credit || {}
   const paymentBehavior = profile?.payment_behavior || {}
@@ -3306,16 +3312,16 @@ function buildCoverageRecoveryPayloadFields(profile = null) {
   return {
     // Dette : deux valeurs distinctes du montant prevu aujourd'hui.
     recovery_total_balance: Number.isFinite(totalBalance)
-      ? roundScore(Math.max(0, totalBalance))
+      ? roundRecoveryMoney(Math.max(0, totalBalance))
       : null,
     recovery_total_credit_balance: Number.isFinite(totalBalance)
-      ? roundScore(Math.max(0, totalBalance))
+      ? roundRecoveryMoney(Math.max(0, totalBalance))
       : null,
     recovery_due_amount: Number.isFinite(dueAmount)
-      ? roundScore(Math.max(0, dueAmount))
+      ? roundRecoveryMoney(Math.max(0, dueAmount))
       : null,
     recovery_due_credit_balance: Number.isFinite(dueAmount)
-      ? roundScore(Math.max(0, dueAmount))
+      ? roundRecoveryMoney(Math.max(0, dueAmount))
       : null,
     recovery_days_past_due: Number.isFinite(daysPastDue)
       ? Math.max(0, Math.round(daysPastDue))
@@ -3351,7 +3357,7 @@ function buildCoverageRecoveryPayloadFields(profile = null) {
     recovery_expected_collection_confidence: String(recovery.expected_collection_confidence || 'not_estimable'),
     recovery_expected_collection_reason: String(recovery.expected_collection_reason || 'insufficient_payment_history'),
     recovery_remaining_balance_after_expected_payment: Number.isFinite(remainingAfterPayment)
-      ? roundScore(Math.max(0, remainingAfterPayment))
+      ? roundRecoveryMoney(Math.max(0, remainingAfterPayment))
       : null,
     // Alias retro-compatible (0 quand non estimable, jamais la dette).
     recovery_expected_collection_amount: expectedCollectionTodayKnown
@@ -3413,13 +3419,15 @@ async function fetchCoverageCommercialCapacityProfiles(commercialCodes = [], sta
     logicalSchemaVersion: COVERAGE_HISTORY_SCHEMA_VERSION,
     sqlVersion: 'sales_capacity_profiles_sql_v2',
     codeVersion: COVERAGE_HISTORY_CODE_VERSION,
-    dataVersion: COVERAGE_DATA_VERSION
+    dataVersion: COVERAGE_DATA_VERSION,
+    ...(options.historySourceRevision ? { extraContext: { source_revision: options.historySourceRevision } } : {})
   })
 
   return coverageHistoryCache.getOrCreate({
     key: cacheKey,
     type: 'sales_profiles',
     metrics: options.cacheMetrics,
+    bypass: Boolean(options.historyCacheBypass),
     build: async () => {
       return runCoveragePerfStage(options.perfTracker, 'load_sales_profiles', async () => {
         const commercialFilter = buildInClause(
@@ -3486,13 +3494,15 @@ async function fetchCoverageValidatedVisitCapacityProfiles(commercialCodes = [],
     logicalSchemaVersion: COVERAGE_HISTORY_SCHEMA_VERSION,
     sqlVersion: 'validated_visit_profiles_sql_v2',
     codeVersion: COVERAGE_HISTORY_CODE_VERSION,
-    dataVersion: COVERAGE_DATA_VERSION
+    dataVersion: COVERAGE_DATA_VERSION,
+    ...(options.historySourceRevision ? { extraContext: { source_revision: options.historySourceRevision } } : {})
   })
 
   return coverageHistoryCache.getOrCreate({
     key: cacheKey,
     type: 'validated_visit_profiles',
     metrics: options.cacheMetrics,
+    bypass: Boolean(options.historyCacheBypass),
     build: async () => {
       return runCoveragePerfStage(options.perfTracker, 'load_validated_visits', async () => {
         const commercialFilter = buildInClause(
@@ -4366,6 +4376,8 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     fetchLoggedAiPredictions: fetchLoggedAiPredictionsImpl = fetchLoggedAiPredictions
   } = dependencyOverrides || {}
   const perfTracker = runtimeOptions?.perfTracker || null
+  const historySourceRevision = runtimeOptions.recoverySourceRevision?.history || runtimeOptions.recoverySourceRevision || null
+  const historyCacheBypass = Boolean(runtimeOptions.historyCacheBypass)
   const precheckOnly = Boolean(runtimeOptions?.precheckOnly)
   const planningMode = resolveCoveragePlanningMode(rawBody.planning_mode)
   const isSalesCoverageMode = planningMode === COVERAGE_PLANNING_MODE_SALES
@@ -4435,7 +4447,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     }
   }
 
-  const allCommercials = await fetchCommercialOptionsImpl()
+  const allCommercials = await fetchCommercialOptionsImpl({ fresh: Boolean(historySourceRevision) })
   const selectedCommercials = selectedCommercialCodes.length
     ? allCommercials.filter(item => selectedCommercialCodes.includes(item.value))
     : allCommercials
@@ -4489,7 +4501,9 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     allCommercialsSelected: clientScope.allCommercialsSelected,
     clientScope,
     cacheMetrics: coverageHistoryCacheMetrics,
-    perfTracker
+    perfTracker,
+    historySourceRevision,
+    historyCacheBypass
   })
   const dedupedClientResult = coverageClientDirectory.dedupedClientResult
   const historyMatchDiagnostics = coverageClientDirectory.historySnapshot.diagnostics
@@ -4512,10 +4526,14 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
           clientCodes: clients
             .map(client => client.client_code ?? client.nbr_client ?? client.code)
             .filter(Boolean),
-          referenceDate: startDate
+          referenceDate: startDate,
+          strictFinancialReads: Boolean(runtimeOptions.strictFinancialReads)
         })
       )
     } catch (error) {
+      if (runtimeOptions.strictFinancialReads) {
+        throw new Error('Lecture des encaissements declares impossible : generation du plan annulee.')
+      }
       outcomeAdjustmentsByClientCode = null
     }
 
@@ -4530,6 +4548,9 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
         outcomeAdjustmentsByClientCode
       })
     )
+    if (loadedRecoveryProfiles.some(profile => profile?.diagnostics?.payment_query_failed)) {
+      throw new Error('Lecture des paiements impossible : generation du plan annulee.')
+    }
     const recoveryClassification = await runCoveragePerfStage(
       perfTracker,
       'classify_recovery_profiles',
@@ -4673,12 +4694,12 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     fetchCoverageCommercialCapacityProfilesImpl(
       selectedCommercials.map(item => item.value),
       startDate,
-      { cacheMetrics: coverageHistoryCacheMetrics, perfTracker }
+      { cacheMetrics: coverageHistoryCacheMetrics, perfTracker, historySourceRevision, historyCacheBypass }
     ),
     fetchCoverageValidatedVisitCapacityProfilesImpl(
       selectedCommercials.map(item => item.value),
       startDate,
-      { cacheMetrics: coverageHistoryCacheMetrics, perfTracker }
+      { cacheMetrics: coverageHistoryCacheMetrics, perfTracker, historySourceRevision, historyCacheBypass }
     )
   ])
   const capacityModeContext = resolveCoverageCapacityMode({
@@ -5989,13 +6010,15 @@ async function buildCoverageClientHistorySnapshot(activeClients = [], startDate 
     logicalSchemaVersion: COVERAGE_HISTORY_SCHEMA_VERSION,
     sqlVersion: 'client_history_snapshot_sql_v3',
     codeVersion: COVERAGE_HISTORY_CODE_VERSION,
-    dataVersion: COVERAGE_DATA_VERSION
+    dataVersion: COVERAGE_DATA_VERSION,
+    ...(options.historySourceRevision ? { extraContext: { source_revision: options.historySourceRevision } } : {})
   })
 
   return coverageHistoryCache.getOrCreate({
     key: cacheKey,
     type: 'client_history',
     metrics: options.cacheMetrics,
+    bypass: Boolean(options.historyCacheBypass),
     build: async () => {
       return runCoveragePerfStage(options.perfTracker, 'load_client_history', async () => {
         const activeIndexes = buildActiveClientIndexes(activeClients)
@@ -6227,7 +6250,9 @@ async function fetchCoverageActiveClients({
   allCommercialsSelected = false,
   clientScope = null,
   cacheMetrics = null,
-  perfTracker = null
+  perfTracker = null,
+  historySourceRevision = null,
+  historyCacheBypass = false
 } = {}) {
   const rawClients = await runCoveragePerfStage(perfTracker, 'load_active_clients', async () => queryAsync(`
     SELECT
@@ -6239,6 +6264,7 @@ async function fetchCoverageActiveClients({
       c.delegation,
       c.region,
       c.potentiel,
+      c.delai_paiement,
       c.adresse_facturation AS adresse,
       c.latitude,
       c.longitude
@@ -6252,7 +6278,12 @@ async function fetchCoverageActiveClients({
   const historySnapshot = await buildCoverageClientHistorySnapshot(
     dedupedClientResult.rows,
     startDate,
-    { cacheMetrics, perfTracker }
+    {
+      cacheMetrics, perfTracker, historyCacheBypass,
+      historySourceRevision: historySourceRevision
+        ? `${historySourceRevision}:${computeStableObjectHash(rawClients)}`
+        : null
+    }
   )
   const selectedClientIdSet = new Set(
     (Array.isArray(selectedClientIds) ? selectedClientIds : [])
@@ -10343,7 +10374,21 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
     ? dependencyOverrides.computeStableObjectHash
     : computeStableObjectHash
 
-  const planningContext = await buildPlanningContextImpl(rawBody, {}, { perfTracker })
+  const isRecoveryRequest = resolveCoveragePlanningMode(rawBody.planning_mode) === COVERAGE_PLANNING_MODE_RECOVERY
+  let recoverySourceRevision = null
+  if (isRecoveryRequest && (buildPlanningContextImpl === buildCoveragePlanningContext || dependencyOverrides.loadRecoverySourceRevision)) {
+    try {
+      recoverySourceRevision = await runCoveragePerfStage(perfTracker, 'read_recovery_source_revision', () =>
+        (dependencyOverrides.loadRecoverySourceRevision || loadRecoverySourceRevision)(queryAsync))
+    } catch (error) {
+      console.warn('[RECOVERY_PLAN_CACHE] Source revision unavailable; all recovery caches bypassed.')
+    }
+  }
+  const planningContext = await buildPlanningContextImpl(rawBody, {}, {
+    perfTracker, recoverySourceRevision,
+    historyCacheBypass: isRecoveryRequest && !recoverySourceRevision,
+    strictFinancialReads: true
+  })
   if (planningContext.invalidResponse) {
     perfTracker.mark('total', totalStartedAt)
     return {
@@ -10364,11 +10409,37 @@ async function generateCoveragePlanResponse(rawBody = {}, dependencyOverrides = 
     strict_ca: planningContext.strictCa || planningContext.minDailyCaPerCommercial > 0,
     include_feasibility_analysis: true
   }
-  const optimizerResponse = await runCoveragePerfStage(perfTracker, 'call_python', async () => fetchCoveragePlanImpl(optimizerPayload))
+  const optimizerCacheResult = await runCoveragePerfStage(perfTracker, 'load_recovery_optimizer_cache', () =>
+    (dependencyOverrides.recoveryOptimizerCache || recoveryOptimizerCache).getOrCreate({
+      payload: optimizerPayload,
+      sourceRevision: recoverySourceRevision,
+      enabled: isRecoveryRequest && !isCoveragePerfDebugEnabled() &&
+        !parseBooleanEnv(process.env.RECOVERY_PLAN_CACHE_DISABLED, false) && !runtimeOptions.disableRecoveryCache &&
+        !parseBooleanFlag(rawBody.force_refresh, false),
+      build: async () => {
+        const response = await runCoveragePerfStage(perfTracker, 'call_python', () => fetchCoveragePlanImpl(optimizerPayload))
+        const data = response?.data || {}
+        if (data.status === 'success') assertCoverageConstraintResult(optimizerPayload, data)
+        return data
+      }
+    }))
+  const optimizerResponse = { data: optimizerCacheResult.value }
   const optimizerResult = optimizerResponse?.data && typeof optimizerResponse.data === 'object'
     ? optimizerResponse.data
     : {}
-  perfTracker.merge(optimizerResult?.meta?.performance?.stages || [])
+  if (['hit', 'shared'].includes(optimizerCacheResult.status)) {
+    optimizerResult.meta = { ...(optimizerResult.meta || {}), performance: perfTracker.toMeta() }
+  } else {
+    perfTracker.merge(optimizerResult?.meta?.performance?.stages || [])
+  }
+  if (isRecoveryRequest) {
+    optimizerResult.meta = {
+      ...(optimizerResult.meta || {}),
+      recovery_plan_cache: { status: optimizerCacheResult.status, age_ms: optimizerCacheResult.ageMs },
+      financial_reference_date: planningContext.startDate,
+      monetary_precision: 3
+    }
+  }
   const analysisResult = optimizerResult?.analysis && typeof optimizerResult.analysis === 'object'
     ? optimizerResult.analysis
     : {}

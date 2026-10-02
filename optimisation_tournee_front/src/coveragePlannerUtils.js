@@ -20,7 +20,7 @@ export function formatCurrency(value) {
   return `${formatDecimal(value, 1)} TND`
 }
 
-export function formatNullableCurrency(value) {
+export function formatNullableCurrency(value, digits = 1) {
   if (value === null || value === undefined || value === '') {
     return 'Non disponible'
   }
@@ -31,8 +31,8 @@ export function formatNullableCurrency(value) {
   }
 
   return `${numericValue.toLocaleString('fr-TN', {
-    minimumFractionDigits: 1,
-    maximumFractionDigits: 1
+    minimumFractionDigits: digits,
+    maximumFractionDigits: digits
   })} TND`
 }
 

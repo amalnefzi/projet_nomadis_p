@@ -561,7 +561,7 @@ test('loadRecoveryProfiles: avoir + remboursement d un BL retourne (cas reel 070
 
   const documentSql = capturedSql.find(sql => sql.includes('FROM entetecommercials e'))
   assert.match(documentSql, /e\.type_norm = 'avoir' AND TRIM\(e\.annule\) <> '1'/)
-  assert.equal(profile.credit.total_balance, 87.7)
+  assert.equal(profile.credit.total_balance, 87.684)
   assert.equal(profile.credit.days_past_due, 586)
   // Le remboursement n'est pas un paiement : l'historique ne compte que les encaissements.
   assert.equal(profile.payment_behavior.payment_count, 2)
@@ -1220,4 +1220,26 @@ test('loadRecoveryProfiles: une facture ne s ajoute pas a la dette (elle facture
     })
   })
   assert.equal(profile.credit.total_balance, 200)
+})
+
+
+test('balances retain millimes and overdue classification respects client payment terms', async () => {
+  const profiles = await loadRecoveryProfiles({
+    clientIds: ['1', '2'], referenceDate: '2026-10-02',
+    clientRows: [
+      { client_id: '1', nbr_client: 'A', delai_paiement: 30 },
+      { client_id: '2', nbr_client: 'B', delai_paiement: 7 }
+    ],
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: 'A', doc_code: 'BL-A', doc_date: '2026-09-20', net_a_payer: 100.005 },
+        { client_code: 'B', doc_code: 'BL-B', doc_date: '2026-09-20', net_a_payer: 10.001 }
+      ],
+      paymentRows: [{ client_code: 'B', payment_date: '2026-09-21', payment_montant: 10, payment_code_bl: 'BL-B' }]
+    })
+  })
+  assert.equal(profiles[0].credit.total_balance, 100.005)
+  assert.equal(profiles[0].credit.due_amount, 0)
+  assert.equal(profiles[1].credit.total_balance, 0.001)
+  assert.equal(profiles[1].credit.due_amount, 0.001)
 })
