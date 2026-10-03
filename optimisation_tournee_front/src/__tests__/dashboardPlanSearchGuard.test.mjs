@@ -27,7 +27,7 @@ test("ancien plan + vente date passee => aucun appel API et aucun ancien resulta
   const result = await executeDashboardPlanSearchGuard({
     modeTournee: 'vente',
     datePrecise: '2026-08-23',
-    today: new Date(2026, 7, 24),
+    today: new Date('2026-08-24T12:00:00Z'),
     previousState: PREVIOUS_PLAN_STATE,
     requestPlan: async () => {
       apiCalls += 1
@@ -48,7 +48,7 @@ test("ancien plan + vente date passee => aucun appel API et aucun ancien resulta
   assert.equal(result.nextState.unrelatedFlag, 'keep-me')
 })
 
-test("recouvrement date passee reste autorise et n'est pas vide artificiellement", async () => {
+test("recouvrement date passee bloque la generation et efface le resultat precedent", async () => {
   let apiCalls = 0
   const apiResponse = {
     data: {
@@ -60,7 +60,7 @@ test("recouvrement date passee reste autorise et n'est pas vide artificiellement
   const result = await executeDashboardPlanSearchGuard({
     modeTournee: 'recouvrement',
     datePrecise: '2026-08-23',
-    today: new Date(2026, 7, 24),
+    today: new Date('2026-08-24T12:00:00Z'),
     previousState: PREVIOUS_PLAN_STATE,
     requestPlan: async () => {
       apiCalls += 1
@@ -68,7 +68,23 @@ test("recouvrement date passee reste autorise et n'est pas vide artificiellement
     }
   })
 
-  assert.equal(result.blocked, false)
-  assert.equal(apiCalls, 1)
-  assert.deepEqual(result.response, apiResponse)
+  assert.equal(result.blocked, true)
+  assert.equal(apiCalls, 0)
+  assert.deepEqual(result.nextState, createClearedDashboardPlanState(PREVIOUS_PLAN_STATE))
 })
+
+for (const modeTournee of ['vente', 'recouvrement']) {
+  test(`${modeTournee}: aujourd hui et futur appellent bien la generation`, async () => {
+    for (const datePrecise of ['2026-08-24', '2026-08-25']) {
+      let apiCalls = 0
+      const response = { data: { tournees: [] } }
+      const result = await executeDashboardPlanSearchGuard({
+        modeTournee, datePrecise, today: new Date('2026-08-24T12:00:00Z'),
+        requestPlan: async () => { apiCalls++; return response }
+      })
+      assert.equal(result.blocked, false)
+      assert.equal(apiCalls, 1)
+      assert.equal(result.response, response)
+    }
+  })
+}

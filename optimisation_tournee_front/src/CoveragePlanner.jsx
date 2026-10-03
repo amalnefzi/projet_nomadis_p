@@ -1,3 +1,5 @@
+import SavedPlansPanel from './SavedPlansPanel.jsx'
+import { getPlanDateError } from './dashboardDateGuard.js'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from './apiClient'
 import './CoveragePlanner.css'
@@ -919,6 +921,8 @@ export default function CoveragePlanner() {
     validationSubmitGuardRef.current = {}
 
     try {
+      const dateError = getPlanDateError({ datePrecise: normalizedFilters.start_date })
+      if (dateError) throw new Error(dateError)
       const payload = buildCoveragePayload(normalizedFilters, {
         selectedCommercials
       })
@@ -1079,7 +1083,7 @@ export default function CoveragePlanner() {
           className={showValidatedTours ? 'active' : ''}
           onClick={() => setShowValidatedTours(true)}
         >
-          Consulter les tournees validees
+          Consulter les plans
         </button>
       </div>
 
@@ -1111,6 +1115,7 @@ export default function CoveragePlanner() {
             <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Date de debut</span>
             <input
               type="date"
+              min={todayIsoDate()}
               className="nomadis-filter-input"
               value={filters.start_date}
               onChange={event => setFilters(current => ({ ...current, start_date: event.target.value }))}
@@ -1793,7 +1798,7 @@ export default function CoveragePlanner() {
             padding: 24
           }}
         >
-          <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+          <SavedPlansPanel mode="recouvrement" commerciaux={options.commerciaux}><CoverageValidatedToursPanel commerciaux={options.commerciaux} /></SavedPlansPanel>
         </section>
       ) : null}
     </div>

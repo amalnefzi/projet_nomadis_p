@@ -1,3 +1,5 @@
+import { businessTodayIso } from './dashboardDateGuard.js'
+
 export const FRENCH_DAY_LABELS = ['Dimanche', 'Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi']
 export const DEFAULT_COVERAGE_PERIOD_DAYS = 14
 export const DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS = 14
@@ -43,11 +45,7 @@ export function formatDistanceKm(value) {
 }
 
 export function todayIsoDate() {
-  const now = new Date()
-  const year = now.getFullYear()
-  const month = String(now.getMonth() + 1).padStart(2, '0')
-  const day = String(now.getDate()).padStart(2, '0')
-  return `${year}-${month}-${day}`
+  return businessTodayIso()
 }
 
 export function buildPlannerDates(startDateValue, periodDaysValue, workingDays = []) {

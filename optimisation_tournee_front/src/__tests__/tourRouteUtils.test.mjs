@@ -3,9 +3,56 @@ import assert from 'node:assert/strict'
 
 import {
   buildTourRouteCacheKey,
+  buildRouteOrigin,
+  buildRouteStops,
+  buildGoogleMapsUrl,
+  isValidCoordinate,
   resolveOptimizedTourRoute,
   shouldRequestOsrmRoute
 } from '../tourRouteUtils.js'
+
+test('missing and invalid GPS remain unmapped and never reach routing', async () => {
+  for (const [lat, lng] of [[null, null], ['', ' '], [undefined, 10], [false, 10], [0, 0], [91, 10], [36, 181]]) {
+    assert.equal(isValidCoordinate(lat, lng), false)
+    assert.equal(buildRouteOrigin({ latitude: lat, longitude: lng }), null)
+  }
+  assert.equal(isValidCoordinate('36.8', '10.2'), true)
+  assert.equal(isValidCoordinate(0, 10), true)
+  const stops = [{ id: 'missing', latitude: null, longitude: null }, { id: 'valid', latitude: 36.8, longitude: 10.2 }]
+  const result = await resolveOptimizedTourRoute({
+    stops: buildRouteStops(stops),
+    httpClient: { get: () => assert.fail('Only one valid GPS point; no routing request expected') }
+  })
+  assert.equal(result.status, 'insufficient_gps')
+  assert.equal(result.mappedStopsCount, 1)
+  assert.equal(result.unmappedStopsCount, 1)
+  assert.equal(result.unmappedStops[0].id, 'missing')
+  assert.equal(buildGoogleMapsUrl(null, [stops[0]]), '#')
+})
+
+test('a preserved itinerary never reuses a reordered route, even with a caller-supplied key', async () => {
+  const stops = [{ id: 'a', latitude: 36.8, longitude: 10.2 }, { id: 'b', latitude: 36.9, longitude: 10.3 }]
+  assert.notEqual(buildTourRouteCacheKey({ stops }), buildTourRouteCacheKey({ stops, preserveOrder: true }))
+  const cache = new Map()
+  let trips = 0, routes = 0
+  const httpClient = { get: async url => {
+    if (url.includes('/trip/')) {
+      trips++
+      return { data: { waypoints: [{ waypoint_index: 1 }, { waypoint_index: 0 }] } }
+    }
+    routes++
+    return { data: { routes: [{ distance: 10, duration: 10, geometry: { coordinates: [] }, legs: [] }] } }
+  } }
+  const params = { stops, httpClient, cache, cacheKey: 'same-key' }
+  const optimized = await resolveOptimizedTourRoute(params)
+  assert.deepEqual(optimized.orderedStops.map(stop => stop.id), ['b', 'a'])
+  const preserved = await resolveOptimizedTourRoute({ ...params, preserveOrder: true })
+  assert.deepEqual(preserved.orderedStops.map(stop => stop.id), ['a', 'b'])
+  assert.equal(preserved.fromCache, false)
+  assert.equal((await resolveOptimizedTourRoute({ ...params, preserveOrder: true })).fromCache, true)
+  assert.equal(trips, 1)
+  assert.equal(routes, 2)
+})
 
 test('OSRM is requested only for the selected tour with enough GPS points', () => {
   const cache = new Map()

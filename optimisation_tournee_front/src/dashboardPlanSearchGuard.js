@@ -1,6 +1,5 @@
 import {
-  getPastSalesPlanMessage,
-  shouldBlockPastSalesPlanRequest
+  getPlanDateError
 } from './dashboardDateGuard.js'
 
 export function createClearedDashboardPlanState(previousState = {}) {
@@ -25,16 +24,17 @@ export async function executeDashboardPlanSearchGuard({
   previousState = {},
   requestPlan
 } = {}) {
-  if (shouldBlockPastSalesPlanRequest({
+  const dateError = getPlanDateError({
     modeTournee,
     datePrecise,
     dateDebut,
     dateFin,
     today
-  })) {
+  })
+  if (dateError) {
     return {
       blocked: true,
-      errorMessage: getPastSalesPlanMessage(),
+      errorMessage: dateError,
       nextState: createClearedDashboardPlanState(previousState)
     }
   }

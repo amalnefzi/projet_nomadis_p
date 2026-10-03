@@ -24,6 +24,9 @@ services:
       # `environment:` here overrides whatever env_file sets, forcing the
       # container to actually listen on all interfaces.
       FLASK_HOST: 0.0.0.0
+    volumes:
+      # Node promotes models in this directory; Flask reloads the same files.
+      - ./optimisation_tournee_api:/app
     ports:
       - "5001:5001"
     healthcheck:
@@ -40,6 +43,11 @@ services:
       - ./optimisation_tournee_api/.env
     environment:
       AI_API_URL: http://ai:5001
+      PYTHON_COMMAND: python
+    volumes:
+      - ./optimisation_tournee_api:/app
+      # Keep Linux dependencies separate from the host's node_modules (Windows).
+      - api_node_modules:/app/node_modules
     ports:
       - "5000:5000"
     depends_on:
@@ -49,3 +57,6 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+volumes:
+  api_node_modules:

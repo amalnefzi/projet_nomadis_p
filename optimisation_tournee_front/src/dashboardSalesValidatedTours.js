@@ -1,3 +1,4 @@
+import { buildConsultationDateParams } from './tourConsultationDates.js'
 // Helpers purs pour la consultation des tournees vente validees depuis le "Dashboard actuel".
 // (Endpoints backend : /api/tournees/dashboard-sales/validated-tours[/:code])
 
@@ -21,11 +22,9 @@ function hasValidGps(latitude, longitude) {
 }
 
 export function buildDashboardSalesValidatedToursParams(filters = {}) {
-  const params = {}
-  const date = normalizeText(filters.date)
+  const params = buildConsultationDateParams(filters)
   const commercialCode = normalizeText(filters.commercialCode)
   const tourneeCode = normalizeText(filters.tourneeCode)
-  if (date) params.date = date
   if (commercialCode) params.commercial_code = commercialCode
   if (tourneeCode) params.tournee_code = tourneeCode
   return params

@@ -1,3 +1,4 @@
+import SavedPlansPanel from './SavedPlansPanel.jsx'
 import { useState, useEffect, useMemo } from 'react'
 import apiClient from './apiClient'
 import './App.css'
@@ -7,7 +8,8 @@ import DashboardSalesValidatedToursPanel from './DashboardSalesValidatedToursPan
 import CoverageValidatedToursPanel from './CoverageValidatedToursPanel'
 import V2ValidationLab from './V2ValidationLab'
 import {
-  getPastSalesPlanMessage
+  getPastSalesPlanMessage,
+  businessTodayIso
 } from './dashboardDateGuard.js'
 import {
   executeDashboardPlanSearchGuard
@@ -80,13 +82,12 @@ function startOfWeekMonday(isoDate) {
 
 function resolveEffectiveDate(datePrecise, jourSemaine) {
   if (datePrecise) return datePrecise
-  if (!jourSemaine) return formatLocalISODate(new Date())
+  if (!jourSemaine) return businessTodayIso()
 
   const targetDay = JOURS_TO_INDEX[jourSemaine]
-  if (targetDay == null) return formatLocalISODate(new Date())
+  if (targetDay == null) return businessTodayIso()
 
-  const d = new Date()
-  d.setHours(0, 0, 0, 0)
+  const d = parseISODateLocal(businessTodayIso())
   const currentDay = d.getDay()
   const diff = (targetDay - currentDay + 7) % 7
   d.setDate(d.getDate() + diff)
@@ -862,14 +863,14 @@ function App() {
             className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'active' : ''}
             onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('plan') : setDashboardRecouvrementView('plan'))}
           >
-            Plan
+            Generer un plan
           </button>
           <button
             type="button"
             className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'consultation' ? 'active' : ''}
             onClick={() => (filtres.mode_tournee === 'vente' ? setDashboardVenteView('consultation') : setDashboardRecouvrementView('consultation'))}
           >
-            Consulter les tournees validees
+            Consulter les plans
           </button>
         </div>
       ) : null}
@@ -944,6 +945,7 @@ function App() {
           <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Date precise</label>
           <input
             type="date"
+            min={businessTodayIso()}
             className="nomadis-filter-input"
             value={filtres.date_precise}
             onChange={e => handleChangeFiltre('date_precise', e.target.value)}
@@ -1671,15 +1673,17 @@ function App() {
       </div>
 
       {filtres.mode_tournee === 'vente' && dashboardVenteView === 'consultation' ? (
+        <SavedPlansPanel mode="vente" commerciaux={options.commerciaux}>
         <DashboardSalesValidatedToursPanel
           commerciaux={options.commerciaux}
           produits={options.produits}
           initialTourneeCode={dashboardVenteFocusTourCode}
         />
+        </SavedPlansPanel>
       ) : null}
 
       {filtres.mode_tournee === 'recouvrement' && dashboardRecouvrementView === 'consultation' ? (
-        <CoverageValidatedToursPanel commerciaux={options.commerciaux} />
+        <SavedPlansPanel mode="recouvrement" commerciaux={options.commerciaux}><CoverageValidatedToursPanel commerciaux={options.commerciaux} /></SavedPlansPanel>
       ) : null}
       </div>
       </div>

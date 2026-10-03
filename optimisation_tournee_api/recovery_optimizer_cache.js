@@ -17,8 +17,19 @@ function hashRows(rows) {
   return hash.digest('hex')
 }
 
-// Read actual contents, including backdated edits and deletes. Timestamps alone
-// are insufficient for ERP imports. Cached plans never supply financial inputs.
+// Compute content fingerprints in SQL: one compact row per table is transferred.
+// Keep count and two independent 64-bit sums so duplicates, deletes and backdated
+// edits are detected without buffering/sorting entire ERP tables in Node.
+function buildRevisionQuery(sourceSql) {
+  const columns = sourceSql.match(/SELECT\s+([\s\S]+?)\s+FROM/i)[1]
+    .split(',').map(column => `revision_rows.${column.trim()}`).join(', ')
+  const digest = `SHA2(JSON_ARRAY(${columns}), 256)`
+  return `SELECT COUNT(*) AS row_count,
+    COALESCE(SUM(CAST(CONV(SUBSTRING(${digest}, 1, 16), 16, 10) AS DECIMAL(65,0))), 0) AS digest_a,
+    COALESCE(SUM(CAST(CONV(SUBSTRING(${digest}, 17, 16), 16, 10) AS DECIMAL(65,0))), 0) AS digest_b
+    FROM (${sourceSql}) AS revision_rows`
+}
+
 async function loadRecoverySourceRevision(queryRows) {
   const queries = [
     `SELECT code, client_code, type, date, created_at, net_a_payer,
@@ -36,8 +47,16 @@ async function loadRecoverySourceRevision(queryRows) {
     `SELECT code, prenom, nom, isactif, isadmin, role_code, type, ordre
        FROM users WHERE deleted_at IS NULL`,
   ]
-  const rows = await Promise.all(queries.map(sql => queryRows(sql)))
-  const tables = rows.map((tableRows, index) => ({ table: index, digest: hashRows(tableRows) }))
+  const rows = await Promise.all(queries.map(sql => queryRows(buildRevisionQuery(sql))))
+  const tables = rows.map((tableRows, index) => {
+    const row = tableRows?.[0]
+    if (!row || ['row_count', 'digest_a', 'digest_b'].some(key => row[key] == null)) {
+      throw new Error('Recovery source fingerprint unavailable')
+    }
+    return { table: index, digest: hashRows([{
+      row_count: String(row.row_count), digest_a: String(row.digest_a), digest_b: String(row.digest_b)
+    }]) }
+  })
   return {
     financial: hashRows(tables),
     // Payment/outcome edits invalidate optimization, but cannot change historic

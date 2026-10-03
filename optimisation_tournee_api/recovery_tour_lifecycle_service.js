@@ -1,5 +1,8 @@
 'use strict'
 
+const { businessTodayIso } = require('./dashboardDateGuard')
+const { loadHistoricalRecoveryOutcomes } = require('./historical_recovery_outcomes')
+
 // Cycle de vie d'une tournee de RECOUVREMENT validee + resultat REEL de visite par client.
 //
 // Regles metier (cf. CLAUDE_FINAL_INTELLIGENT_RECOVERY_PROMPT) :
@@ -720,7 +723,7 @@ async function recordRecoveryVisitOutcome(queryExecutor, {
 // Reconciliation partielle : seule la part du montant declare pas encore couverte par les
 // `paiements` saisis depuis la visite reste soustraite. Effet de bord opportuniste :
 // `reconciled_at` est rempli quand la compta couvre tout le montant declare.
-async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [], referenceDate = null, strictFinancialReads = false } = {}) {
+async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [], referenceDate = null, strictFinancialReads = false, today = new Date() } = {}) {
   const normalizedCodes = [...new Set(
     (Array.isArray(clientCodes) ? clientCodes : []).map(normalizeText).filter(Boolean)
   )]
@@ -729,8 +732,9 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
   }
 
   const reference = normalizeSqlDate(referenceDate) || formatSqlDate(new Date())
+  const historical = reference < businessTodayIso(today)
   const placeholders = normalizedCodes.map(() => '?').join(', ')
-  const rows = await queryExecutor(
+  const rows = historical ? await loadHistoricalRecoveryOutcomes(queryExecutor, normalizedCodes, reference) : await queryExecutor(
     `SELECT id, tournee_code, client_code, outcome, amount_paid, remaining_balance,
             next_follow_up_date, active_in_recovery, return_reason, visit_date_actual,
             reconciled_at, updated_at
@@ -744,7 +748,10 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
   const outcomeRows = (Array.isArray(rows) ? rows : []).map(mapOutcomeRow).map((row, index) => ({
     ...row,
     id: Array.isArray(rows) ? rows[index]?.id : null
-  }))
+  })).filter(row => {
+    const visitDate = normalizeSqlDate(String(row.visit_date_actual || '').slice(0, 10))
+    return visitDate && visitDate <= reference
+  })
 
   // Reconciliation PARTIELLE : les paiements valides saisis en compta depuis la visite
   // (date >= date de visite, <= date de reference) couvrent le montant declare. Seule la part
@@ -830,7 +837,7 @@ async function loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes = [],
       }
     }
 
-    if (reconciledIds.length > 0) {
+    if (!historical && reconciledIds.length > 0) {
       try {
         const idPlaceholders = reconciledIds.map(() => '?').join(', ')
         await queryExecutor(

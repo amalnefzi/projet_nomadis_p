@@ -1,41 +1,40 @@
-const PAST_SALES_PLAN_MESSAGE = "Les tournees de vente ne peuvent pas etre planifiees sur une date passee."
-function parseLocalIsoDate(value) {
-  if (!value) return null
+const PAST_PLAN_MESSAGE = 'Une nouvelle tournee doit etre planifiee aujourd hui ou dans le futur. Pour une date passee, consultez les tournees validees.'
+const BUSINESS_TIME_ZONE = 'Africa/Tunis'
 
-  const [year, month, day] = String(value).split('-').map(Number)
-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
-    return null
+function businessTodayIso(today = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: BUSINESS_TIME_ZONE, year: 'numeric', month: '2-digit', day: '2-digit'
+  }).formatToParts(today)
+  const value = type => parts.find(part => part.type === type).value
+  return `${value('year')}-${value('month')}-${value('day')}`
+}
+
+function isStrictIsoDate(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const parsed = new Date(`${value}T00:00:00Z`)
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value
+}
+
+function getPlanDateError({ datePrecise, dateDebut, dateFin, today = new Date() } = {}) {
+  if (dateDebut || dateFin) {
+    if (!isStrictIsoDate(dateDebut) || !isStrictIsoDate(dateFin)) {
+      return 'Selectionnez une date de debut et une date de fin valides.'
+    }
+    if (dateFin < dateDebut) return 'La date de fin doit etre superieure ou egale a la date de debut.'
+  } else if (!isStrictIsoDate(datePrecise)) {
+    return 'Selectionnez une date valide.'
   }
-
-  const parsed = new Date(year, month - 1, day)
-  parsed.setHours(0, 0, 0, 0)
-  return parsed
+  return (dateDebut || datePrecise) < businessTodayIso(today) ? PAST_PLAN_MESSAGE : null
 }
 
-function normalizeStartOfDay(value) {
-  const date = value instanceof Date ? new Date(value) : new Date()
-  date.setHours(0, 0, 0, 0)
-  return date
+// Alias conserves pour les appelants existants ; la regle couvre vente ET recouvrement.
+function shouldBlockPastSalesPlanRequest(options = {}) {
+  const referenceDate = options.dateDebut || options.datePrecise
+  return isStrictIsoDate(referenceDate) && referenceDate < businessTodayIso(options.today)
 }
 
-export function shouldBlockPastSalesPlanRequest({
-  modeTournee,
-  datePrecise,
-  dateDebut,
-  dateFin,
-  today = new Date()
-}) {
-  if (modeTournee !== 'vente') return false
-
-  const referenceDate = dateDebut && dateFin ? dateDebut : datePrecise
-  const requestedDate = parseLocalIsoDate(referenceDate)
-  if (!requestedDate) return false
-
-  return requestedDate < normalizeStartOfDay(today)
+function getPastSalesPlanMessage() {
+  return PAST_PLAN_MESSAGE
 }
 
-export function getPastSalesPlanMessage() {
-  return PAST_SALES_PLAN_MESSAGE
-}
-
-
+export { businessTodayIso, isStrictIsoDate, getPlanDateError, shouldBlockPastSalesPlanRequest, getPastSalesPlanMessage }

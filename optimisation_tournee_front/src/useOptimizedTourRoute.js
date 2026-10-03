@@ -4,6 +4,7 @@ import {
   buildRouteOrigin,
   buildRouteStops,
   buildTourRouteCacheKey,
+  isValidCoordinate,
   resolveOptimizedTourRoute
 } from './tourRouteUtils'
 
@@ -28,10 +29,11 @@ export default function useOptimizedTourRoute({
     () => buildTourRouteCacheKey({
       commercialCode,
       date,
+      preserveOrder,
       origin: normalizedOrigin,
       stops: normalizedStops
     }),
-    [commercialCode, date, normalizedOrigin, normalizedStops]
+    [commercialCode, date, normalizedOrigin, normalizedStops, preserveOrder]
   )
 
   const [routePlan, setRoutePlan] = useState({
@@ -44,9 +46,9 @@ export default function useOptimizedTourRoute({
     steps: [],
     summary: null,
     totalStopsCount: normalizedStops.length,
-    mappedStopsCount: normalizedStops.filter(stop => Number.isFinite(stop.latitude) && Number.isFinite(stop.longitude)).length,
-    unmappedStopsCount: normalizedStops.filter(stop => !Number.isFinite(stop.latitude) || !Number.isFinite(stop.longitude)).length,
-    unmappedStops: normalizedStops.filter(stop => !Number.isFinite(stop.latitude) || !Number.isFinite(stop.longitude)),
+    mappedStopsCount: normalizedStops.filter(stop => isValidCoordinate(stop.latitude, stop.longitude)).length,
+    unmappedStopsCount: normalizedStops.filter(stop => !isValidCoordinate(stop.latitude, stop.longitude)).length,
+    unmappedStops: normalizedStops.filter(stop => !isValidCoordinate(stop.latitude, stop.longitude)),
     hasReturnToDepot: Boolean(normalizedOrigin),
     fromCache: false
   })
@@ -67,9 +69,9 @@ export default function useOptimizedTourRoute({
           steps: [],
           summary: null,
           totalStopsCount: normalizedStops.length,
-          mappedStopsCount: normalizedStops.filter(stop => Number.isFinite(stop.latitude) && Number.isFinite(stop.longitude)).length,
-          unmappedStopsCount: normalizedStops.filter(stop => !Number.isFinite(stop.latitude) || !Number.isFinite(stop.longitude)).length,
-          unmappedStops: normalizedStops.filter(stop => !Number.isFinite(stop.latitude) || !Number.isFinite(stop.longitude)),
+          mappedStopsCount: normalizedStops.filter(stop => isValidCoordinate(stop.latitude, stop.longitude)).length,
+          unmappedStopsCount: normalizedStops.filter(stop => !isValidCoordinate(stop.latitude, stop.longitude)).length,
+          unmappedStops: normalizedStops.filter(stop => !isValidCoordinate(stop.latitude, stop.longitude)),
           hasReturnToDepot: Boolean(normalizedOrigin),
           fromCache: false
         })

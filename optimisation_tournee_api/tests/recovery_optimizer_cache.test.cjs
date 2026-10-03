@@ -1,5 +1,6 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
+const { createHash } = require('node:crypto')
 const { RecoveryOptimizerCache, loadRecoverySourceRevision } = require('../recovery_optimizer_cache')
 
 const success = () => ({ status: 'success', blocks: [{ clients: [{ balance: 10.001 }] }] })
@@ -51,7 +52,19 @@ test('unavailable revision and explicit refresh bypass cached results', async ()
 
 test('source revision detects old edits, one millime changes and deletes independent of row order', async () => {
   const rows = [{ id: 1, date: '2020-01-01', montant: '10.001' }, { id: 2, montant: '20.000' }]
-  const query = async sql => sql.includes('FROM paiements') ? rows : []
+  const query = async sql => {
+    assert.match(sql, /SELECT COUNT\(\*\) AS row_count/)
+    assert.match(sql, /SHA2\(JSON_ARRAY\(/)
+    assert.match(sql, /DECIMAL\(65,0\)/)
+    const source = sql.includes('FROM paiements') ? rows : []
+    let a = 0n, b = 0n
+    for (const row of source) {
+      const digest = createHash('sha256').update(JSON.stringify(row)).digest('hex')
+      a += BigInt(`0x${digest.slice(0, 16)}`)
+      b += BigInt(`0x${digest.slice(16, 32)}`)
+    }
+    return [{ row_count: source.length, digest_a: String(a), digest_b: String(b) }]
+  }
   const initial = await loadRecoverySourceRevision(query)
   rows.reverse()
   assert.deepEqual(await loadRecoverySourceRevision(query), initial)
@@ -62,4 +75,5 @@ test('source revision detects old edits, one millime changes and deletes indepen
   rows.pop()
   assert.notDeepEqual(await loadRecoverySourceRevision(query), initial)
   await assert.rejects(loadRecoverySourceRevision(async () => { throw Error('offline') }), /offline/)
+  await assert.rejects(loadRecoverySourceRevision(async () => []), /fingerprint unavailable/)
 })

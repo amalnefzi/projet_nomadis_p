@@ -27,8 +27,16 @@ export function formatDistanceMeters(meters) {
   return `${km.toFixed(km >= 10 ? 0 : 1)} km`
 }
 
+function coordinateNumber(value) {
+  if (value == null || typeof value === 'boolean' || String(value).trim() === '') return NaN
+  return Number(value)
+}
+
 export function isValidCoordinate(latitude, longitude) {
-  return Number.isFinite(Number(latitude)) && Number.isFinite(Number(longitude))
+  const lat = coordinateNumber(latitude)
+  const lng = coordinateNumber(longitude)
+  return Number.isFinite(lat) && Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 && Math.abs(lng) <= 180 && !(lat === 0 && lng === 0)
 }
 
 export function buildOsrmStepText(step) {
@@ -70,7 +78,7 @@ export function buildGoogleMapsUrl(origin, stops, { returnToOrigin = true } = {}
   return `https://www.google.com/maps/dir/?api=1&destination=${destination.latitude},${destination.longitude}&travelmode=driving${waypoints ? `&waypoints=${encodeURIComponent(waypoints)}` : ''}`
 }
 
-export function buildTourRouteCacheKey({ commercialCode = '', date = '', origin = null, stops = [] } = {}) {
+export function buildTourRouteCacheKey({ commercialCode = '', date = '', origin = null, stops = [], preserveOrder = false } = {}) {
   const originPart = origin && isValidCoordinate(origin.latitude, origin.longitude)
     ? `origin:${String(origin.id || origin.nom || 'depot').trim()}:${Number(origin.latitude).toFixed(6)}:${Number(origin.longitude).toFixed(6)}`
     : 'origin:none'
@@ -78,13 +86,14 @@ export function buildTourRouteCacheKey({ commercialCode = '', date = '', origin 
   const stopsPart = (Array.isArray(stops) ? stops : [])
     .map(stop => {
       const id = String(stop?.client_id || stop?.id || stop?.client_code || '').trim()
-      const lat = Number(stop?.latitude)
-      const lng = Number(stop?.longitude)
+      const lat = coordinateNumber(stop?.latitude)
+      const lng = coordinateNumber(stop?.longitude)
       return `${id}:${Number.isFinite(lat) ? lat.toFixed(6) : 'na'}:${Number.isFinite(lng) ? lng.toFixed(6) : 'na'}`
     })
     .join('|')
 
   return [
+    preserveOrder ? 'preserved' : 'optimized',
     String(commercialCode || '').trim(),
     String(date || '').trim(),
     originPart,
@@ -99,8 +108,8 @@ export function buildRouteStops(rawStops = []) {
     client_code: String(stop?.client_code || '').trim() || null,
     nom: String(stop?.nom || stop?.client_name || stop?.name || stop?.client_code || `Client ${index + 1}`).trim(),
     adresse: String(stop?.adresse || stop?.address || 'Adresse non specifiee').trim(),
-    latitude: Number(stop?.latitude),
-    longitude: Number(stop?.longitude),
+    latitude: coordinateNumber(stop?.latitude),
+    longitude: coordinateNumber(stop?.longitude),
     originalIndex: index
   }))
 }
@@ -160,7 +169,7 @@ export async function resolveOptimizedTourRoute({
     return baseResult
   }
 
-  if (cacheKey && cache instanceof Map && cache.has(cacheKey)) {
+  if (cacheKey && cache instanceof Map && cache.has(cacheKey) && cache.get(cacheKey).preserveOrder === preserveOrder) {
     const cached = cache.get(cacheKey)
     return {
       ...cached,
@@ -255,6 +264,7 @@ export async function resolveOptimizedTourRoute({
     if (cacheKey && cache instanceof Map) {
       cache.set(cacheKey, {
         ...resolved,
+        preserveOrder,
         unmappedStops: []
       })
     }

@@ -1,3 +1,4 @@
+const { normalizeConsultationDates } = require('./tourConsultationDates')
 const VALID_TOUR_STATUSES = new Set(['validated', 'in_progress', 'completed', 'replaced'])
 const ACTIVE_TOUR_STATUSES = new Set(['validated', 'in_progress'])
 
@@ -155,17 +156,25 @@ async function loadValidatedTourHeaderByBusinessKey(queryExecutor, { commercialC
 
 async function listValidatedTourHeaders(queryExecutor, {
   date = null,
+  dateFrom = null,
+  dateTo = null,
   commercialCode = null,
   tourneeCode = null,
+  pageLimit = 200,
+  pageOffset = 0,
   tourType = 'sales_v2'
 } = {}) {
   const whereClauses = ['tour_type = ?', "status != 'replaced'"]
   const params = [normalizeText(tourType) || 'sales_v2']
 
-  const normalizedDate = normalizeDateOnly(date)
-  if (normalizedDate) {
+  const dates = normalizeConsultationDates({ date, dateFrom, dateTo })
+  if (dates.date) {
     whereClauses.push('planned_date = ?')
-    params.push(normalizedDate)
+    params.push(dates.date)
+  }
+  if (dates.dateFrom) {
+    whereClauses.push('planned_date >= ? AND planned_date <= ?')
+    params.push(dates.dateFrom, dates.dateTo)
   }
 
   const normalizedCommercial = normalizeText(commercialCode)
@@ -184,10 +193,10 @@ async function listValidatedTourHeaders(queryExecutor, {
     `
       SELECT * FROM sales_v2_validated_tours
       WHERE ${whereClauses.join(' AND ')}
-      ORDER BY planned_date DESC, commercial_code ASC, id DESC
-      LIMIT 200
+      ORDER BY planned_date DESC, commercial_code ASC, tournee_code ASC
+      LIMIT ? OFFSET ?
     `,
-    params
+    [...params, pageLimit, pageOffset]
   )
 
   return (Array.isArray(rows) ? rows : []).map(mapValidatedTourHeaderRow)

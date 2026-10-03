@@ -68,6 +68,18 @@ node server.js
 
 ## Exploitation (process manager + healthchecks)
 
+### Docker local
+
+Depuis la racine du projet : `docker compose up --build`.
+L'image Node contient aussi Python et les dependances d'entrainement.
+Les services Node et Flask montent le meme dossier `optimisation_tournee_api`
+dans `/app` : les candidats, archives et modeles promus restent sur l'hote,
+et le rechargement Flask lit les fichiers promus par Node. Ce montage est
+destine au developpement local. Le volume `api_node_modules` conserve les
+dependances Linux sans utiliser les modules Windows de l'hote.
+Apres une modification du lockfile, actualiser ce volume avec
+`docker compose run --rm api npm ci --omit=dev`.
+
 Lancer les deux services a la main n'est pas fiable : rien ne les relance en cas
 de crash. En dev comme en prod, utiliser un gestionnaire de process.
 

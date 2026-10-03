@@ -1,3 +1,7 @@
+const { historicalSalesReport } = require('./historical_sales_service')
+const { listTourPage } = require('./tourPagination')
+const { createPlanDraftService, persistGeneratedDraft } = require('./plan_draft_service')
+const { normalizeConsultationDates } = require('./tourConsultationDates')
 const crypto = require('node:crypto')
 const path = require('path')
 const axios = require('axios')
@@ -71,8 +75,8 @@ const {
   assertRecoveryTourValidationAllowed
 } = require('./coverage_plan_integrity')
 const {
-  getPastSalesPlanMessage,
-  shouldRejectPastSalesPlanRequest
+  businessTodayIso,
+  getPlanDateError
 } = require('./dashboardDateGuard')
 const {
   loadCoveragePurchasePredictionProfiles
@@ -3987,7 +3991,7 @@ async function buildCoverageCapacityPrecheckContext(rawBody = {}, dependencyOver
     countCoverageActiveClientsLight: countCoverageActiveClientsLightImpl = countCoverageActiveClientsLight
   } = dependencyOverrides || {}
   const startedAt = Date.now()
-  const todayIso = formatLocalDate(new Date())
+  const todayIso = businessTodayIso()
   const startDate = normalizeDateOnly(rawBody.start_date || rawBody.planning_start_date) || todayIso
   const planningHorizonDays = Math.max(
     1,
@@ -4392,7 +4396,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
   }
   const targetCollectionAmount = targetCollectionAmountResult.value
   const coverageHistoryCacheMetrics = createCoverageHistoryCacheMetrics()
-  const todayIso = formatLocalDate(new Date())
+  const todayIso = businessTodayIso()
   const startDate = normalizeDateOnly(rawBody.start_date || rawBody.planning_start_date) || todayIso
   const planningDays = Math.max(
     1,
@@ -5403,7 +5407,7 @@ async function validateNextBestVisitHttpRequest(rawBody = {}, dependencyOverride
     : fetchCommercialOptions
   const todayIso = String(
     dependencyOverrides.todayIso ||
-    formatLocalDate(new Date())
+    businessTodayIso()
   ).trim()
   const startDate = String(rawBody.start_date ?? rawBody.planning_start_date ?? '').trim()
 
@@ -5596,7 +5600,7 @@ async function validateSalesV2BlockRequest(blockPayload, dependencyOverrides = {
     : fetchCommercialOptions
   const todayIso = String(
     dependencyOverrides.todayIso ||
-    formatLocalDate(new Date())
+    businessTodayIso()
   ).trim()
 
   if (blockPayload.date < todayIso) {
@@ -5745,7 +5749,7 @@ async function handleNextBestVisitValidationRoute(req, res, dependencyOverrides 
   const todayIso = String(
     dependencyOverrides.todayIso ||
     req?.app?.locals?.todayIsoForTests ||
-    formatLocalDate(new Date())
+    businessTodayIso()
   ).trim()
 
   try {
@@ -7106,9 +7110,13 @@ async function replaceValidatedTourneeRowsInTransaction({
 async function fetchValidatedSalesTours(filters = {}, queryExecutor = queryAsync) {
   const headers = await listValidatedTourHeaders(queryExecutor, {
     date: filters.date,
+    dateFrom: filters.dateFrom,
+    dateTo: filters.dateTo,
     commercialCode: filters.commercialCode,
     tourneeCode: filters.tourneeCode,
-    tourType: 'sales_v2'
+    tourType: 'sales_v2',
+    pageLimit: filters.pageLimit,
+    pageOffset: filters.pageOffset
   })
 
   return headers.map(header => ({
@@ -7908,10 +7916,14 @@ async function fetchValidatedRecoveryTours(filters = {}, queryExecutor = queryAs
   const whereClauses = ['t.deleted_at IS NULL', 't.frequence = ?']
   const params = [RECOVERY_VALIDATED_TOUR_FREQUENCE]
 
-  const normalizedDate = normalizeDateOnly(filters.date)
-  if (normalizedDate) {
+  const dates = normalizeConsultationDates(filters)
+  if (dates.date) {
     whereClauses.push('t.date_debut = ?')
-    params.push(normalizedDate)
+    params.push(dates.date)
+  }
+  if (dates.dateFrom) {
+    whereClauses.push('t.date_debut >= ? AND t.date_debut <= ?')
+    params.push(dates.dateFrom, dates.dateTo)
   }
   const normalizedCommercial = String(filters.commercialCode || '').trim()
   if (normalizedCommercial) {
@@ -7939,10 +7951,10 @@ async function fetchValidatedRecoveryTours(filters = {}, queryExecutor = queryAs
       FROM tournees t
       WHERE ${whereClauses.join(' AND ')}
       GROUP BY t.code
-      ORDER BY planned_date DESC, commercial_code ASC, last_row_id DESC
-      LIMIT 200
+      ORDER BY planned_date DESC, commercial_code ASC, t.code ASC
+      LIMIT ? OFFSET ?
     `,
-    params
+    [...params, filters.pageLimit || 200, filters.pageOffset || 0]
   )
 
   const summaries = (Array.isArray(rows) ? rows : []).map(row => ({
@@ -8151,10 +8163,14 @@ async function fetchDashboardSalesValidatedTours(filters = {}, queryExecutor = q
   const whereClauses = ['t.deleted_at IS NULL', 't.frequence = ?']
   const params = [DASHBOARD_SALES_VALIDATED_TOUR_FREQUENCE]
 
-  const normalizedDate = normalizeDateOnly(filters.date)
-  if (normalizedDate) {
+  const dates = normalizeConsultationDates(filters)
+  if (dates.date) {
     whereClauses.push('t.date_debut = ?')
-    params.push(normalizedDate)
+    params.push(dates.date)
+  }
+  if (dates.dateFrom) {
+    whereClauses.push('t.date_debut >= ? AND t.date_debut <= ?')
+    params.push(dates.dateFrom, dates.dateTo)
   }
   const normalizedCommercial = String(filters.commercialCode || '').trim()
   if (normalizedCommercial) {
@@ -8182,10 +8198,10 @@ async function fetchDashboardSalesValidatedTours(filters = {}, queryExecutor = q
       FROM tournees t
       WHERE ${whereClauses.join(' AND ')}
       GROUP BY t.code
-      ORDER BY planned_date DESC, commercial_code ASC, last_row_id DESC
-      LIMIT 200
+      ORDER BY planned_date DESC, commercial_code ASC, t.code ASC
+      LIMIT ? OFFSET ?
     `,
-    params
+    [...params, filters.pageLimit || 200, filters.pageOffset || 0]
   )
 
   const summaries = (Array.isArray(rows) ? rows : []).map(row => ({
@@ -9661,6 +9677,41 @@ app.post('/api/ia/prediction-feedback/reconcile', async (req, res) => {
   }
 })
 
+const planDraftService = createPlanDraftService(queryAsync)
+
+app.get('/api/tournees/history/sales', async (req, res) => {
+  try {
+    const result = await historicalSalesReport(queryAsync, {
+      date: req.query.date, dateFrom: req.query.date_from, dateTo: req.query.date_to,
+      commercialCode: req.query.commercial_code
+    })
+    return res.json(result)
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ status: 'error', message: error.message })
+  }
+})
+
+app.get('/api/tournees/drafts', async (req, res) => {
+  try {
+    const result = await planDraftService.list({
+      mode: req.query.mode, date: req.query.date, dateFrom: req.query.date_from,
+      dateTo: req.query.date_to, commercialCode: req.query.commercial_code, tourneeCode: req.query.tournee_code
+    }, req.query)
+    return res.json({ status: 'success', ...result })
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ status: 'error', message: error.message })
+  }
+})
+
+app.get('/api/tournees/drafts/:draftCode', async (req, res) => {
+  try {
+    const draft = await planDraftService.detail(req.params.draftCode)
+    return res.json({ status: 'success', draft })
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ status: 'error', message: error.message })
+  }
+})
+
 app.get('/api/tournees/options', async (req, res) => {
   try {
     const [routeRows, commerciaux, activeClientRows, commercialRouteRows, produitRows] = await Promise.all([
@@ -9764,12 +9815,14 @@ app.post('/api/tournees/coverage-plan/validate', requireManager, async (req, res
 // recouvrement, le commercial peut la retrouver plus tard).
 app.get('/api/tournees/recovery-coverage/validated-tours', async (req, res) => {
   try {
-    const tours = await fetchValidatedRecoveryTours({
+    const result = await listTourPage([filters => fetchValidatedRecoveryTours(filters)], {
       date: req.query?.date,
+      dateFrom: req.query?.date_from,
+      dateTo: req.query?.date_to,
       commercialCode: req.query?.commercial_code,
       tourneeCode: req.query?.tournee_code
-    })
-    return res.json({ status: 'success', tours })
+    }, req.query)
+    return res.json({ status: 'success', ...result })
   } catch (error) {
     const statusCode = error.statusCode || 500
     console.error('Erreur lecture tournees de recouvrement validees:', error.message)
@@ -10000,12 +10053,14 @@ app.post('/api/tournees/plan/validate', requireManager, async (req, res) => {
 // le commercial peut la retrouver, saisir le resultat reel par client, puis la cloturer).
 app.get('/api/tournees/dashboard-sales/validated-tours', async (req, res) => {
   try {
-    const tours = await fetchDashboardSalesValidatedTours({
+    const result = await listTourPage([filters => fetchDashboardSalesValidatedTours(filters)], {
       date: req.query?.date,
+      dateFrom: req.query?.date_from,
+      dateTo: req.query?.date_to,
       commercialCode: req.query?.commercial_code,
       tourneeCode: req.query?.tournee_code
-    })
-    return res.json({ status: 'success', tours })
+    }, req.query)
+    return res.json({ status: 'success', ...result })
   } catch (error) {
     const statusCode = error.statusCode || 500
     console.error('Erreur lecture tournees vente validees (dashboard):', error.message)
@@ -10254,13 +10309,15 @@ function unifiedSalesTourError(res, error, fallbackMessage) {
 
 app.get('/api/tournees/sales/validated-tours', async (req, res) => {
   try {
-    const tours = await unifiedSalesTours.listUnifiedSalesValidatedTours(unifiedSalesTourDeps(), {
+    const result = await listTourPage([filters => unifiedSalesTours.listUnifiedSalesValidatedTours(unifiedSalesTourDeps(), filters)], {
       date: req.query?.date,
+      dateFrom: req.query?.date_from,
+      dateTo: req.query?.date_to,
       commercialCode: req.query?.commercial_code,
       tourneeCode: req.query?.tournee_code,
       sourceEngine: req.query?.source_engine
-    })
-    return res.json({ status: 'success', tours })
+    }, req.query)
+    return res.json({ status: 'success', ...result })
   } catch (error) {
     return unifiedSalesTourError(res, error, 'Erreur inattendue pendant la lecture des tournees vente validees.')
   }
@@ -10847,15 +10904,17 @@ app.put('/api/tournees/next-best-visits/visit-feedback/:plannedVisitId', async (
 
 app.get('/api/tournees/next-best-visits/validated-tours', async (req, res) => {
   try {
-    const tours = await fetchValidatedSalesTours({
+    const result = await listTourPage([filters => fetchValidatedSalesTours(filters)], {
       date: req.query?.date,
+      dateFrom: req.query?.date_from,
+      dateTo: req.query?.date_to,
       commercialCode: req.query?.commercial_code,
       tourneeCode: req.query?.tournee_code
-    })
+    }, req.query)
 
     return res.json({
       status: 'success',
-      tours
+      ...result
     })
   } catch (error) {
     const statusCode = error.statusCode || 500
@@ -11106,7 +11165,7 @@ async function handleNextBestVisitRoute(req, res, dependencyOverrides = {}) {
   const todayIso = String(
     dependencyOverrides.todayIso ||
     req?.app?.locals?.todayIsoForTests ||
-    formatLocalDate(new Date())
+    businessTodayIso()
   ).trim()
 
   try {
@@ -11185,7 +11244,7 @@ async function handleNextBestVisitRoute(req, res, dependencyOverrides = {}) {
   }
 }
 
-app.post('/api/tournees/next-best-visits', async (req, res) => {
+app.post('/api/tournees/next-best-visits', persistGeneratedDraft(planDraftService, 'sales_v2'), async (req, res) => {
   return handleNextBestVisitRoute(req, res)
 })
 
@@ -11326,7 +11385,7 @@ app.post('/api/tournees/coverage-plan/analyze', async (req, res) => {
 app.get('/api/tournees/coverage-constraints/diagnostic', async (req, res) => {
   try {
     const rawInput = buildCoveragePlanInputFromQuery(req.query || {})
-    const todayIso = formatLocalDate(new Date())
+    const todayIso = businessTodayIso()
     const startDate = normalizeDateOnly(rawInput.start_date || rawInput.planning_start_date) || todayIso
     const planningDays = Math.max(1, Math.min(60, Number.parseInt(rawInput.planning_horizon_days ?? rawInput.period_days ?? rawInput.planning_days, 10) || 14))
     const workingDaySelection = parseWorkingDaySelection(rawInput.working_days)
@@ -11387,8 +11446,12 @@ app.get('/api/tournees/coverage-constraints/diagnostic', async (req, res) => {
   }
 })
 
-app.post('/api/tournees/coverage-plan', async (req, res) => {
+app.post('/api/tournees/coverage-plan', persistGeneratedDraft(planDraftService, 'coverage'), async (req, res) => {
   const rawBody = req.body && typeof req.body === 'object' ? req.body : {}
+  const dateError = getPlanDateError({
+    datePrecise: rawBody.start_date || rawBody.planning_start_date || businessTodayIso()
+  })
+  if (dateError) return res.status(400).json({ status: 'invalid_parameters', message: dateError })
 
   try {
     const result = await generateCoveragePlanResponse(rawBody)
@@ -11605,10 +11668,10 @@ function normalizeFutureSalesAiResult(aiResponse) {
   }
 }
 
-app.get('/api/tournees/plan', async (req, res) => {
+app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard'), async (req, res) => {
   // Reference apprise par le modele en production : meme score "x la moyenne" que le plan V2.
   const dashboardPredictionReference = loadPredictionReference(__dirname)
-  const date_precise = req.query.date_precise || new Date().toISOString().split('T')[0]
+  const date_precise = req.query.date_precise || businessTodayIso()
   const date_debut = req.query.date_debut
   const date_fin = req.query.date_fin
   const commercial = req.query.commercial
@@ -11624,23 +11687,19 @@ app.get('/api/tournees/plan', async (req, res) => {
   const dateReference = useRange ? date_fin : date_precise
   const datePrediction = useRange ? date_debut : date_precise
 
-  if (shouldRejectPastSalesPlanRequest({
+  const dateError = getPlanDateError({
     modeTournee,
     datePrecise: date_precise,
     dateDebut: date_debut,
     dateFin: date_fin
-  })) {
+  })
+  if (dateError) {
     return res.status(400).json({
       status: 'error',
-      message: getPastSalesPlanMessage()
+      message: dateError
     })
   }
 
-  const requestDate = new Date(dateReference)
-  requestDate.setHours(0, 0, 0, 0)
-  const today = new Date()
-  today.setHours(0, 0, 0, 0)
-  const isPast = requestDate < today
   const depotOrigin = await resolveDepotOrigin(route, commercial)
 
   // Le commercial est la selection AUTORITAIRE. Route et Commercial sont deux filtres
@@ -11707,7 +11766,6 @@ app.get('/api/tournees/plan', async (req, res) => {
     if (err) return res.status(500).json({ error: err.message })
     const { distanceMap, maxDistance } = buildDistanceMap(clients)
 
-    let totalChiffre = 0
     let iaAgro = 0
     let iaChips = 0
     let iaBur = 0
@@ -11777,370 +11835,174 @@ app.get('/api/tournees/plan', async (req, res) => {
       }
     }
 
-    // Filtre de cadence : ne s'applique qu'a la branche FUTURE (prediction), jamais a la
-    // branche PASSEE (constat de ventes reelles deja survenues -- restreindre par cadence
-    // y masquerait des ventes reelles de clients "pas prevus dus").
-    const dueClients = !isPast
-      ? await filterClientsByCadenceDueStatus({
-        clients,
-        targetDateIso: datePrediction,
-        sourceContext: 'tournees_plan_future'
-      })
-      : clients
+    const dueClients = await filterClientsByCadenceDueStatus({
+      clients,
+      targetDateIso: datePrediction,
+      sourceContext: 'tournees_plan_future'
+    })
 
-    if (isPast) {
-      let aiPredictions = {}
-      let predictionRunCode = null
-      try {
-        // Cadre la prediction Python sur le portefeuille REELEMENT demande (route/commercial
-        // deja appliques cote SQL) au lieu de laisser l IA classer toute l entreprise et ne
-        // renvoyer que son top global : un commercial dont les clients ont des scores modestes
-        // face au reste de l'entreprise n'est plus efface (cf note dans api_ia.py).
-        const scopedClientCodes = (Array.isArray(clients) ? clients : [])
-          .map(row => String(row?.nbr_client || '').trim())
-          .filter(Boolean)
-        const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          {
-            date: datePrediction,
-            client_codes: scopedClientCodes,
-            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
-            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
-            // ce que l'utilisateur a demande.
-            ...(topClients ? { max_clients: topClients } : {})
-          },
-          {
-            sourceContext: 'tournees_plan_past',
-            sourceMode: modeTournee,
-            requestRouteCode: route || null,
-            requestCommercialCode: commercial || null,
-            requestTopClients: topClients,
-            requestTargetChiffre: targetChiffre,
-            requestContext: {
-              date_reference: dateReference,
-              date_prediction: datePrediction,
-              use_range: useRange,
-              route_code: route || null,
-              commercial_code: commercial || null
-            }
+    let aiPredictions = {}
+    let predictionRunCode = null
+    try {
+      // Predictions limitees aux clients reellement dus a la date demandee.
+      const scopedClientCodes = (Array.isArray(dueClients) ? dueClients : [])
+        .map(row => String(row?.nbr_client || '').trim())
+        .filter(Boolean)
+      const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
+        {
+          date: datePrediction,
+          client_codes: scopedClientCodes,
+          // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
+          // selection a son estimation interne (~20 par defaut) et ignore silencieusement
+          // ce que l'utilisateur a demande.
+          ...(topClients ? { max_clients: topClients } : {})
+        },
+        {
+          sourceContext: 'tournees_plan_future',
+          sourceMode: modeTournee,
+          requestRouteCode: route || null,
+          requestCommercialCode: commercial || null,
+          requestTopClients: topClients,
+          requestTargetChiffre: targetChiffre,
+          requestContext: {
+            date_reference: dateReference,
+            date_prediction: datePrediction,
+            use_range: useRange,
+            route_code: route || null,
+            commercial_code: commercial || null
           }
-        )
-        predictionRunCode = aiResponse.data?.prediction_run_code || loggingResult?.runCode || null
-        if (aiResponse.data.status === 'success') {
-          aiPredictions = normalizeLoggedSalesPredictions(aiResponse.data.predictions)
+        },
+        {
+          bypassPersistentCache: true
         }
-      } catch (error) {
-        console.error('Serveur Python injoignable, backtesting sans IA')
+      )
+      const normalizedAiResult = normalizeFutureSalesAiResult(aiResponse)
+      predictionRunCode = normalizedAiResult.predictionRunCode || loggingResult?.runCode || null
+
+      if (!normalizedAiResult.ok) {
+        if (predictionRunCode && !normalizedAiResult.body.prediction_run_code) {
+          normalizedAiResult.body.prediction_run_code = predictionRunCode
+        }
+        return res.status(normalizedAiResult.statusCode).json(normalizedAiResult.body)
       }
 
-      const sqlReel = `
-        SELECT
-          e.client_code,
-          e.code AS doc_code,
-          e.net_a_payer,
-          COALESCE(p.sousfamille_code, 'Divers') AS produit_nom,
-          p.famille_code AS famille_code,
-          SUM(l.quantite) AS qte_ligne
-        FROM entetecommercials e
-        LEFT JOIN lignecommercials l ON e.code = l.entetecommercial_code
-        LEFT JOIN produits p ON l.produit_code = p.code
-        WHERE DATE(e.date) ${useRange ? 'BETWEEN ? AND ?' : '= ?'} AND e.type IN ('facture', 'bl', 'blf')
-        GROUP BY e.client_code, e.code, e.net_a_payer, p.sousfamille_code, p.famille_code
-      `
+      aiPredictions = normalizedAiResult.predictions
+    } catch (error) {
+      console.error('Serveur Python (api_ia.py) injoignable.', error)
+      const transportFailure = buildFutureSalesAiTransportFailureResponse()
+      return res.status(transportFailure.statusCode).json(transportFailure.body)
+    }
 
-      queryDb(sqlReel, useRange ? [date_debut, date_fin] : [date_precise], (errVentes, ventes) => {
-        if (errVentes) return res.status(500).json({ error: errVentes.message })
+    const maxPredFuture = clients.reduce((max, c) => {
+      const clientCodeStr = String(c.nbr_client || '').trim()
+      const iaData = aiPredictions[clientCodeStr]
+      return Math.max(max, iaData ? (iaData.chiffre || 0) : 0)
+    }, 0)
 
-        const ventesMap = {}
-        iaAgro = 0
-        iaChips = 0
-        iaBur = 0
+    const tousLesClients = dueClients.map(c => {
+      const clientCodeStr = String(c.nbr_client || '').trim()
+      const iaData = aiPredictions[clientCodeStr]
+      const predictionBasket = buildSalesPredictionBasket(iaData)
 
-        ventes.forEach(v => {
-          if (!ventesMap[v.client_code]) {
-            ventesMap[v.client_code] = {
-              chiffre: 0,
-              qte: 0,
-              docs: new Set(),
-              details: { agro: 0, chips: 0, bur: 0 },
-              produitsMap: {}
-            }
-          }
-
-          const cMap = ventesMap[v.client_code]
-          if (!cMap.docs.has(v.doc_code)) {
-            cMap.chiffre += v.net_a_payer
-            cMap.docs.add(v.doc_code)
-          }
-
-          const qteLigne = v.qte_ligne || 0
-          cMap.qte += qteLigne
-
-          if (v.produit_nom) {
-            if (!cMap.produitsMap[v.produit_nom]) {
-              cMap.produitsMap[v.produit_nom] = 0
-            }
-            cMap.produitsMap[v.produit_nom] += qteLigne
-          }
-
-          const famille = (v.famille_code || '').toUpperCase()
-          if (famille.includes('CHIPS') || famille.includes('SNACK') || famille.includes('CHAMALLOWS') || famille.includes('BISCUIT')) {
-            cMap.details.chips += qteLigne
-            iaChips += qteLigne
-          } else if (famille.includes('BUR') || famille.includes('PAPIER')) {
-            cMap.details.bur += qteLigne
-            iaBur += qteLigne
-          } else {
-            cMap.details.agro += qteLigne
-            iaAgro += qteLigne
-          }
-        })
-
-        const maxPredPast = clients.reduce((max, c) => {
-          const clientCodeStr = String(c.nbr_client || '').trim()
-          const iaData = aiPredictions[clientCodeStr]
-          const scoreValue = iaData ? iaData.chiffre : (ventesMap[c.nbr_client] ? ventesMap[c.nbr_client].chiffre : 0)
-          return Math.max(max, scoreValue || 0)
-        }, 0)
-
-        tourneesFormattees = clients.map(c => {
-          const dataReelle = ventesMap[c.nbr_client]
-          if (!dataReelle) return null
-
-          const chiffreReel = dataReelle.chiffre
-          const qte = dataReelle.qte
-          const details = dataReelle.details
-
-          const produitsReels = Object.entries(dataReelle.produitsMap || {})
-            .map(([nom, quantite]) => ({ nom, quantite }))
-            .sort((a, b) => b.quantite - a.quantite)
-
-          const clientCodeStr = String(c.nbr_client || '').trim()
-          const iaData = aiPredictions[clientCodeStr]
-          const predictionBasket = buildSalesPredictionBasket(iaData)
-          const hasValidPredictionBasket = predictionBasket.totalQuantity > 0
-          if (iaData && !hasValidPredictionBasket) return null
-          const chiffrePred = iaData ? iaData.chiffre : chiffreReel
-          const probAchat = iaData ? (iaData.prob_achat || 0) : 0
-          const habitScore = iaData ? (iaData.habit_score || 0) : 0
-          const recencyScore = iaData ? (iaData.recency_score || 0) : 0
-          const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-          const finalScore = computeSalesVisitScore({
-            predicted_ca: chiffrePred,
-            purchase_probability: probAchat,
-            habit_score: habitScore,
-            recency_score: recencyScore,
-            distance_km: distanceKm
-          }, { objectiveMode: 'dashboard_today', predictionReference: dashboardPredictionReference }).score
-
-          let produitsAAfficher = produitsReels
-          if (iaData) {
-            produitsAAfficher = predictionBasket.produits
-          }
-
-          totalChiffre += chiffreReel
-
-          return {
-            client_id: c.client_id,
-            nbr_client: c.nbr_client,
-            chiffre: `${chiffrePred.toFixed(1)} TND`,
-            chiffre_brut: chiffrePred,
-            vente_reelle: chiffreReel,
-            score_ia: finalScore,
-            qte_reco: iaData ? predictionBasket.totalQuantity : qte,
-            details,
-            produits: produitsAAfficher,
-            prob_achat: probAchat,
-            habit_score: habitScore,
-            recency_score: recencyScore,
-            distance_km: roundScore(distanceKm),
-            date_jour: c.date_jour,
-            commercia_zone: c.commercia_zone,
-            region: c.region === 'GT' ? 'Grand Tunis' : c.region,
-            recouvrement: c.recouvrement_reel,
-            nom: `${c.nom} (Reel)`,
-            adresse: c.adresse || 'Adresse non specifiee',
-            latitude: c.latitude,
-            longitude: c.longitude,
-            canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
-          }
-        }).filter(Boolean).sort((a, b) => b.score_ia - a.score_ia)
-
-        const pastSelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre)
-        tourneesFormattees = pastSelection.selected
-
-        envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
-          mode: modeTournee,
-          ...routeFilterMeta,
-          suggestions_ajout: pastSelection.suggestions,
-          prediction_run_code: predictionRunCode
-        })
-      })
-    } else {
-      let aiPredictions = {}
-      let predictionRunCode = null
-      try {
-        // Meme cadrage que la branche passee (voir note dans api_ia.py) + filtre de cadence
-        // dueClients calcule au-dessus : on ne demande a l'IA que les clients reellement dus.
-        const scopedClientCodes = (Array.isArray(dueClients) ? dueClients : [])
-          .map(row => String(row?.nbr_client || '').trim())
-          .filter(Boolean)
-        const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
-          {
-            date: datePrediction,
-            client_codes: scopedClientCodes,
-            // "Nombre de clients" saisi par l'utilisateur : sans ca, l'IA plafonne sa propre
-            // selection a son estimation interne (~20 par defaut) et ignore silencieusement
-            // ce que l'utilisateur a demande.
-            ...(topClients ? { max_clients: topClients } : {})
-          },
-          {
-            sourceContext: 'tournees_plan_future',
-            sourceMode: modeTournee,
-            requestRouteCode: route || null,
-            requestCommercialCode: commercial || null,
-            requestTopClients: topClients,
-            requestTargetChiffre: targetChiffre,
-            requestContext: {
-              date_reference: dateReference,
-              date_prediction: datePrediction,
-              use_range: useRange,
-              route_code: route || null,
-              commercial_code: commercial || null
-            }
-          },
-          {
-            bypassPersistentCache: true
-          }
-        )
-        const normalizedAiResult = normalizeFutureSalesAiResult(aiResponse)
-        predictionRunCode = normalizedAiResult.predictionRunCode || loggingResult?.runCode || null
-
-        if (!normalizedAiResult.ok) {
-          if (predictionRunCode && !normalizedAiResult.body.prediction_run_code) {
-            normalizedAiResult.body.prediction_run_code = predictionRunCode
-          }
-          return res.status(normalizedAiResult.statusCode).json(normalizedAiResult.body)
-        }
-
-        aiPredictions = normalizedAiResult.predictions
-      } catch (error) {
-        console.error('Serveur Python (api_ia.py) injoignable.', error)
-        const transportFailure = buildFutureSalesAiTransportFailureResponse()
-        return res.status(transportFailure.statusCode).json(transportFailure.body)
-      }
-
-      const maxPredFuture = clients.reduce((max, c) => {
-        const clientCodeStr = String(c.nbr_client || '').trim()
-        const iaData = aiPredictions[clientCodeStr]
-        return Math.max(max, iaData ? (iaData.chiffre || 0) : 0)
-      }, 0)
-
-      const tousLesClients = dueClients.map(c => {
-        const clientCodeStr = String(c.nbr_client || '').trim()
-        const iaData = aiPredictions[clientCodeStr]
-        const predictionBasket = buildSalesPredictionBasket(iaData)
-
-        const probAchat = iaData ? (iaData.prob_achat || 0) : 0
-        const habitScore = iaData ? (iaData.habit_score || 0) : 0
-        const recencyScore = iaData ? (iaData.recency_score || 0) : 0
-        const qteRecoIA = iaData ? predictionBasket.totalQuantity : 0
-        const vnPreditIA = iaData ? iaData.chiffre : 0
-        const caIfBuyIA = iaData ? (iaData.ca_if_buy || 0) : 0
-        const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
-        // Score VENTE unifie (meme fonction que le plan de tournee V2), mode
-        // "dashboard_today" = strictement les 2 composantes de l'ancien score.
-        const scoreIA = iaData
-          ? computeSalesVisitScore({
-            predicted_ca: vnPreditIA,
-            purchase_probability: probAchat,
-            habit_score: habitScore,
-            recency_score: recencyScore,
-            distance_km: distanceKm
-          }, { objectiveMode: 'dashboard_today', predictionReference: dashboardPredictionReference }).score
-          : 0
-        // La viabilite se juge sur le signal de prediction (proba/CA), PAS sur la capacite a
-        // repartir une quantite en unites entieres par produit : un client avec une vraie
-        // proba/CA predite mais dont la quantite arrondit a 0 (ou sans preference produit
-        // connue) reste un client viable a visiter, juste sans panier detaille (cf
-        // basket_allocation_status cote Python). Avant, il disparaissait entierement du
-        // dashboard alors que le plan de tournee V2 le montrait.
-        const isViable = iaData
-          ? (
-            isViablePurchaseProbability(probAchat, dashboardPredictionReference, 8) ||
-            isLikelyExpectedCa(vnPreditIA, dashboardPredictionReference, 8) ||
-            caIfBuyIA >= 35 ||
-            qteRecoIA >= 1
-          )
-          : false
-
-        const produits = predictionBasket.produits
-        // Repartition agro/chips/bur d'apres la composition reelle du panier predit
-        // (plus un ratio fixe 45/35/20).
-        const categorySplit = splitPredictedBasketByCategory(produits, qteRecoIA)
-        const clientAgro = categorySplit.agro
-        const clientChips = categorySplit.chips
-        const clientBur = categorySplit.bur
-
-        return {
-          client_id: c.client_id,
-          nbr_client: c.nbr_client,
-          chiffre_brut: vnPreditIA,
-          chiffre: `${vnPreditIA.toFixed(1)} TND`,
-          vente_reelle: 0,
-          score_ia: scoreIA,
-          qte_reco: qteRecoIA,
-          details: { agro: clientAgro, chips: clientChips, bur: clientBur },
-          category_split_source: categorySplit.category_split_source,
-          produits,
-          prob_achat: probAchat,
-          ca_if_buy: caIfBuyIA,
+      const probAchat = iaData ? (iaData.prob_achat || 0) : 0
+      const habitScore = iaData ? (iaData.habit_score || 0) : 0
+      const recencyScore = iaData ? (iaData.recency_score || 0) : 0
+      const qteRecoIA = iaData ? predictionBasket.totalQuantity : 0
+      const vnPreditIA = iaData ? iaData.chiffre : 0
+      const caIfBuyIA = iaData ? (iaData.ca_if_buy || 0) : 0
+      const distanceKm = distanceMap.get(String(c.nbr_client)) || 0
+      // Score VENTE unifie (meme fonction que le plan de tournee V2), mode
+      // "dashboard_today" = strictement les 2 composantes de l'ancien score.
+      const scoreIA = iaData
+        ? computeSalesVisitScore({
+          predicted_ca: vnPreditIA,
+          purchase_probability: probAchat,
           habit_score: habitScore,
           recency_score: recencyScore,
-          distance_km: roundScore(distanceKm),
-          date_jour: c.date_jour,
-          commercia_zone: c.commercia_zone,
-          region: c.region === 'GT' ? 'Grand Tunis' : c.region,
-          recouvrement: c.recouvrement_reel,
-          nom: c.nom,
-          adresse: c.adresse || 'Adresse non specifiee',
-          latitude: c.latitude,
-          longitude: c.longitude,
-          is_viable: isViable,
-          canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
-        }
-      }).filter(t => t.chiffre_brut > 0 && t.is_viable)
+          distance_km: distanceKm
+        }, { objectiveMode: 'dashboard_today', predictionReference: dashboardPredictionReference }).score
+        : 0
+      // La viabilite se juge sur le signal de prediction (proba/CA), PAS sur la capacite a
+      // repartir une quantite en unites entieres par produit : un client avec une vraie
+      // proba/CA predite mais dont la quantite arrondit a 0 (ou sans preference produit
+      // connue) reste un client viable a visiter, juste sans panier detaille (cf
+      // basket_allocation_status cote Python). Avant, il disparaissait entierement du
+      // dashboard alors que le plan de tournee V2 le montrait.
+      const isViable = iaData
+        ? (
+          isViablePurchaseProbability(probAchat, dashboardPredictionReference, 8) ||
+          isLikelyExpectedCa(vnPreditIA, dashboardPredictionReference, 8) ||
+          caIfBuyIA >= 35 ||
+          qteRecoIA >= 1
+        )
+        : false
 
-      tourneesFormattees = tousLesClients
-        .sort((a, b) => b.score_ia - a.score_ia)
+      const produits = predictionBasket.produits
+      // Repartition agro/chips/bur d'apres la composition reelle du panier predit
+      // (plus un ratio fixe 45/35/20).
+      const categorySplit = splitPredictedBasketByCategory(produits, qteRecoIA)
+      const clientAgro = categorySplit.agro
+      const clientChips = categorySplit.chips
+      const clientBur = categorySplit.bur
 
-      const futureSelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre)
-      tourneesFormattees = futureSelection.selected
+      return {
+        client_id: c.client_id,
+        nbr_client: c.nbr_client,
+        chiffre_brut: vnPreditIA,
+        chiffre: `${vnPreditIA.toFixed(1)} TND`,
+        vente_reelle: 0,
+        score_ia: scoreIA,
+        qte_reco: qteRecoIA,
+        details: { agro: clientAgro, chips: clientChips, bur: clientBur },
+        category_split_source: categorySplit.category_split_source,
+        produits,
+        prob_achat: probAchat,
+        ca_if_buy: caIfBuyIA,
+        habit_score: habitScore,
+        recency_score: recencyScore,
+        distance_km: roundScore(distanceKm),
+        date_jour: c.date_jour,
+        commercia_zone: c.commercia_zone,
+        region: c.region === 'GT' ? 'Grand Tunis' : c.region,
+        recouvrement: c.recouvrement_reel,
+        nom: c.nom,
+        adresse: c.adresse || 'Adresse non specifiee',
+        latitude: c.latitude,
+        longitude: c.longitude,
+        is_viable: isViable,
+        canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
+      }
+    }).filter(t => t.chiffre_brut > 0 && t.is_viable)
 
-      iaAgro = 0
-      iaChips = 0
-      iaBur = 0
-      totalChiffre = 0
+    tourneesFormattees = tousLesClients
+      .sort((a, b) => b.score_ia - a.score_ia)
 
-      tourneesFormattees.forEach(t => {
-        totalChiffre += t.chiffre_brut
-        iaAgro += t.details.agro
-        iaChips += t.details.chips
-        iaBur += t.details.bur
-      })
+    const futureSelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre)
+    tourneesFormattees = futureSelection.selected
 
-      envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
-        mode: modeTournee,
-        ...routeFilterMeta,
-        // Le dashboard ne montre que les clients dus a cette date (meme cadence que le plan
-        // de tournee) : ces compteurs expliquent l'ecart avec le nombre total de clients du
-        // portefeuille (route+commercial) si besoin de diagnostiquer.
-        cadence_filter_applied: true,
-        cadence_candidates_count: Array.isArray(clients) ? clients.length : 0,
-        cadence_due_clients_count: Array.isArray(dueClients) ? dueClients.length : 0,
-        suggestions_ajout: futureSelection.suggestions,
-        prediction_run_code: predictionRunCode
-      })
-    }
+    iaAgro = 0
+    iaChips = 0
+    iaBur = 0
+    totalChiffre = 0
+
+    tourneesFormattees.forEach(t => {
+      iaAgro += t.details.agro
+      iaChips += t.details.chips
+      iaBur += t.details.bur
+    })
+
+    envoyerReponse(res, tourneesFormattees, dateReference, iaAgro, iaChips, iaBur, depotOrigin, {
+      mode: modeTournee,
+      ...routeFilterMeta,
+      // Le dashboard ne montre que les clients dus a cette date (meme cadence que le plan
+      // de tournee) : ces compteurs expliquent l'ecart avec le nombre total de clients du
+      // portefeuille (route+commercial) si besoin de diagnostiquer.
+      cadence_filter_applied: true,
+      cadence_candidates_count: Array.isArray(clients) ? clients.length : 0,
+      cadence_due_clients_count: Array.isArray(dueClients) ? dueClients.length : 0,
+      suggestions_ajout: futureSelection.suggestions,
+      prediction_run_code: predictionRunCode
+    })
   })
 })
 
@@ -12273,6 +12135,7 @@ module.exports = {
     fetchValidatedSalesTours,
     fetchValidatedSalesTourDetail,
     fetchValidatedRecoveryTours,
+    fetchDashboardSalesValidatedTours,
     fetchValidatedRecoveryTourDetail,
     buildValidatedRecoverySnapshot,
     persistValidatedRecoverySnapshot,

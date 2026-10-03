@@ -372,7 +372,7 @@ test('loadRecoveryOutcomeAdjustments sums only unreconciled declared payments', 
   })
 
   let adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1', 'B2'], referenceDate: '2026-09-10'
+    clientCodes: ['A1', 'B2'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-10'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 150)
   assert.equal(adjustments.get('A1').last_outcome, 'PAID_PARTIALLY')
@@ -381,7 +381,7 @@ test('loadRecoveryOutcomeAdjustments sums only unreconciled declared payments', 
   // La comptabilite saisit le vrai paiement : la ligne devient reconciliee, plus de soustraction.
   store.payments.push({ client_code: 'A1', date: '2026-09-09', montant: 150 })
   adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1', 'B2'], referenceDate: '2026-09-12'
+    clientCodes: ['A1', 'B2'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0)
 })
@@ -398,7 +398,7 @@ test('loadRecoveryOutcomeAdjustments: reconciliation partielle - seule la part n
   // La compta ne saisit que 100 sur les 150 declares : il reste 50 a soustraire, pas 150.
   store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 100 })
   let adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1'], referenceDate: '2026-09-12'
+    clientCodes: ['A1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 50)
   assert.equal(adjustments.get('A1').declared_covered_by_accounting_amount, 100)
@@ -407,7 +407,7 @@ test('loadRecoveryOutcomeAdjustments: reconciliation partielle - seule la part n
   // Le reste arrive : la ligne est reconciliee.
   store.payments.push({ client_code: 'A1', date: '2026-09-11', montant: 50 })
   adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1'], referenceDate: '2026-09-12'
+    clientCodes: ['A1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0)
   assert.notEqual([...store.outcomes.values()].find(row => row.client_code === 'A1').reconciled_at, null)
@@ -428,7 +428,7 @@ test('loadRecoveryOutcomeAdjustments: un meme paiement compta ne couvre pas deux
   // Un seul paiement de 100 saisi le 10/09 : il couvre la 1re visite, pas la 2e.
   store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 100 })
   const adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1'], referenceDate: '2026-09-12'
+    clientCodes: ['A1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 80)
 })
@@ -457,7 +457,7 @@ test('loadRecoveryOutcomeAdjustments: dates renvoyees par mysql2 en objets Date 
     throw new Error(`Unexpected SQL: ${s.slice(0, 80)}`)
   }
 
-  const adjustments = await loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes: ['Z1'], referenceDate: '2026-10-02' })
+  const adjustments = await loadRecoveryOutcomeAdjustments(queryExecutor, { clientCodes: ['Z1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-10-02' })
   assert.equal(adjustments.get('Z1').last_visit_date, '2026-10-01')
   assert.equal(adjustments.get('Z1').declared_unreconciled_amount, 0)
   assert.deepEqual(updates, [[7]])
@@ -473,7 +473,7 @@ test('reconciliation uses actual cash and retains one unpaid millime', async () 
   })
   store.payments.push({ client_code: 'A1', date: '2026-09-10', montant: 200, credit: 50.001 })
   const adjustments = await loadRecoveryOutcomeAdjustments(store.queryExecutor, {
-    clientCodes: ['A1'], referenceDate: '2026-09-12'
+    clientCodes: ['A1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12'
   })
   assert.equal(adjustments.get('A1').declared_unreconciled_amount, 0.001)
   assert.equal(adjustments.get('A1').declared_covered_by_accounting_amount, 149.999)
@@ -492,6 +492,6 @@ test('strict financial planning rejects a failed accounting reconciliation query
     return store.queryExecutor(sql, params)
   }
   await assert.rejects(loadRecoveryOutcomeAdjustments(query, {
-    clientCodes: ['A1'], referenceDate: '2026-09-12', strictFinancialReads: true
+    clientCodes: ['A1'], today: new Date('2026-09-01T12:00:00Z'), referenceDate: '2026-09-12', strictFinancialReads: true
   }), /accounting offline/)
 })

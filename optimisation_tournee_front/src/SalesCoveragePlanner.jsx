@@ -1,3 +1,4 @@
+import SavedPlansPanel from './SavedPlansPanel.jsx'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
@@ -570,12 +571,12 @@ export default function SalesCoveragePlanner() {
           className={viewMode === 'validated' ? 'active' : ''}
           onClick={() => setViewMode('validated')}
         >
-          Consulter les tournees validees
+          Consulter les plans
         </button>
       </div>
 
       {viewMode === 'validated' ? (
-        <SalesValidatedToursPanel commerciaux={optionsState.commerciaux} produits={optionsState.produits} />
+        <SavedPlansPanel mode="vente" commerciaux={optionsState.commerciaux}><SalesValidatedToursPanel commerciaux={optionsState.commerciaux} produits={optionsState.produits} /></SavedPlansPanel>
       ) : (
         <>
       <section className="sales-coverage-card">

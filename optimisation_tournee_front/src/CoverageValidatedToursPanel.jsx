@@ -1,3 +1,5 @@
+import TourPaginationControls from './TourPaginationControls.jsx'
+import TourConsultationDateFields from './TourConsultationDateFields.jsx'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
@@ -76,9 +78,10 @@ function newDraft() {
 
 export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
   const auth = useAuth()
-  const [filters, setFilters] = useState({ date: '', commercialCode: '', tourneeCode: '' })
+  const [filters, setFilters] = useState({ dateMode: 'date', date: '', dateFrom: '', dateTo: '', commercialCode: '', tourneeCode: '' })
   const [searchState, setSearchState] = useState({ loading: false, error: null, hasSearched: false })
   const [tours, setTours] = useState([])
+  const [pagination, setPagination] = useState({ page: 1, has_more: false, params: null })
   const [selectedTourneeCode, setSelectedTourneeCode] = useState(null)
   const [detailState, setDetailState] = useState({ loading: false, error: null, tour: null })
   const [drafts, setDrafts] = useState({})
@@ -88,16 +91,18 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
     setFilters(current => ({ ...current, [field]: value }))
   }, [])
 
-  const runSearch = useCallback(async () => {
+  const runSearch = useCallback(async (page = 1, submittedParams = null) => {
     setSearchState({ loading: true, error: null, hasSearched: true })
     setSelectedTourneeCode(null)
     setDetailState({ loading: false, error: null, tour: null })
     try {
+      const params = submittedParams || buildRecoveryValidatedToursParams(filters)
       const response = await apiClient.get(LIST_ENDPOINT, {
         timeout: REQUEST_TIMEOUT_MS,
-        params: buildRecoveryValidatedToursParams(filters)
+        params: { ...params, page, page_size: 50 }
       })
       setTours(normalizeRecoveryValidatedTourSummaries(response.data?.tours, commerciaux))
+      setPagination({ ...(response.data?.pagination || { page, has_more: false }), params })
       setSearchState({ loading: false, error: null, hasSearched: true })
     } catch (error) {
       setTours([])
@@ -289,10 +294,7 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
       </div>
 
       <div style={S.filtersGrid}>
-        <label style={S.field}>
-          <span>Date</span>
-          <input style={S.input} type="date" value={filters.date} onChange={e => handleFilterChange('date', e.target.value)} />
-        </label>
+        <TourConsultationDateFields filters={filters} onChange={handleFilterChange} styles={S} />
         <label style={S.field}>
           <span>Commercial</span>
           <select style={S.input} value={filters.commercialCode} onChange={e => handleFilterChange('commercialCode', e.target.value)}>
@@ -309,14 +311,17 @@ export default function CoverageValidatedToursPanel({ commerciaux = [] }) {
       </div>
 
       <div>
-        <button type="button" style={{ ...S.primaryBtn, ...(searchState.loading ? S.disabledBtn : {}) }} onClick={runSearch} disabled={searchState.loading}>
+        <button type="button" style={{ ...S.primaryBtn, ...(searchState.loading ? S.disabledBtn : {}) }} onClick={() => runSearch()} disabled={searchState.loading}>
           {searchState.loading ? 'Recherche en cours...' : 'Rechercher'}
         </button>
       </div>
 
       {searchState.error ? <div style={S.errorNote}>{searchState.error}</div> : null}
+      {searchState.hasSearched && !searchState.error ? (
+        <TourPaginationControls pagination={pagination} loading={searchState.loading} onPage={page => runSearch(page, pagination.params)} />
+      ) : null}
       {searchState.hasSearched && !searchState.loading && !searchState.error && tours.length === 0 ? (
-        <div style={S.note}>Aucune tournee de recouvrement validee ne correspond a cette recherche.</div>
+        <div style={S.note}>Aucun plan de recouvrement enregistre pour cette date ou periode et ces filtres.</div>
       ) : null}
 
       {tours.length > 0 ? (

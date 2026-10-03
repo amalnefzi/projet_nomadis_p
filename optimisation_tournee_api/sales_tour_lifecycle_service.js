@@ -1,5 +1,8 @@
 'use strict'
 
+const { compareTours } = require('./tourPagination')
+const { normalizeConsultationDates } = require('./tourConsultationDates')
+
 // ---------------------------------------------------------------------------
 // Facade UNIQUE des tournees vente validees, quel que soit le moteur qui les a
 // produites :
@@ -66,16 +69,17 @@ function normalizeListSummary(tour, sourceEngine) {
 }
 
 async function listUnifiedSalesValidatedTours(deps, filters = {}) {
+  normalizeConsultationDates(filters)
   const { fetchDashboardSalesValidatedTours, fetchValidatedSalesTours } = deps
   const requestedEngine = String(filters.sourceEngine || '').trim().toLowerCase() || null
 
   const [dashboardTours, v2Tours] = await Promise.all([
     (requestedEngine && requestedEngine !== 'dashboard')
       ? Promise.resolve([])
-      : Promise.resolve().then(() => fetchDashboardSalesValidatedTours(filters)).catch(() => []),
+      : Promise.resolve().then(() => fetchDashboardSalesValidatedTours(filters)),
     (requestedEngine && requestedEngine !== 'plan_v2')
       ? Promise.resolve([])
-      : Promise.resolve().then(() => fetchValidatedSalesTours(filters)).catch(() => [])
+      : Promise.resolve().then(() => fetchValidatedSalesTours(filters))
   ])
 
   const merged = [
@@ -83,11 +87,7 @@ async function listUnifiedSalesValidatedTours(deps, filters = {}) {
     ...(Array.isArray(v2Tours) ? v2Tours : []).map(tour => normalizeListSummary(tour, 'plan_v2'))
   ].filter(tour => tour.tournee_code)
 
-  merged.sort((left, right) => {
-    const dateCompare = String(right.date || '').localeCompare(String(left.date || ''))
-    if (dateCompare !== 0) return dateCompare
-    return String(left.commercial_code || '').localeCompare(String(right.commercial_code || ''))
-  })
+  merged.sort(compareTours)
 
   return merged
 }
