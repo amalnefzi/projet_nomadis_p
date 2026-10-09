@@ -294,6 +294,24 @@ function buildHistoricalCommercialCircuitDistanceByClientId({
   historicalCommercialCircuitProfileByCode = new Map()
 } = {}) {
   const distancesByClientId = new Map()
+  // Circuit points do not change during a plan. Prepare coordinates once and
+  // retain only the four nearest points (three after excluding the client).
+  // Shared coordinates reuse the search, without counting the client's own sale.
+  const preparedByCode = new Map()
+  const nearestByPosition = new Map()
+  for (const [code, points] of historicalCommercialCircuitProfileByCode) {
+    const seen = new Set()
+    const prepared = []
+    for (const point of points) {
+      const id = String(point?.client_id || '').trim()
+      if (seen.has(id)) continue
+      seen.add(id)
+      const lat = Number(point.latitude) * (Math.PI / 180)
+      const lon = Number(point.longitude) * (Math.PI / 180)
+      if (Number.isFinite(lat) && Number.isFinite(lon)) prepared.push({ id, lat, lon, cos: Math.cos(lat) })
+    }
+    preparedByCode.set(code, prepared)
+  }
 
   ;(Array.isArray(clients) ? clients : []).forEach(client => {
     const clientId = String(client?.client_id || '').trim()
@@ -302,12 +320,34 @@ function buildHistoricalCommercialCircuitDistanceByClientId({
       ? (compatibleCommercialCodesByClientId.get(clientId) || [])
       : []
     const distancesByCommercialCode = {}
+    const latitude = toOptionalFiniteNumber(client.latitude)
+    const longitude = toOptionalFiniteNumber(client.longitude)
     compatibleCommercialCodes.forEach(commercialCode => {
-      const distanceKm = computeCommercialCircuitDistanceKmForClient({
-        client,
-        commercialCode,
-        historicalCommercialCircuitProfileByCode
-      })
+      if (latitude == null || longitude == null) return
+      const key = JSON.stringify([commercialCode, latitude, longitude])
+      let nearest = nearestByPosition.get(key)
+      if (!nearest) {
+        nearest = []
+        const lat = latitude * (Math.PI / 180)
+        const lon = longitude * (Math.PI / 180)
+        const cos = Math.cos(lat)
+        for (const point of preparedByCode.get(commercialCode) || []) {
+          const h = Math.sin((point.lat - lat) / 2) ** 2 +
+            cos * point.cos * (Math.sin((point.lon - lon) / 2) ** 2)
+          const distance = 6371 * 2 * Math.atan2(Math.sqrt(h), Math.sqrt(1 - h))
+          if (!Number.isFinite(distance)) continue
+          if (nearest.length === 4 && distance >= nearest[3].distance) continue
+          let index = nearest.findIndex(item => item.distance > distance)
+          if (index < 0) index = nearest.length
+          nearest.splice(index, 0, { id: point.id, distance })
+          if (nearest.length > 4) nearest.pop()
+        }
+        nearestByPosition.set(key, nearest)
+      }
+      const selected = nearest.filter(point => point.id !== clientId).slice(0, 3)
+      const distanceKm = selected.length
+        ? roundScore(selected.reduce((sum, point) => sum + point.distance, 0) / selected.length)
+        : null
       if (Number.isFinite(distanceKm)) {
         distancesByCommercialCode[commercialCode] = distanceKm
       }
@@ -1831,14 +1871,14 @@ async function generateNextBestVisitPlanFromData({
       availabilityByClientDate
     }
   }))
-  const opportunitiesWithCommercialCircuit = attachHistoricalCommercialCircuitDiagnostics({
+  const opportunitiesWithCommercialCircuit = await perf.run('historical_commercial_circuits', async () => attachHistoricalCommercialCircuitDiagnostics({
     opportunities,
     clients,
     compatibleCommercialCodesByClientId,
     salesHistoryByClientId,
     selectedCommercials,
     referenceDate: normalizedRequestContext.historicalCutoffDate || normalizedRequestContext.startDate
-  })
+  }))
   const opportunitiesWithPortfolio = opportunitiesWithCommercialCircuit.map(opportunity => {
     const portfolioDecision = preAssignmentPortfolioByClientId.get(String(opportunity.client_id || '').trim()) || {}
     return {
@@ -1863,6 +1903,7 @@ async function generateNextBestVisitPlanFromData({
       opportunities: scoredOpportunities,
       slots,
       options: {
+        objectiveMode: normalizedRequestContext.objectiveMode,
         respectAvailability: normalizedRequestContext.respectAvailability,
         minimumConfidence: normalizedRequestContext.minimumConfidence,
         minimumVisitsPreference: normalizedRequestContext.minVisitsPerDayPreference,

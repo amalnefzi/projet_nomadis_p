@@ -6,6 +6,13 @@ y compris les plans partiels et les plans vides. Le stockage doit reussir avant 
 La table `tour_plan_drafts` est creee automatiquement a sa premiere utilisation ; la migration
 `006_create_tour_plan_drafts.sql` permet aussi de la preparer au deploiement.
 
+Les grands instantanes sont compresses sans perte. Si la requete depasse encore
+`max_allowed_packet`, la requete de generation et le resultat sont compresses et
+stockes en morceaux dans `tour_plan_draft_chunks` (migration `007`, creation automatique).
+Le brouillon et tous ses morceaux sont sauvegardes dans une seule transaction.
+La consultation reconstitue les donnees et verifie leur integrite ; les anciens
+brouillons JSON et compresses restent lisibles.
+
 Dans ? Consulter les plans ?, les brouillons sont des instantanes en lecture seule : consulter
 un brouillon ne recalcule pas les previsions et ne valide ni ne demarre une tournee.
 Les plans generes avant cette fonctionnalite et jamais sauvegardes ne sont pas recuperables.

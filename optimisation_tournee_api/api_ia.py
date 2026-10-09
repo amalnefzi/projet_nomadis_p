@@ -50,6 +50,8 @@ except Exception:  # pragma: no cover
     python_dotenv_load = None
 
 app = Flask(__name__)
+from nomadis_chat import chat as nomadis_chat_blueprint
+app.register_blueprint(nomadis_chat_blueprint)
 BASE_DIR = Path(__file__).resolve().parent
 CLIENT_CODE_CSV_DTYPE = {"client_code": "string"}
 

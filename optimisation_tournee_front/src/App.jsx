@@ -34,6 +34,7 @@ import { filterVisibleDashboardRows } from './dashboardRows.js'
 import { useAuth } from './useAuth.js'
 import { recoveryFinancialStop } from './recoveryFinancialStop.js'
 import Login from './Login.jsx'
+import NomadisChat from './NomadisChat.jsx'
 
 const JOURS_TO_INDEX = {
   Dimanche: 0,
@@ -1687,6 +1688,7 @@ function App() {
       ) : null}
       </div>
       </div>
+      <NomadisChat key={`${auth.code}:${auth.role}`} />
     </div>
   )
 }

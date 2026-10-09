@@ -10,6 +10,7 @@ import {
 import SalesTourClientTable from './SalesTourClientTable.jsx'
 import SalesLoadingPrediction from './SalesLoadingPrediction.jsx'
 import SalesBasketPrediction from './SalesBasketPrediction.jsx'
+import SalesReassignment from './SalesReassignment.jsx'
 import {
   buildSalesPredictionConsistency
 } from './salesCoverageDetails.js'
@@ -42,7 +43,10 @@ export default function SalesTourDetails({
   header = null,
   clientRows = [],
   loadingPredictionItems = [],
-  routePlan = null
+  routePlan = null,
+  draft = null,
+  planBlocks = [],
+  onReassigned = () => {}
 }) {
   const auth = useAuth()
   const resolvedBlock = block && typeof block === 'object' ? block : {}
@@ -142,14 +146,14 @@ export default function SalesTourDetails({
       ? `Tournee deja validee (${effectiveTourneeCode || 'code inconnu'}).`
       : null)
   const validationBlockedByRouteLoading = Boolean(routePlan?.loading)
-  const validationButtonDisabled = validationRequestState.phase === 'validating' || effectiveValidated || validationBlockedByRouteLoading || !auth.isManager
+  const validationButtonDisabled = validationRequestState.phase === 'validating' || effectiveValidated || validationBlockedByRouteLoading || !auth.isManager || !draft?.draft_code
   const validationButtonLabel = validationRequestState.phase === 'validating'
     ? 'Validation en cours...'
     : effectiveValidated
       ? 'Tournee validee'
       : validationBlockedByRouteLoading
         ? 'Calcul de l itineraire en cours...'
-        : 'Valider et enregistrer cette tournee'
+        : !draft?.draft_code ? 'Rouvrir le brouillon pour valider' : 'Valider et enregistrer cette tournee'
 
   const handleValidateTour = useCallback(async () => {
     if (!shouldStartSalesValidationRequest({
@@ -162,6 +166,7 @@ export default function SalesTourDetails({
     }
 
     const payload = buildSalesBlockValidationPayload(resolvedBlock, routePlan)
+    payload.draft_code = draft?.draft_code || null
     const confirmationMessage = [
       'Confirmer la validation de cette tournee ?',
       `Date : ${resolvedHeader?.date || resolvedBlock?.date || '-'}`,
@@ -235,6 +240,7 @@ export default function SalesTourDetails({
       }))
     }
   }, [
+    draft,
     resolvedBlock,
     clientsCount,
     effectiveValidated,
@@ -278,6 +284,18 @@ export default function SalesTourDetails({
           Diagnostic predictions: {predictionConsistency.knownRows} connues / {predictionConsistency.unknownRows} inconnues sur {predictionConsistency.totalRows} ligne(s), bloc attendu {predictionConsistency.expectedKnown} / {predictionConsistency.expectedUnknown} sur {predictionConsistency.expectedTotal}.
         </div>
       ) : null}
+
+      <section className="sales-tour-summary" aria-label="Affectation des visites">
+        <p>Le systeme propose automatiquement les clients, les dates et les commerciaux. Le responsable peut valider cette proposition ou l'ajuster si necessaire.</p>
+        {auth.isManager && !effectiveValidated ? <SalesReassignment
+          key={`${draft?.draft_code}:${resolvedBlock.slot_id}`}
+          block={resolvedBlock} blocks={planBlocks} draft={draft}
+          disabled={validationRequestState.phase === 'validating' || Boolean(routePlan?.loading)}
+          onReassigned={onReassigned}
+        /> : <p>{effectiveValidated
+          ? 'Cette tournee est deja validee ; la reaffectation du brouillon est fermee.'
+          : 'Les ajustements manuels sont reserves au responsable.'}</p>}
+      </section>
 
       <div className="sales-detail-grid">
         <SalesTourClientTable rows={clientRows} />

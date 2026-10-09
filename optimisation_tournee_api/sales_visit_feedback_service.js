@@ -116,6 +116,11 @@ function buildPlannedVisitId({
 
 function buildVisitPredictionSnapshot(raw = {}) {
   return {
+    ...(raw.manual_reassignment ? {
+      manual_reassignment: true,
+      prediction_commercial_code: normalizeNullableText(raw.prediction_commercial_code),
+      prediction_context: 'original_plan_before_manual_reassignment'
+    } : {}),
     predicted_ca: raw?.predicted_ca == null ? null : Number(raw.predicted_ca),
     predicted_ca_if_buy: raw?.predicted_ca_if_buy == null ? null : Number(raw.predicted_ca_if_buy),
     recommended_quantity: raw?.recommended_quantity == null ? null : Number(raw.recommended_quantity),

@@ -1,5 +1,7 @@
 # Optimisation Tournee API
 
+Le chatbot local Ollama est documente dans [CHATBOT.md](CHATBOT.md).
+
 Toutes les commandes ci-dessous s'executent depuis ce dossier
 (`optimisation_tournee_api/`, a la racine du repo).
 

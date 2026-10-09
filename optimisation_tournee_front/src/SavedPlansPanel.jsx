@@ -14,7 +14,7 @@ const styles = {
 }
 const dateLabel = value => String(value || '').slice(0, 10)
 
-function SavedPlanSearch({ mode, commerciaux, historical = false }) {
+function SavedPlanSearch({ mode, commerciaux, historical = false, onOpenSalesDraft }) {
   const [filters, setFilters] = useState({ dateMode: 'date', date: '', dateFrom: '', dateTo: '', commercialCode: '' })
   const [state, setState] = useState({ loading: false, error: null, items: [], report: null, searched: false })
   const [pagination, setPagination] = useState({ page: 1, has_more: false, params: null })
@@ -68,6 +68,10 @@ function SavedPlanSearch({ mode, commerciaux, historical = false }) {
     {detailError ? <p role="alert">{detailError}</p> : null}
     {detail ? <>
       <h3>Brouillon du {dateLabel(detail.created_at)} — {rows.length} visites</h3>
+      {detail.source_engine === 'sales_v2' && onOpenSalesDraft ? <button type="button" onClick={() => onOpenSalesDraft(detail)}>Ouvrir pour ajuster et valider</button> : null}
+      {(detail.snapshot?.manual_adjustments || []).map((edit, index) => <p key={index}>
+        {edit.client_code} : {edit.from_commercial} → {edit.to_commercial} le {edit.date} — {edit.reason} ({edit.actor})
+      </p>)}
       <div style={{ overflowX: 'auto' }}><table style={{ width: '100%', borderCollapse: 'collapse' }}>
         <thead><tr>{['Ordre', 'Date', 'Commercial', 'Client', mode === 'vente' ? 'CA prevu (TND)' : 'Collecte prevue (TND)', 'Quantite'].map(label => <th style={styles.cell} key={label}>{label}</th>)}</tr></thead>
         <tbody>{rows.map((row, index) => <tr key={`${row.client}-${index}`}>
@@ -85,7 +89,7 @@ function SavedPlanSearch({ mode, commerciaux, historical = false }) {
   </section>
 }
 
-export default function SavedPlansPanel({ mode, commerciaux = [], children }) {
+export default function SavedPlansPanel({ mode, commerciaux = [], children, onOpenSalesDraft }) {
   const [view, setView] = useState('validated')
   return <div style={{ display: 'grid', gap: 16 }}>
     <div className="nomadis-segmented">
@@ -93,6 +97,6 @@ export default function SavedPlansPanel({ mode, commerciaux = [], children }) {
       <button type="button" className={view === 'drafts' ? 'active' : ''} onClick={() => setView('drafts')}>Brouillons</button>
       {mode === 'vente' ? <button type="button" className={view === 'history' ? 'active' : ''} onClick={() => setView('history')}>Ventes reelles</button> : null}
     </div>
-    {view === 'validated' ? children : <SavedPlanSearch key={view} mode={mode} commerciaux={commerciaux} historical={view === 'history'} />}
+    {view === 'validated' ? children : <SavedPlanSearch key={view} mode={mode} commerciaux={commerciaux} historical={view === 'history'} onOpenSalesDraft={onOpenSalesDraft} />}
   </div>
 }

@@ -254,6 +254,10 @@ app.post('/api/auth/login', async (req, res) => {
 // /health*, ci-dessus, et /api/auth/login restent ouverts.
 app.use('/api', verifyJwt)
 
+require('./nomadis_chat_routes').registerNomadisChatRoutes(app, {
+  axios, aiBaseUrl: AI_BASE_URL, query: (...args) => queryAsync(...args)
+})
+
 const apiDir = __dirname
 const SALES_V2_AUTO_LEARNING_ENABLED = parseBooleanEnv(
   process.env.SALES_V2_LEARNING_AUTO_ENABLED,
@@ -9677,7 +9681,35 @@ app.post('/api/ia/prediction-feedback/reconcile', async (req, res) => {
   }
 })
 
-const planDraftService = createPlanDraftService(queryAsync)
+const planDraftService = createPlanDraftService(queryAsync, { withTransaction })
+const { createSalesDraftEditingService } = require('./sales_draft_editing_service')
+const salesDraftEditingService = createSalesDraftEditingService({
+  query: queryAsync, withTransaction, draftService: planDraftService,
+  fetchCommercialOptions: () => fetchCommercialOptions({ fresh: true }),
+  loadConstraints: (params, connection) => loadCoverageConstraints(params, {
+    queryAsync: (sql, values) => queryAsync(sql, values, connection), database: DB_CONFIG.database
+  }),
+  buildLoadingPrediction: nextBestVisitService.__testables.buildLoadingPredictionForBlock,
+  ensureValidationTables: async () => {
+    await ensureCoverageSupportTables()
+    await ensureValidatedTourneeIdentityColumns()
+  },
+  validateBlock: (body, connection) => validateNextBestVisitBlockPlan(body, {
+    queryAsync: (sql, params, tx) => queryAsync(sql, params, tx || connection),
+    withTransaction: operation => operation(connection),
+    ensureCoverageSupportTables: async () => {},
+    ensureValidatedTourneeIdentityColumns: async () => {},
+    fetchCommercialOptions: () => fetchCommercialOptions({ fresh: true })
+  })
+})
+
+app.post('/api/tournees/drafts/:draftCode/reassign', requireManager, async (req, res) => {
+  try {
+    return res.json(await salesDraftEditingService.reassign(req.params.draftCode, req.body || {}, req.user.code))
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ status: 'error', message: error.message })
+  }
+})
 
 app.get('/api/tournees/history/sales', async (req, res) => {
   try {
@@ -10860,7 +10892,11 @@ app.get('/api/tournees/next-best-visits/visit-feedback', async (req, res) => {
 })
 
 app.post('/api/tournees/next-best-visits/validate', requireManager, async (req, res) => {
-  return handleNextBestVisitValidationRoute(req, res)
+  try {
+    return res.json(await salesDraftEditingService.validate(req.body?.draft_code, req.body || {}))
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({ status: 'error', message: error.message })
+  }
 })
 
 app.put('/api/tournees/next-best-visits/visit-feedback/:plannedVisitId', async (req, res) => {

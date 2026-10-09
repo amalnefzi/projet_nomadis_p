@@ -78,9 +78,29 @@ function buildCommercialSlots({
   return slots
 }
 
-function buildScoreComparator(left = {}, right = {}) {
+function resolveExpectedSalesValue(opportunity = {}) {
+  const raw = opportunity.predicted_ca ?? opportunity.expected_order_value
+  if (raw == null || raw === '' || typeof raw === 'boolean') return null
+  const value = Number(raw)
+  return Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function buildScoreComparator(left = {}, right = {}, objectiveMode = 'balanced') {
   const tierDelta = resolveOpportunityTierPriority(left) - resolveOpportunityTierPriority(right)
   if (tierDelta !== 0) return tierDelta
+  // For sales maximization, economic value leads within the same urgency tier.
+  // The mixed score (including proximity) only breaks equal-value ties. Missing
+  // forecasts stay unknown; they must not outrank an available economic estimate.
+  // Availability, capacity and repeat-visit guards are still applied on assignment.
+  if (objectiveMode === 'maximize_sales') {
+    const leftValue = resolveExpectedSalesValue(left)
+    const rightValue = resolveExpectedSalesValue(right)
+    if (leftValue !== null && rightValue === null) return -1
+    if (leftValue === null && rightValue !== null) return 1
+    if (leftValue !== null && rightValue !== null && leftValue !== rightValue) {
+      return rightValue - leftValue
+    }
+  }
   const scoreDelta = Number(right.visit_opportunity_score || 0) - Number(left.visit_opportunity_score || 0)
   if (scoreDelta !== 0) return scoreDelta
   const caDelta = Number(right.predicted_ca || 0) - Number(left.predicted_ca || 0)
@@ -538,13 +558,15 @@ function assignVisitOpportunities({
   options = {}
 }) {
   const {
+    objectiveMode = 'balanced',
     respectAvailability = 'flexible',
     minimumConfidence = 0,
     minimumVisitsPreference = 0,
     // "proba faible" = sous la moyenne du modele (reference) au lieu de < 25%.
     predictionReference = null
   } = options
-  const sortedOpportunities = [...(Array.isArray(opportunities) ? opportunities : [])].sort(buildScoreComparator)
+  const compareOpportunities = (left, right) => buildScoreComparator(left, right, objectiveMode)
+  const sortedOpportunities = [...(Array.isArray(opportunities) ? opportunities : [])].sort(compareOpportunities)
   const slotsById = new Map((Array.isArray(slots) ? slots : []).map(slot => [slot.slot_id, slot]))
   const slotIdsByDate = new Map()
   const selectedStateByClientId = new Map()
@@ -705,6 +727,9 @@ function assignVisitOpportunities({
       date_shift_days: selectedSlotMetrics.shiftDays,
       minimum_preferred_bonus_applied: selectedSlotMetrics.minimumPreferredBonus > 0,
       assignment_effective_score: selectedSlotMetrics.effectiveScore,
+      assignment_selection_policy: objectiveMode === 'maximize_sales'
+        ? 'expected_sales_within_urgency_tier'
+        : 'score_within_urgency_tier',
       shifted_within_recommended_window: selectedSlot.date !== String(opportunity.preferred_date || opportunity.candidate_date || ''),
       commercial_code: selectedSlot.commercial_code,
       commercial_label: selectedSlot.commercial_label,
@@ -752,7 +777,7 @@ function assignVisitOpportunities({
 
   const blocks = (Array.isArray(slots) ? slots : [])
     .map(slot => {
-      const visits = [...slot.visits].sort(buildScoreComparator)
+      const visits = [...slot.visits].sort(compareOpportunities)
       return {
         slot_id: slot.slot_id,
         date: slot.date,

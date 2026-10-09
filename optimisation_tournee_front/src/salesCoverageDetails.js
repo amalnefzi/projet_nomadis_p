@@ -474,6 +474,8 @@ export function extractSalesPlanView(responseData = {}) {
     .map(normalizeBlock)
 
   return {
+    draft: responseData?.draft || null,
+    manualAdjustments: Array.isArray(responseData?.manual_adjustments) ? responseData.manual_adjustments : [],
     status: String(responseData?.status || 'error'),
     message: String(responseData?.message || responseData?.user_message || '').trim(),
     depotOrigin: normalizeDepotOrigin(responseData?.depot),

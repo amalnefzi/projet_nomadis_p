@@ -169,6 +169,17 @@ export default function SalesCoveragePlanner() {
   const componentMountedRef = useRef(true)
   const generationRequestSequenceRef = useRef(0)
   const [planView, setPlanView] = useState(null)
+  const handleReassigned = useCallback((payload, parentCode) => {
+    setPlanView(current => current?.draft?.draft_code === parentCode ? extractSalesPlanView(payload) : current)
+  }, [])
+  const handleOpenDraft = useCallback(draft => {
+    generationRequestSequenceRef.current += 1
+    setFilters(current => ({ ...current, ...draft.request }))
+    setPlanView(extractSalesPlanView({ ...draft.snapshot, draft: { draft_code: draft.draft_code } }))
+    setSelectedBlockId(null)
+    setGenerationState({ loading: false, error: null })
+    setViewMode('generate')
+  }, [])
   const [selectedBlockId, setSelectedBlockId] = useState(null)
   const [viewMode, setViewMode] = useState('generate')
   const readinessStartDate = String(filters.start_date || todayIsoDate()).slice(0, 10)
@@ -576,7 +587,7 @@ export default function SalesCoveragePlanner() {
       </div>
 
       {viewMode === 'validated' ? (
-        <SavedPlansPanel mode="vente" commerciaux={optionsState.commerciaux}><SalesValidatedToursPanel commerciaux={optionsState.commerciaux} produits={optionsState.produits} /></SavedPlansPanel>
+        <SavedPlansPanel mode="vente" commerciaux={optionsState.commerciaux} onOpenSalesDraft={handleOpenDraft}><SalesValidatedToursPanel commerciaux={optionsState.commerciaux} produits={optionsState.produits} /></SavedPlansPanel>
       ) : (
         <>
       <section className="sales-coverage-card">
@@ -785,6 +796,12 @@ export default function SalesCoveragePlanner() {
         <section className="sales-coverage-card">
           <h3>Resultat Smart Portfolio</h3>
           <p>{planView.message || 'Selectionne un block pour afficher son detail.'}</p>
+          {planView.manualAdjustments?.length ? <div className="sales-status-banner sales-status-banner-info">
+            <strong>Historique des reaffectations — previsions conservees du calcul initial</strong>
+            {planView.manualAdjustments.map((edit, index) => <p key={index}>
+              {edit.client_code} : {edit.from_commercial} → {edit.to_commercial}, {edit.date} — {edit.reason} ({edit.actor})
+            </p>)}
+          </div> : null}
           {planView.clientScope && Object.keys(planView.clientScope).length ? (
             <p className="sales-coverage-scope-note">{describeSalesClientScope(planView.clientScope)}</p>
           ) : null}
@@ -963,6 +980,9 @@ export default function SalesCoveragePlanner() {
                 clientRows={selectedClientRows}
                 loadingPredictionItems={selectedLoadingPrediction}
                 routePlan={selectedBlockRoutePlan}
+                draft={planView.draft}
+                planBlocks={planView.blocks}
+                onReassigned={handleReassigned}
               />
             </div>
           ) : (

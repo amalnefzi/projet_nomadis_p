@@ -1,0 +1,28 @@
+.nomadis-chat { position: fixed; right: 22px; bottom: 20px; z-index: 900; font-family: "Segoe UI", sans-serif; color: #172b4d; }
+.nomadis-chat button, .nomadis-chat select, .nomadis-chat textarea { font: inherit; }
+.nomadis-chat button { cursor: pointer; border-radius: 9px; border: 1px solid #d6e1ed; padding: 8px 12px; background: #fff; color: #172b4d; }
+.nomadis-chat button:disabled { cursor: default; opacity: .55; }
+.nomadis-chat button:focus-visible, .nomadis-chat textarea:focus-visible, .nomadis-chat select:focus-visible { outline: 3px solid #6cb5ff; outline-offset: 2px; }
+.nomadis-chat .nomadis-chat-toggle { float: right; background: #155eef; color: white; border: none; padding: 13px 18px; box-shadow: 0 5px 18px #16365d33; font-weight: 600; }
+.nomadis-chat-panel { width: min(430px, calc(100vw - 32px)); height: min(660px, calc(100dvh - 100px)); margin-bottom: 12px; display: flex; flex-direction: column; border-radius: 18px; overflow: hidden; background: #fff; border: 1px solid #d6e1ed; box-shadow: 0 14px 55px #16365d30; }
+.nomadis-chat-header { display: flex; align-items: center; justify-content: space-between; padding: 16px; background: #113b73; color: white; }
+.nomadis-chat-header strong, .nomadis-chat-header small { display: block; }
+.nomadis-chat-header small { margin-top: 4px; opacity: .8; }
+.nomadis-chat-header button { font-size: 23px; padding: 0 10px; }
+.nomadis-chat-toolbar { display: flex; flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; padding: 10px 14px; border-bottom: 1px solid #e2e8f0; font-size: 12px; }
+.nomadis-chat-toolbar select { padding: 5px; border: 1px solid #d6e1ed; border-radius: 6px; background: white; }
+.nomadis-chat-messages { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 14px; min-height: 0; background: #f6f8fc; font-size: 14px; }
+.nomadis-chat-intro { color: #50627c; line-height: 1.5; }
+.nomadis-chat-intro button { display: block; margin-bottom: 8px; text-align: left; }
+.nomadis-chat-message { padding: 12px; margin-bottom: 12px; border: 1px solid #e0e7f0; border-radius: 12px; background: white; }
+.nomadis-chat-message.user { margin-left: 30px; background: #e9f0ff; border-color: #ccddff; }
+.nomadis-chat-message p { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; line-height: 1.55; }
+.nomadis-chat-message small { display: block; font-size: 11px; color: #53647c; }
+.nomadis-chat-notice, .nomadis-chat-error { margin: 0; padding: 9px 14px; font-size: 12px; background: #fff5e3; color: #7b4800; }
+.nomadis-chat-error { background: #fff0f0; color: #a32828; }
+.nomadis-chat-form { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #e2e8f0; }
+.nomadis-chat-form textarea { min-width: 0; flex: 1; resize: none; border: 1px solid #cbd5e1; border-radius: 9px; padding: 10px; }
+.nomadis-chat-form button { background: #155eef; color: #fff; border: none; }
+.nomadis-chat-form .nomadis-chat-stop { background: #b42318; }
+.nomadis-chat-message .nomadis-chat-edit { padding: 3px 7px; margin-top: 5px; font-size: 11px; }
+@media (max-width: 600px) { .nomadis-chat { right: 16px; bottom: 12px; } }
