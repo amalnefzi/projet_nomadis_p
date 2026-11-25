@@ -1,0 +1,33 @@
+/* Dark mode: the whole page is colour-inverted (hue kept) and mapped onto an
+   indigo tone curve (see the SVG filters in index.html), then everything that
+   must keep its real colours (images, brand gradients, the navy sidebar, the
+   login backdrop) is inverted back. Because it works on the rendered result it
+   covers every screen, including inline styles. */
+:root { --dm-fwd: invert(1) hue-rotate(180deg) url(#nm-dark-fwd); --dm-back: url(#nm-dark-back) hue-rotate(180deg) invert(1); }
+
+html[data-theme="dark"] { filter: var(--dm-fwd); background: #eef0f5; }
+
+/* Keep real colours */
+html[data-theme="dark"] :is(
+  img, video, canvas, picture,
+  .nomadis-chat-toggle, .nomadis-chat-header, .nomadis-chat-form button:not(.nomadis-chat-stop),
+  .shell-topbar::after, .nomadis-stat-accent, .ai-load-badge, .ai-load-bar span, .sales-coverage-submit,
+  .pd-vertical-bar, .pd-donut-wrap :is(circle, path),
+  .ins-chart-frame svg :is(path, polyline, circle), .ins-barlist-track > span, .ins-legend i, .ins-tooltip-row i, .ins-chip i,
+  .kpi-card-icon, .kpi-insights li > span, .kpi-period-bars b, .ins-spark, .ins-donut-ring svg circle:not(.ins-donut-track), .ins-donut-legend i, .ins-arc-value,
+  .ins-progress-track > span, .ins-agent-bar > span, .ins-bell-icon, .ins-bell-count, .pd-gauge svg :is(circle, path), .pd-rate-bars > * > *, [style*="clediss-gradient"], .leaflet-marker-pane, .leaflet-popup, .leaflet-control
+) { filter: var(--dm-back); }
+html[data-theme="dark"] .shell-topbar::after { filter: var(--dm-back); }
+
+
+/* Theme toggle */
+.theme-toggle { display: inline-flex; align-items: center; gap: 10px; cursor: pointer; font: 12px "Segoe UI", sans-serif; }
+.theme-toggle svg { width: 18px; height: 18px; flex: 0 0 18px; }
+.shell-sidebar .theme-toggle { width: 100%; padding: 10px 0; background: none; border: 0; border-radius: 0; color: #b8b1c9; text-align: left; }
+.shell-sidebar .theme-toggle:hover { color: #f9c46b; }
+.shell-collapsed .theme-toggle { justify-content: center; }
+.shell-collapsed .theme-toggle span { display: none; }
+.theme-toggle-floating { position: fixed; top: 16px; right: 16px; z-index: 5; padding: 9px 14px; border-radius: 999px; border: 1px solid #ffffff38; background: #ffffff1f; color: #fff; backdrop-filter: blur(6px); }
+.theme-toggle-floating:hover { background: #ffffff33; }
+.theme-toggle:focus-visible { outline: 2px solid #a78bfa; outline-offset: 2px; }
+@media (max-width: 860px) { .shell-collapsed .theme-toggle { justify-content: flex-start; } .shell-collapsed .theme-toggle span { display: inline; } }

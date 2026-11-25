@@ -9,3 +9,8 @@ docs
 dataset_features_clients_jour.csv
 dist_utic*.sql
 .cache
+model_archives
+candidate_models
+prof
+repair_backups
+master_dataset_v3.csv

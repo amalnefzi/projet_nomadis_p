@@ -239,6 +239,19 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
         mismatched = dict(state, active_source_data_watermark="sha1:def")
         self.assertFalse(feature_store_is_current(mismatched, source_summary))
 
+    def test_feature_store_stays_current_until_serving_horizon_gets_close(self):
+        state = {
+            "active_feature_schema_version": FEATURE_SCHEMA_VERSION,
+            "active_feature_state_version": "sha1:state",
+            "active_source_data_watermark": "sha1:abc",
+            "active_source_summary": {"serving_horizon_end_date": "2027-03-05"},
+        }
+        next_day = {"watermark": "sha1:abc", "source_upper_bound_date": "2026-11-10"}
+        self.assertTrue(feature_store_is_current(state, next_day))
+
+        horizon_too_close = {"watermark": "sha1:abc", "source_upper_bound_date": "2027-01-20"}
+        self.assertFalse(feature_store_is_current(state, horizon_too_close))
+
     def test_effective_cutoff_uses_prediction_date_minus_one_day_and_source_max(self):
         state = {"active_source_max_date": "2026-08-11"}
         cutoff = compute_effective_history_cutoff("2026-08-12", state)
@@ -420,6 +433,15 @@ class NomadisFeatureStoreServingTest(unittest.TestCase):
         self.assertEqual(summary["txn_day_count"], 541)
         self.assertAlmostEqual(summary["total_net_amount"], 2258440.853, places=3)
         self.assertEqual(summary["max_doc_code"], "FAC24700106")
+
+        # Sans nouvelle vente, l'empreinte ne change pas d'un jour a l'autre.
+        next_day = build_feature_store_source_summary(
+            FakeEngine(),
+            reference_now="2026-08-13",
+            target_date="2026-08-13",
+        )
+        self.assertNotEqual(next_day["source_upper_bound_date"], summary["source_upper_bound_date"])
+        self.assertEqual(next_day["watermark"], summary["watermark"])
 
     def test_schedule_feature_store_refresh_skips_when_source_is_current(self):
         source_summary = {"watermark": "sha1:abc"}

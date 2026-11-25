@@ -1,0 +1,204 @@
+/* NOMADIS SaaS theme : surfaces blanches, fond gris tres clair, accent indigo.
+   Remplace l'ancienne couche "glass". Tous les jetons (couleurs, rayons, ombres) sont ici ;
+   darkMode.css inverse le resultat rendu, le mode sombre suit donc sans regle supplementaire. */
+:root {
+  --font-ui: "Inter", "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+
+  --c-bg: #f6f7f9;
+  --c-surface: #ffffff;
+  --c-surface-2: #f9fafb;
+  --c-hover: #f3f4f6;
+  --c-border: #e8eaef;
+  --c-border-strong: #d6dae3;
+  --c-text: #14161f;
+  --c-text-2: #475467;
+  --c-muted: #667085;
+  --c-faint: #98a2b3;
+
+  --c-primary: #5254e8;
+  --c-primary-hover: #4143d6;
+  --c-primary-soft: #eef0ff;
+  --c-primary-ring: rgba(82, 84, 232, .22);
+  --grad-primary: linear-gradient(180deg, #6163ee 0%, #4f51e3 100%);
+
+  --c-success: #12b76a; --c-success-bg: #e8f8f0; --c-success-text: #067647;
+  --c-danger: #f04438; --c-danger-bg: #fdecea; --c-danger-text: #b42318;
+  --c-warning: #f79009; --c-warning-bg: #fef3e2; --c-warning-text: #b54708;
+
+  --r-sm: 8px; --r-md: 10px; --r-lg: 14px; --r-xl: 18px;
+  --sh-xs: 0 1px 2px rgba(16, 24, 40, .04);
+  --sh-sm: 0 1px 3px rgba(16, 24, 40, .06), 0 1px 2px rgba(16, 24, 40, .04);
+  --sh-md: 0 6px 16px rgba(16, 24, 40, .07), 0 2px 4px rgba(16, 24, 40, .04);
+  --sh-lg: 0 20px 44px rgba(16, 24, 40, .14), 0 4px 10px rgba(16, 24, 40, .06);
+  --ring: 0 0 0 3px var(--c-primary-ring);
+}
+
+/* ---------- Base ---------- */
+html, body { background: var(--c-bg); }
+.nomadis-app-shell, .nomadis-chat, .nomadis-app-shell :is(button, input, select, textarea) { font-family: var(--font-ui); }
+.nomadis-app-shell {
+  --clediss-purple: var(--c-primary);
+  --clediss-gradient-flat: var(--grad-primary);
+  --clediss-gradient: var(--grad-primary);
+  background: var(--c-bg); color: var(--c-text-2);
+  -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility;
+}
+.nomadis-app-shell::before, .nomadis-app-shell::after { content: none; display: none; }
+.nomadis-app-shell :is(td, th, .nomadis-stat-value, .pd-kpi > strong) { font-variant-numeric: tabular-nums; }
+
+/* ---------- Sidebar ---------- */
+.nomadis-app-shell .shell-sidebar { background: var(--c-surface); border-right: 1px solid var(--c-border); box-shadow: none; color: var(--c-text-2); backdrop-filter: none; }
+.shell-brand strong { color: var(--c-text); font-weight: 700; letter-spacing: -.01em; }
+.shell-brand div > span { color: var(--c-muted); letter-spacing: .02em; font-size: 11.5px; }
+.shell-brand img { box-shadow: none; border-radius: 10px; }
+.shell-group-label { color: var(--c-faint); letter-spacing: .08em; font-weight: 600; }
+.nomadis-app-shell .shell-nav-item { color: var(--c-text-2); border: 0; font-weight: 500; transform: none; }
+.nomadis-app-shell .shell-nav-item svg { color: var(--c-muted); }
+.nomadis-app-shell .shell-nav-item:hover { background: var(--c-hover); color: var(--c-text); transform: none; }
+.nomadis-app-shell .shell-nav-item.is-active { background: #f1f2f5; color: var(--c-text); box-shadow: none; border: 0; font-weight: 600; }
+.nomadis-app-shell .shell-nav-item.is-active svg { color: var(--c-primary); }
+.nomadis-app-shell .shell-nav-item.is-active::before { display: none; }
+.nomadis-app-shell .shell-nav-item > i { display: none; }
+.nomadis-app-shell .shell-user { border-top: 1px solid var(--c-border); }
+.nomadis-app-shell .shell-user strong { color: var(--c-text); }
+.nomadis-app-shell .shell-user div > span { color: var(--c-muted); }
+.nomadis-app-shell .shell-avatar { background: var(--c-primary-soft); color: var(--c-primary); box-shadow: none; }
+.nomadis-app-shell .shell-sidebar :is(.shell-logout, .shell-collapse, .theme-toggle) { color: var(--c-muted); }
+.nomadis-app-shell .shell-collapse { border-top: 1px solid var(--c-border); }
+.nomadis-app-shell .shell-sidebar .shell-logout:hover, .nomadis-app-shell .shell-sidebar .theme-toggle:hover { color: var(--c-text); }
+.nomadis-app-shell .shell-sidebar button:focus-visible { outline: none; box-shadow: var(--ring); }
+
+/* ---------- Top bar ---------- */
+.nomadis-app-shell .shell-topbar { background: var(--c-bg); backdrop-filter: none; border-bottom: 1px solid var(--c-border); box-shadow: none; color: var(--c-text); }
+.shell-topbar::after { display: none; }
+.shell-topbar h1 { color: var(--c-text); font-weight: 650; letter-spacing: -.02em; }
+.shell-topbar p { color: var(--c-muted); }
+.shell-breadcrumb { color: var(--c-faint); letter-spacing: .06em; font-weight: 600; }
+.nomadis-app-shell .shell-role { background: var(--c-surface); border: 1px solid var(--c-border); box-shadow: var(--sh-xs); color: var(--c-text); }
+.shell-role svg { color: var(--c-primary); }
+.shell-role small { color: var(--c-muted); }
+
+/* ---------- Surfaces : cartes blanches, bordure fine, ombre douce ---------- */
+.nomadis-app-shell .shell-content :is(.sales-coverage-card, .coverage-tour-detail, .sales-tour-detail, .nomadis-stat-card, .pd-panel, .pd-kpi, .ai-load-card,
+  .sales-basket-card, .sales-feedback-card, .sales-validation-panel, .sales-loading-panel, .sales-route-panel, .coverage-route-panel,
+  .sales-guidance-card, .coverage-guidance-card, .sales-coverage-quality-card, .sales-coverage-readiness, .sales-status-banner),
+.nomadis-app-shell .shell-content [style*="background-color: white"][style*="border-radius"],
+.nomadis-app-shell .shell-content [style*="background: white"][style*="border-radius"],
+.nomadis-app-shell .shell-content [style*="background: rgb(255, 255, 255)"][style*="border-radius"] {
+  background: var(--c-surface) !important;
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+  border: 1px solid var(--c-border) !important;
+  box-shadow: var(--sh-xs) !important;
+  border-radius: var(--r-lg);
+  transform: none !important;
+}
+.nomadis-app-shell .shell-content :is(.nomadis-stat-card, .pd-kpi, .pd-panel, .ai-load-card, .sales-basket-card, .sales-coverage-card, .coverage-tour-detail, .sales-tour-detail):hover,
+.nomadis-app-shell .shell-content [style*="background-color: white"][style*="border-radius"]:hover { box-shadow: var(--sh-sm) !important; transform: none !important; }
+.shell-content .pd-kpi::before { display: none; }
+.pd-kpi, .pd-panel { border-radius: var(--r-lg); }
+
+/* zones internes (tableaux, listes defilantes) */
+.shell-content :is(.sales-scroll-box, .coverage-scroll-box, .coverage-client-table-shell, .sales-coverage-table-shell, .sales-monitoring-scroll, .sales-coverage-block, .sales-summary-section) {
+  background: var(--c-surface); border-radius: var(--r-md);
+}
+
+/* ---------- Indicateurs (KPI) ---------- */
+.nomadis-stat-accent { display: none; }
+.nomadis-stat-label, .pd-kpi-label { text-transform: none !important; letter-spacing: 0 !important; font-size: 11.5px !important; font-weight: 500 !important; color: var(--c-muted) !important; }
+.nomadis-stat-value { font-size: 20px; font-weight: 650; letter-spacing: -.02em; color: var(--c-text); }
+.pd-kpi > strong { background: none; -webkit-text-fill-color: currentColor; color: var(--c-text); font-weight: 650; }
+.pd-kpi h2 { color: var(--c-muted); }
+.pd-kpi-note { border-top-color: var(--c-border); color: var(--c-muted); }
+
+/* ---------- Tableaux ---------- */
+.shell-content table { background: var(--c-surface); }
+.shell-content thead th { background: var(--c-surface-2) !important; backdrop-filter: none; color: var(--c-muted); font-weight: 600; text-transform: none; letter-spacing: 0; font-size: 11.5px; border-bottom: 1px solid var(--c-border) !important; }
+.shell-content :is(td, th) { border-color: var(--c-border) !important; }
+.shell-content td { color: var(--c-text-2); border-bottom: 1px solid #f0f2f5 !important; }
+.shell-content tbody tr { border-color: var(--c-border); }
+@media (hover: hover) { .shell-content tbody tr:hover { background-color: var(--c-surface-2); } }
+
+/* ---------- Formulaires ---------- */
+.nomadis-app-shell .shell-content :is(input, select, textarea, .sales-commercial-trigger, .nomadis-filter-input) {
+  background: var(--c-surface) !important; border: 1px solid var(--c-border-strong) !important; border-radius: var(--r-md);
+  color: var(--c-text); box-shadow: var(--sh-xs);
+}
+.nomadis-app-shell .shell-content :is(input, select, textarea):not(:disabled):not(:focus):hover { border-color: #b8bfcc !important; }
+.nomadis-app-shell .shell-content :is(input, select, textarea):focus { border-color: var(--c-primary) !important; box-shadow: var(--ring); }
+.nomadis-app-shell .shell-content :is(input, select, textarea)::placeholder { color: var(--c-faint); }
+.nomadis-app-shell .shell-content :is(input, select, textarea):disabled { background: var(--c-surface-2) !important; color: var(--c-faint); }
+.shell-content label { color: var(--c-text-2); }
+.nomadis-app-shell input[type="checkbox"], .nomadis-app-shell input[type="radio"] { accent-color: var(--c-primary); }
+
+/* ---------- Boutons ---------- */
+.nomadis-app-shell .shell-content button:not(.ins-page button):not(:disabled):not([style*="gradient"]):not(.sales-coverage-submit):not(.pd-primary):not(.pd-retrain):not(.dq-btn):not(.nomadis-segmented button):not([aria-pressed]):not(.pd-info) {
+  background-color: var(--c-surface); border: 1px solid var(--c-border-strong); color: var(--c-text); box-shadow: var(--sh-xs);
+}
+@media (hover: hover) {
+  .nomadis-app-shell .shell-content button:not(.ins-page button):not(:disabled):not([style*="gradient"]):not(.sales-coverage-submit):not(.pd-primary):not(.pd-retrain):not(.dq-btn):not(.nomadis-segmented button):not([aria-pressed]):not(.pd-info):hover { background-color: var(--c-surface-2); border-color: #b8bfcc; transform: none; box-shadow: var(--sh-xs); }
+}
+.shell-content :is(.sales-coverage-submit, .pd-primary, [style*="clediss-gradient"]):not(:disabled) { background: var(--grad-primary) !important; color: #fff !important; border: 1px solid rgba(0,0,0,.04); box-shadow: var(--sh-sm), inset 0 1px 0 rgba(255,255,255,.18) !important; }
+@media (hover: hover) {
+  .shell-content :is(.sales-coverage-submit, .pd-primary, [style*="clediss-gradient"]):not(:disabled):hover { background: linear-gradient(180deg, #5557ea, #4244d8) !important; box-shadow: var(--sh-md), inset 0 1px 0 rgba(255,255,255,.2) !important; transform: none; filter: none; }
+}
+.shell-content button:focus-visible, .shell-content :is(input, select, textarea):focus-visible { box-shadow: var(--ring); }
+.shell-content button:not(.ins-page button):not(.nomadis-segmented button):not(:disabled):active { transform: scale(.985); }
+
+/* ---------- Onglets segmentes ---------- */
+.nomadis-app-shell .shell-content .nomadis-segmented { background: #eef0f4 !important; backdrop-filter: none; border: 0 !important; box-shadow: none; border-radius: 12px; }
+.nomadis-app-shell .shell-content .nomadis-segmented button { border-radius: 9px; color: var(--c-muted); background: transparent; border: 0 !important; box-shadow: none; }
+.nomadis-app-shell .shell-content .nomadis-segmented button.active { background: var(--c-surface); color: var(--c-text); box-shadow: var(--sh-sm); }
+@media (hover: hover) { .shell-content .nomadis-segmented button:not(.active):hover { background: rgba(255,255,255,.6); color: var(--c-text); } }
+.pd-view-tabs { background: #eef0f4; border: 0; border-radius: 12px; backdrop-filter: none; box-shadow: none; }
+.pd-view-tabs button[aria-selected="true"], .pd-view-tabs button.active { background: var(--c-surface); color: var(--c-text); box-shadow: var(--sh-sm); }
+
+/* selection : anneau indigo discret */
+.shell-content :is(.sales-scroll-box, .coverage-scroll-box) > button[class*="active"], .shell-content [aria-selected="true"], .shell-content [aria-current="true"] {
+  box-shadow: 0 0 0 1.5px var(--c-primary) !important;
+}
+
+/* ---------- Menus deroulants et dialogues ---------- */
+.sales-commercial-menu, .pd-dialog, [role="dialog"], [role="listbox"], [role="menu"] {
+  background: var(--c-surface) !important; backdrop-filter: none; -webkit-backdrop-filter: none;
+  border: 1px solid var(--c-border) !important; border-radius: var(--r-lg); box-shadow: var(--sh-lg) !important;
+}
+
+/* ---------- Assistant ---------- */
+.nomadis-app-shell .nomadis-chat-panel, .nomadis-chat-panel { background: var(--c-surface); backdrop-filter: none; -webkit-backdrop-filter: none; border: 1px solid var(--c-border); box-shadow: var(--sh-lg); border-radius: var(--r-xl); }
+.nomadis-chat-messages { background: var(--c-surface-2); }
+.nomadis-chat-toolbar, .nomadis-chat-form { background: var(--c-surface); border-color: var(--c-border); }
+.nomadis-chat-message { background: var(--c-surface); border-color: var(--c-border); }
+.nomadis-chat-message.user { background: var(--c-primary-soft); border-color: #dfe2ff; color: var(--c-text); }
+.nomadis-chat-form textarea, .nomadis-chat-toolbar select, .nomadis-chat-intro button { background: var(--c-surface); border-color: var(--c-border-strong); }
+.nomadis-chat .nomadis-chat-toggle { background: #5254e8 !important; box-shadow: var(--sh-md); border-radius: 16px; }
+.nomadis-chat .nomadis-chat-header { background: var(--c-surface); color: var(--c-text); border-bottom: 1px solid var(--c-border); }
+
+/* ---------- Graphiques ---------- */
+.pd-bar-0 { fill: var(--c-primary); filter: none; }
+.pd-bar-1 { fill: #c7cbf8; filter: none; }
+.pd-gridline { stroke: #edeff3; }
+.pd-axis-label, .pd-bar-name { fill: var(--c-muted); }
+.pd-pill { background: #f1f2f5; color: var(--c-muted); }
+.pd-rate-track { background: #eef0f4; }
+.pd-status-model { background: var(--c-primary-soft); color: var(--c-primary); }
+.pd-status-constant { background: var(--c-warning-bg); color: var(--c-warning-text); }
+.pd-status-baseline { background: #f1f2f5; color: var(--c-text-2); }
+
+/* ---------- Ecran de connexion ---------- */
+.theme-toggle-floating { color: var(--c-text-2); background: var(--c-surface); border: 1px solid var(--c-border); backdrop-filter: none; }
+.theme-toggle-floating:hover { background: var(--c-surface-2); }
+
+/* ---------- Rythme et mouvement ---------- */
+
+.pd-kpis, .pd-chart-grid { gap: 16px; }
+.shell-content > * { animation: none; }
+@media (max-width: 645px) { .nomadis-app-shell .shell-sidebar { background: var(--c-surface); } }
+
+/* ---------- Panneaux auparavant sombres : meme langage clair que le reste ---------- */
+.nomadis-app-shell .sales-loading-panel { background: var(--c-surface) !important; color: var(--c-text); }
+.sales-panel-title { color: var(--c-text); }
+.sales-panel-subtitle, .sales-loading-meta, .sales-basket-card-header span { color: var(--c-muted); }
+.sales-loading-row { background: var(--c-surface-2); border: 1px solid var(--c-border); color: var(--c-text); }
+.sales-loading-row strong { color: var(--c-success-text); }
+.sales-basket-card { background: var(--c-surface) !important; color: var(--c-text); }
+.sales-feedback-card { background: var(--c-surface-2); border-color: var(--c-border); }

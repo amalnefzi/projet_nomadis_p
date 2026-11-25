@@ -52,8 +52,10 @@ const {
   buildRecoveryPlanRowsFromProfiles,
   classifyRecoveryProfilesForPeriod,
   RECOVERY_SCORE_WEIGHTS,
-  loadRecoveryProfiles
+  loadRecoveryProfiles,
+  summarizeRecoveryHistoryCoverage
 } = require('./coverage_recovery_profiles')
+const { computeVisitUrgency, projectPortfolioRowToDate } = require('./client_portfolio_routes')
 const {
   ALL_RECOVERY_OUTCOMES,
   OUTCOME_NOT_RECORDED,
@@ -253,6 +255,45 @@ app.post('/api/auth/login', async (req, res) => {
 // Toute route /api/* declaree APRES ce middleware exige un JWT valide (req.user rempli).
 // /health*, ci-dessus, et /api/auth/login restent ouverts.
 app.use('/api', verifyJwt)
+
+// Identite affichee dans l'interface (nom et photo de la fiche users de l'ERP).
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const rows = await queryAsync(
+      'SELECT code, nom, prenom, photo FROM users WHERE TRIM(code) = ? AND deleted_at IS NULL LIMIT 1',
+      [String(req.user?.code || '').trim()]
+    )
+    const row = rows?.[0]
+    const name = row ? [row.prenom, row.nom].map(part => String(part || '').trim()).filter(Boolean).join(' ') : ''
+    const photo = String(row?.photo || '').trim()
+    res.json({
+      status: 'ok',
+      code: req.user?.code || null,
+      role: req.user?.role || null,
+      name: name || null,
+      photo: /^(https?:|data:image\/)/i.test(photo) ? photo : null
+    })
+  } catch (error) {
+    res.status(500).json({ status: 'error', message: error.message })
+  }
+})
+
+require('./model_performance_routes').registerModelPerformanceRoutes(app)
+
+require('./insights_routes').registerInsightsRoutes(app, {
+  query: (sql, params = []) => queryAsync(sql, params)
+})
+
+const stockInsights = require('./stock_insights_routes').registerStockInsightsRoutes(app, {
+  query: (sql, params = []) => queryAsync(sql, params)
+})
+require('./data_quality_routes').registerDataQualityRoutes(app, {
+  query: (sql, params = []) => queryAsync(sql, params)
+})
+
+const clientPortfolioService = require('./client_portfolio_routes').registerClientPortfolioRoutes(app, {
+  query: (sql, params = []) => queryAsync(sql, params)
+})
 
 require('./nomadis_chat_routes').registerNomadisChatRoutes(app, {
   axios, aiBaseUrl: AI_BASE_URL, query: (...args) => queryAsync(...args)
@@ -867,8 +908,20 @@ function haversineKm(lat1, lon1, lat2, lon2) {
   return R * c
 }
 
+function hasValidClientGps(client) {
+  const lat = Number(client?.latitude)
+  const lon = Number(client?.longitude)
+  if (client?.latitude == null || client?.longitude == null || !Number.isFinite(lat) || !Number.isFinite(lon)) return false
+  // -1/-1 et 0/0 sont des valeurs de remplissage laissees par l'ERP source (pas de vraie
+  // position) : les traiter comme "valides" fausserait le centre de gravite et les
+  // distances calculees pour TOUS les clients (cf. buildDistanceMap).
+  if (lat === -1 || lon === -1) return false
+  if (lat === 0 && lon === 0) return false
+  return true
+}
+
 function buildDistanceMap(clients) {
-  const geoClients = clients.filter(c => c.latitude != null && c.longitude != null && !isNaN(Number(c.latitude)) && !isNaN(Number(c.longitude)))
+  const geoClients = clients.filter(hasValidClientGps)
   if (!geoClients.length) {
     return { distanceMap: new Map(), maxDistance: 0 }
   }
@@ -1162,7 +1215,7 @@ function diffDays(dateA, dateB) {
   return Math.max(0, Math.floor((second.getTime() - first.getTime()) / 86400000))
 }
 
-function buildDepotOrigin(depotConfig, route, commercial, depotCode) {
+function buildDepotOrigin(depotConfig, route, commercial, depotCode, isFallback = false) {
   if (!depotConfig || !Number.isFinite(Number(depotConfig.latitude)) || !Number.isFinite(Number(depotConfig.longitude))) {
     return null
   }
@@ -1179,12 +1232,16 @@ function buildDepotOrigin(depotConfig, route, commercial, depotCode) {
     depot_code: depotCode || null,
     route: route || null,
     commercial: commercial || null,
+    // true quand aucune coordonnee reelle n'a ete trouvee pour ce depot (colonnes vides,
+    // route sans depot_code...) et qu'on retombe sur SHARED_DEPOT_ORIGIN : le front doit
+    // alors avertir l'utilisateur plutot que d'afficher silencieusement un faux depot.
+    is_fallback_position: Boolean(isFallback),
     adresse: `${depotConfig.adresse || SHARED_DEPOT_ORIGIN.adresse} - ${routeLabel} / ${commercialLabel}`
   }
 }
 
 function getSharedDepotOrigin(route, commercial, depotCode = null) {
-  return buildDepotOrigin(SHARED_DEPOT_ORIGIN, route, commercial, depotCode)
+  return buildDepotOrigin(SHARED_DEPOT_ORIGIN, route, commercial, depotCode, true)
 }
 
 function queryAsync(sql, params = [], connection = null) {
@@ -1202,6 +1259,14 @@ function buildCoverageRecoveryQueryRows(queryExecutor = queryAsync, defaultConne
   }
 
   return async (sql, params = [], connection = defaultConnection) => queryExecutor(sql, params, connection)
+}
+
+// Instance stable : loadRecoveryProfiles met en cache le debut de l'historique des
+// paiements par fonction queryRows ; une nouvelle closure par appel annulerait ce cache.
+let sharedCoverageRecoveryQueryRows = null
+function getSharedCoverageRecoveryQueryRows() {
+  if (!sharedCoverageRecoveryQueryRows) sharedCoverageRecoveryQueryRows = buildCoverageRecoveryQueryRows(queryAsync)
+  return sharedCoverageRecoveryQueryRows
 }
 
 let movementSupportTablesPending = null
@@ -2029,7 +2094,7 @@ async function fetchLoggedAiPredictions(requestPayload, loggingContext = {}, opt
       key: purchaseCacheKey,
       type: 'purchase_predictions',
       build: async () => {
-        const response = await axios.post('http://127.0.0.1:5001/api/predict', requestPayload)
+        const response = await axios.post(`${AI_BASE_URL}/api/predict`, requestPayload)
         return response?.data || null
       }
     })
@@ -2074,7 +2139,7 @@ async function fetchLoggedAiPredictions(requestPayload, loggingContext = {}, opt
     }
   }
 
-  const pendingResponse = axios.post('http://127.0.0.1:5001/api/predict', requestPayload)
+  const pendingResponse = axios.post(`${AI_BASE_URL}/api/predict`, requestPayload)
     .then(response => {
       if (cacheKey) {
         aiPredictionRequestCache.set(cacheKey, {
@@ -2116,7 +2181,7 @@ async function fetchLoggedAiPredictions(requestPayload, loggingContext = {}, opt
 const AI_RELOAD_TIMEOUT_MS = parsePositiveIntEnv(process.env.AI_RELOAD_TIMEOUT_MS, 10 * 60 * 1000)
 
 async function reloadIaModelsFromFlask({ expected_model_version = null, action = 'promote' } = {}) {
-  const response = await axios.post('http://127.0.0.1:5001/api/reload-models', {
+  const response = await axios.post(`${AI_BASE_URL}/api/reload-models`, {
     expected_model_version,
     action
   }, {
@@ -2131,7 +2196,7 @@ async function reloadIaModelsFromFlask({ expected_model_version = null, action =
 }
 
 async function fetchIaModelStatusFromFlask() {
-  const response = await axios.get('http://127.0.0.1:5001/api/model-status', {
+  const response = await axios.get(`${AI_BASE_URL}/api/model-status`, {
     timeout: 30000
   })
 
@@ -2271,7 +2336,7 @@ async function fetchAiPredictionsForClientBatch({
       .filter(Boolean)
   )]
 
-  const response = await axios.post('http://127.0.0.1:5001/api/predict-client-batch', {
+  const response = await axios.post(`${AI_BASE_URL}/api/predict-client-batch`, {
     date: targetDate,
     target_date: targetDate,
     client_codes: normalizedClientCodes
@@ -2283,7 +2348,7 @@ async function fetchAiPredictionsForClientBatch({
 }
 
 async function fetchOrToolsCoveragePlan(requestPayload) {
-  return axios.post('http://127.0.0.1:5001/api/optimize-coverage', requestPayload, {
+  return axios.post(`${AI_BASE_URL}/api/optimize-coverage`, requestPayload, {
     timeout: 180000
   })
 }
@@ -2360,7 +2425,7 @@ async function ensureTableIndex(tableName, indexName, definition, connection = n
 }
 
 async function fetchOrToolsCoverageAnalysis(requestPayload) {
-  return axios.post('http://127.0.0.1:5001/api/analyze-coverage', requestPayload, {
+  return axios.post(`${AI_BASE_URL}/api/analyze-coverage`, requestPayload, {
     timeout: 120000
   })
 }
@@ -2844,7 +2909,32 @@ function buildCoverageClientResolvedCommercialExpression({
   )`
 }
 
+async function ensureDepotCoordinateColumns(connection = null) {
+  // Certaines bases clients (schema ERP d'origine) n'ont pas ces colonnes : le depot est
+  // alors identifie par son libelle mais sans coordonnees ni drapeau actif. On les ajoute
+  // ici, sans ecraser une base qui les a deja (ex. notre propre schema de test).
+  await ensureTableColumn('depots', 'latitude', 'DOUBLE DEFAULT NULL', connection)
+  await ensureTableColumn('depots', 'longitude', 'DOUBLE DEFAULT NULL', connection)
+  await ensureTableColumn('depots', 'actif', 'TINYINT(1) NOT NULL DEFAULT 1', connection)
+}
+
 async function resolveDepotOrigin(route, commercial) {
+  if (!route && commercial) {
+    // Commercial sans route choisie : son point de depart est celui de sa route principale
+    // (route la plus frequente de ses clients actifs).
+    try {
+      const rows = await queryAsync(
+        `SELECT routing_code AS route, COUNT(*) AS c FROM clients
+         WHERE deleted_at IS NULL AND isactif = '1' AND user_code = ?
+           AND routing_code IS NOT NULL AND routing_code <> ''
+         GROUP BY routing_code ORDER BY c DESC LIMIT 1`,
+        [commercial]
+      )
+      if (rows[0]?.route) return resolveDepotOrigin(String(rows[0].route).trim(), commercial)
+    } catch (error) {
+      console.error('Impossible de retrouver la route principale du commercial:', error.message)
+    }
+  }
   if (!route) {
     return getSharedDepotOrigin(route, commercial)
   }
@@ -2860,8 +2950,10 @@ async function resolveDepotOrigin(route, commercial) {
       return getSharedDepotOrigin(route, commercial)
     }
 
+    await ensureDepotCoordinateColumns()
+
     const depotRows = await queryAsync(
-      `SELECT code, nom, latitude, longitude, adresse
+      `SELECT code, libelle AS nom, latitude, longitude, adresse
        FROM depots
        WHERE code = ? AND actif = 1
        LIMIT 1`,
@@ -2869,7 +2961,11 @@ async function resolveDepotOrigin(route, commercial) {
     )
 
     const depot = depotRows[0]
-    if (depot && Number.isFinite(Number(depot.latitude)) && Number.isFinite(Number(depot.longitude))) {
+    // Colonnes vides (NULL) : Number(null) vaut 0, une "position" en plein ocean. Seules de
+    // vraies coordonnees (ni vides, ni 0, ni -1) comptent ; sinon on passe a la configuration.
+    const isRealCoordinate = value => value !== null && value !== undefined && String(value).trim() !== '' &&
+      Number.isFinite(Number(value)) && Number(value) !== 0 && Number(value) !== -1
+    if (depot && isRealCoordinate(depot.latitude) && isRealCoordinate(depot.longitude)) {
       return buildDepotOrigin(depot, route, commercial, routing.depot_code)
     }
 
@@ -3450,15 +3546,9 @@ async function fetchCoverageCommercialCapacityProfiles(commercialCodes = [], sta
               DATE(e.date) AS activity_date,
               DAYOFWEEK(DATE(e.date)) - 1 AS day_index,
               COUNT(DISTINCT TRIM(e.client_code)) AS unique_clients,
-              SUM(COALESCE(doc_quantities.total_quantity, 0)) AS total_quantity
+              SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))) AS total_quantity
             FROM entetecommercials e
-            LEFT JOIN (
-              SELECT
-                l.entetecommercial_code AS doc_code,
-                SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))) AS total_quantity
-              FROM lignecommercials l
-              GROUP BY l.entetecommercial_code
-            ) doc_quantities ON doc_quantities.doc_code = e.code
+            LEFT JOIN lignecommercials l ON l.entetecommercial_code = e.code
             WHERE e.deleted_at IS NULL
               AND e.type IN ('facture', 'bl', 'blf')
               AND COALESCE(TRIM(e.annule), '') <> '1'
@@ -4280,6 +4370,7 @@ function buildCoveragePlannerEmptyResponse(planningContext) {
         population_before_filtering: Number(planningContext.recoveryEligibilityDiagnostic.population_before_filtering || 0),
         eligible_count: Number(planningContext.recoveryEligibilityDiagnostic.eligible_count || 0),
         excluded_count: Number(planningContext.recoveryEligibilityDiagnostic.excluded_count || 0),
+        recovery_history: planningContext.recoveryEligibilityDiagnostic.recovery_history || null,
         reasonCounts: {
           ...(planningContext.recoveryEligibilityDiagnostic.reasonCounts || {})
         }
@@ -4379,7 +4470,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
     fetchCoverageValidatedVisitCapacityProfiles: fetchCoverageValidatedVisitCapacityProfilesImpl = fetchCoverageValidatedVisitCapacityProfiles,
     loadRecoveryProfiles: loadRecoveryProfilesImpl = loadRecoveryProfiles,
     loadRecoveryOutcomeAdjustments: loadRecoveryOutcomeAdjustmentsImpl = loadRecoveryOutcomeAdjustments,
-    recoveryQueryRows = buildCoverageRecoveryQueryRows(queryAsync),
+    recoveryQueryRows = getSharedCoverageRecoveryQueryRows(),
     loadCoveragePurchasePredictionProfiles: loadCoveragePurchasePredictionProfilesImpl = loadCoveragePurchasePredictionProfiles,
     fetchLoggedAiPredictions: fetchLoggedAiPredictionsImpl = fetchLoggedAiPredictions
   } = dependencyOverrides || {}
@@ -4591,6 +4682,7 @@ async function buildCoveragePlanningContext(rawBody = {}, dependencyOverrides = 
       eligible_count: recoveryClassification.eligibleCount,
       excluded_count: recoveryClassification.excludedCount,
       expected_collection_total_eligible: eligibleExpectedCollectionTotal,
+      recovery_history: summarizeRecoveryHistoryCoverage(loadedRecoveryProfiles),
       reasonCounts: {
         ...(recoveryClassification.reasonCounts || {})
       }
@@ -6123,33 +6215,28 @@ async function buildCoverageClientHistorySnapshot(activeClients = [], startDate 
         queryPromises.push(queryAsync(
           `
             SELECT
-              TRIM(e.client_code) AS historical_client_code,
-              AVG(CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3))) AS avg_ca_hist,
-              AVG(COALESCE(doc_quantities.total_quantity, 0)) AS avg_load_units_hist
-            FROM entetecommercials e
-            LEFT JOIN (
+              doc_totals.historical_client_code,
+              AVG(doc_totals.doc_net) AS avg_ca_hist,
+              AVG(doc_totals.doc_quantity) AS avg_load_units_hist
+            FROM (
               SELECT
-                l.entetecommercial_code AS doc_code,
-                SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))) AS total_quantity
-              FROM lignecommercials l
-              JOIN entetecommercials e2 ON e2.code = l.entetecommercial_code
-              WHERE e2.deleted_at IS NULL
-                AND e2.type IN ('facture', 'bl', 'blf')
-                AND ${buildCoverageNonCancelledDocumentSqlCondition('e2.annule')}
-                AND DATE(e2.date) <= ?
-                AND DATE(e2.date) >= DATE_SUB(?, INTERVAL ${COVERAGE_HISTORY_METRICS_WINDOW_DAYS} DAY)
-              GROUP BY l.entetecommercial_code
-            ) doc_quantities ON doc_quantities.doc_code = e.code
-            WHERE e.deleted_at IS NULL
-              AND e.type IN ('facture', 'bl', 'blf')
-              AND ${buildCoverageNonCancelledDocumentSqlCondition('e.annule')}
-              AND DATE(e.date) <= ?
-              AND DATE(e.date) >= DATE_SUB(?, INTERVAL ${COVERAGE_HISTORY_METRICS_WINDOW_DAYS} DAY)
-              AND TRIM(COALESCE(e.client_code, '')) <> ''
-              ${docHistoryFilter.sql}
-            GROUP BY TRIM(e.client_code)
+                TRIM(e.client_code) AS historical_client_code,
+                CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3)) AS doc_net,
+                COALESCE(SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))), 0) AS doc_quantity
+              FROM entetecommercials e
+              LEFT JOIN lignecommercials l ON l.entetecommercial_code = e.code
+              WHERE e.deleted_at IS NULL
+                AND e.type IN ('facture', 'bl', 'blf')
+                AND ${buildCoverageNonCancelledDocumentSqlCondition('e.annule')}
+                AND DATE(e.date) <= ?
+                AND DATE(e.date) >= DATE_SUB(?, INTERVAL ${COVERAGE_HISTORY_METRICS_WINDOW_DAYS} DAY)
+                AND TRIM(COALESCE(e.client_code, '')) <> ''
+                ${docHistoryFilter.sql}
+              GROUP BY e.id
+            ) doc_totals
+            GROUP BY doc_totals.historical_client_code
           `,
-          [startDate, startDate, startDate, startDate, ...docHistoryFilter.params]
+          [startDate, startDate, ...docHistoryFilter.params]
         ))
       }
 
@@ -7398,13 +7485,17 @@ async function replaceValidatedLoadingPrediction({
     }
   }
 
+  let savedRows = 0
   for (const product of normalizedProducts) {
     const definition = await resolveLoadingProductDefinition(product.nom, resolutionCache, connection)
 
     if (!definition?.code) {
-      const error = new Error(`Produit de chargement introuvable pour la prediction: ${product.nom}.`)
-      error.statusCode = 400
-      throw error
+      // La prediction de chargement raisonne par sous-famille (ex. "LES CONSERVES"), pas par
+      // article precis : aucun produit ne porte forcement ce nom exact. Avant, ce cas faisait
+      // echouer TOUTE la validation du plan (erreur 400) pour une simple ligne de pre-chargement
+      // indicative -- on la saute desormais avec un avertissement, sans bloquer la validation.
+      console.warn(`[${logPrefix}] Produit de chargement introuvable pour la prediction "${product.nom}", ligne ignoree.`)
+      continue
     }
 
     const quantite = Number(product.quantite)
@@ -7469,12 +7560,13 @@ async function replaceValidatedLoadingPrediction({
       ],
       connection
     )
+    savedRows += 1
   }
 
-  console.log(`[${logPrefix}] Pre-chargement IA enregistre -> code=${loadingCode} rows=${normalizedProducts.length}`)
+  console.log(`[${logPrefix}] Pre-chargement IA enregistre -> code=${loadingCode} rows=${savedRows}/${normalizedProducts.length}`)
 
   return {
-    savedRows: normalizedProducts.length,
+    savedRows,
     movementCode: loadingCode
   }
 }
@@ -8134,13 +8226,24 @@ async function fetchValidatedRecoveryTourDetail(tourneeCode, queryExecutor = que
     .map(stop => stop.client_code)
 
   const first = rows[0]
+  const routeCode = first.route_code == null ? null : String(first.route_code).trim()
+  const commercialCode = first.commercial_code == null ? null : String(first.commercial_code).trim()
+  // Comme pour les tournees vente : la consultation resout la position du depot pour que le
+  // front affiche le point de depart (et l'avertissement "position par defaut" si besoin).
+  let depotOrigin = null
+  try {
+    depotOrigin = await resolveDepotOrigin(routeCode || null, commercialCode || null)
+  } catch (error) {
+    depotOrigin = null
+  }
   return {
     tournee_code: normalizedCode,
     date: normalizeDateOnly(first.tour_date),
     day_label: first.day_label == null ? null : String(first.day_label).trim(),
-    commercial_code: first.commercial_code == null ? null : String(first.commercial_code).trim(),
-    route_code: first.route_code == null ? null : String(first.route_code).trim(),
+    commercial_code: commercialCode,
+    route_code: routeCode,
     depot_code: first.depot_code == null ? null : String(first.depot_code).trim(),
+    depot_origin: depotOrigin,
     libelle: first.libelle == null ? null : String(first.libelle).trim(),
     clients_count: stops.length,
     frozen_snapshot_available: Boolean(snapshot),
@@ -10314,6 +10417,7 @@ app.post('/api/tournees/dashboard-sales/validated-tours/:tourneeCode/delete', re
 // ---------------------------------------------------------------------------
 const unifiedSalesTourDeps = () => ({
   queryAsync,
+  resolveDepotOrigin,
   fetchDashboardSalesValidatedTours,
   fetchValidatedSalesTours,
   fetchDashboardSalesValidatedTourDetail,
@@ -11823,7 +11927,7 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
           clientIds: clients.map(clientRow => clientRow.client_id),
           referenceDate: dateReference,
           connection: null,
-          queryRows: buildCoverageRecoveryQueryRows(queryAsync),
+          queryRows: getSharedCoverageRecoveryQueryRows(),
           clientRows: clients,
           outcomeAdjustmentsByClientCode: recoveryOutcomeAdjustments,
           logger: console
@@ -11857,6 +11961,7 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
           mode: modeTournee,
           ...routeFilterMeta,
           recovery_filter_mode: recoveryBuild.recoveryFilterMode,
+          recovery_history: summarizeRecoveryHistoryCoverage(recoveryProfiles),
           recovery_strict_count: recoveryBuild.strict_count,
           recovery_relaxed_count: recoveryBuild.relaxed_count,
           recovery_eligible_count: recoveryBuild.rows.length,
@@ -11877,11 +11982,41 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
       sourceContext: 'tournees_plan_future'
     })
 
+    // Clients PRIORITAIRES du portefeuille (client regulier en retard sur son rythme, nouveau
+    // client), projetes au jour de la tournee. Les credits ne sont pas ici : ils relevent de
+    // la tournee de recouvrement. Ils entrent dans la tournee
+    // meme s'ils ne sont pas "dus" selon la cadence ; l'IA les classe ensuite avec les autres
+    // selon l'urgence (priorite = max(urgence, score IA)). Portefeuille indisponible : la
+    // tournee reste celle de l'IA seule.
+    const urgencyByCode = new Map()
+    try {
+      const portfolio = await clientPortfolioService.getPortfolio()
+      const scopeCodes = new Set(clients.map(clientRow => String(clientRow.nbr_client || '').trim()))
+      // On ne projette que d'aujourd'hui au jour de la tournee : si la base s'arrete avant
+      // aujourd'hui, les jours manquants ne sont PAS des jours sans achat (on ne sait pas).
+      const todayIso = businessTodayIso()
+      const projectionStart = portfolio.reference > todayIso ? portfolio.reference : todayIso
+      portfolio.rows.forEach(row => {
+        if (!scopeCodes.has(row.code)) return
+        // Tournee de VENTE : retard et nouveaux clients seulement, le credit releve du recouvrement.
+        const urgency = computeVisitUrgency(projectPortfolioRowToDate(row, datePrediction, projectionStart), { includeCredit: false })
+        if (urgency) urgencyByCode.set(row.code, urgency)
+      })
+    } catch (portfolioError) {
+      console.warn('[PLAN] Portefeuille clients indisponible, tournee IA seule :', portfolioError.message)
+    }
+    const dueClientCodes = new Set((Array.isArray(dueClients) ? dueClients : []).map(row => String(row?.nbr_client || '').trim()))
+    const urgentExtraClients = clients.filter(clientRow => {
+      const code = String(clientRow.nbr_client || '').trim()
+      return !dueClientCodes.has(code) && (urgencyByCode.get(code)?.score || 0) > 0
+    })
+    const planCandidates = [...(Array.isArray(dueClients) ? dueClients : []), ...urgentExtraClients]
+
     let aiPredictions = {}
     let predictionRunCode = null
     try {
-      // Predictions limitees aux clients reellement dus a la date demandee.
-      const scopedClientCodes = (Array.isArray(dueClients) ? dueClients : [])
+      // Predictions limitees aux clients dus a la date demandee + clients prioritaires.
+      const scopedClientCodes = planCandidates
         .map(row => String(row?.nbr_client || '').trim())
         .filter(Boolean)
       const { response: aiResponse, loggingResult } = await fetchLoggedAiPredictions(
@@ -11935,9 +12070,10 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
       return Math.max(max, iaData ? (iaData.chiffre || 0) : 0)
     }, 0)
 
-    const tousLesClients = dueClients.map(c => {
+    const tousLesClients = planCandidates.map(c => {
       const clientCodeStr = String(c.nbr_client || '').trim()
       const iaData = aiPredictions[clientCodeStr]
+      const urgency = urgencyByCode.get(clientCodeStr) || null
       const predictionBasket = buildSalesPredictionBasket(iaData)
 
       const probAchat = iaData ? (iaData.prob_achat || 0) : 0
@@ -11995,6 +12131,7 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
         prob_achat: probAchat,
         ca_if_buy: caIfBuyIA,
         habit_score: habitScore,
+        has_gps: hasValidClientGps(c),
         recency_score: recencyScore,
         distance_km: roundScore(distanceKm),
         date_jour: c.date_jour,
@@ -12006,12 +12143,28 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
         latitude: c.latitude,
         longitude: c.longitude,
         is_viable: isViable,
+        // Priorite de visite = la plus forte entre l'urgence (portefeuille) et le score IA ;
+        // score_ia reste le score du modele (enregistre pour l'apprentissage).
+        priority_score: roundScore(Math.max(scoreIA, urgency?.score || 0)),
+        priority_source: (urgency?.score || 0) > scoreIA ? 'urgence' : 'ia',
+        urgency_status: urgency?.status || null,
+        is_urgent: (urgency?.score || 0) > 0,
+        visit_reasons: [
+          ...(urgency?.reasons || []),
+          ...(iaData && probAchat > 0 ? [`${Math.round(probAchat)} % de chances d'acheter (IA)`] : [])
+        ],
         canonical_client_key: getClientUniqueKey(c) || getCanonicalClientKey(c.nbr_client)
       }
-    }).filter(t => t.chiffre_brut > 0 && t.is_viable)
+    }).filter(t => (t.chiffre_brut > 0 && t.is_viable) || t.is_urgent)
 
+    // Le dashboard vente n'affiche pas les clients a quantite recommandee nulle
+    // (front : dashboardRows.js, ni dans la liste, ni dans les totaux, ni dans le plan
+    // valide). Ils ne doivent donc pas occuper une place du "Nombre de clients" demande :
+    // avant, 30 demandes -> 30 renvoyes dont 7 a 0 unite, masques par le front -> 23
+    // affiches. On ne garde que les lignes que le dashboard montre vraiment.
     tourneesFormattees = tousLesClients
-      .sort((a, b) => b.score_ia - a.score_ia)
+      .filter(t => Number(t.qte_reco) > 0)
+      .sort((a, b) => b.priority_score - a.priority_score || b.score_ia - a.score_ia)
 
     const futureSelection = splitClientObjective(tourneesFormattees, topClients, targetChiffre)
     tourneesFormattees = futureSelection.selected
@@ -12036,6 +12189,8 @@ app.get('/api/tournees/plan', persistGeneratedDraft(planDraftService, 'dashboard
       cadence_filter_applied: true,
       cadence_candidates_count: Array.isArray(clients) ? clients.length : 0,
       cadence_due_clients_count: Array.isArray(dueClients) ? dueClients.length : 0,
+      urgent_clients_count: tourneesFormattees.filter(t => t.is_urgent).length,
+      urgent_added_not_due_count: urgentExtraClients.length,
       suggestions_ajout: futureSelection.suggestions,
       prediction_run_code: predictionRunCode
     })
@@ -12121,6 +12276,7 @@ const PORT = process.env.PORT || 5000
 module.exports = {
   app,
   __testables: {
+    resolveDepotOrigin,
     buildCoverageCapacityPrecheckContext,
     buildCoverageCapacityPrecheck,
     buildCoveragePlanningContext,
@@ -12217,7 +12373,10 @@ module.exports = {
 }
 
 if (require.main === module) {
-  const server = app.listen(PORT, () => console.log(`Serveur API pret sur http://localhost:${PORT}`))
+  const server = app.listen(PORT, () => {
+    console.log(`Serveur API pret sur http://localhost:${PORT}`)
+    stockInsights.prewarm()
+  })
 
   let shuttingDown = false
   const shutdown = signal => {

@@ -327,7 +327,8 @@ test('Sales V2 detail panels expose honest basket and loading labels', () => {
     'utf8'
   )
 
-  assert.equal(detailsSource.includes('SalesBasketPrediction'), true)
+  // Le panier par client n'est plus affiche dans le detail de tournee : la quantite estimee de chaque client deplie ses produits.
+  assert.equal(detailsSource.includes('SalesBasketPrediction'), false)
   assert.equal(loadingSource.includes('Chargement estime'), true)
   assert.equal(loadingSource.includes('Aucun coefficient de securite arbitraire n est ajoute'), true)
   assert.equal(basketSource.includes('Panier estime'), true)

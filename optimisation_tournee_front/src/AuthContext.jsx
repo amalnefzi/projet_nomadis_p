@@ -39,7 +39,7 @@ export function AuthProvider({ children }) {
     code: auth?.code ?? null,
     commercialCode: auth?.commercial_code ?? null,
     isManager: auth?.role === 'manager',
-    async login(login, password) {
+    async login(login, password, { remember = true } = {}) {
       const response = await apiClient.post('/api/auth/login', { login, password })
       const nextAuth = {
         token: response.data.token,
@@ -47,7 +47,7 @@ export function AuthProvider({ children }) {
         code: response.data.code,
         commercial_code: response.data.commercial_code
       }
-      saveStoredAuth(nextAuth)
+      saveStoredAuth(nextAuth, { remember })
       setAuth(nextAuth)
     },
     logout() {

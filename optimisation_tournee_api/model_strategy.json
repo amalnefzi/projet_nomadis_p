@@ -1,63 +1,91 @@
 {
   "strategy_version": 1,
-  "generated_at": "2026-09-29T00:32:02.831241+00:00Z",
+  "generated_at": "2026-11-16T14:07:03.996371+00:00Z",
   "selection_metric": "mae",
   "purchase": {
     "metrics": {
-      "auc": 0.8902,
-      "accuracy": 98.5,
-      "brier": 0.0127
+      "auc": 0.892,
+      "accuracy": 97.1,
+      "brier": 0.0231
     },
     "calibration": {
       "applied": true,
+      "decision_basis": "final_refit_consistency",
+      "exam_within_bounds": false,
       "method": "unweighted_logloss",
-      "expected_to_actual_buyers_ratio": 1.1732,
-      "brier": 0.0127
+      "expected_to_actual_buyers_ratio": 0.7984,
+      "train_purchase_rate_pct": 2.907,
+      "test_purchase_rate_pct": 3.168,
+      "brier": 0.0231,
+      "final_buyers_ratio": 1.0003
     }
   },
   "reference": {
-    "purchase_probability_pct": 1.557463,
-    "expected_ca": 1.929111,
-    "actual_purchase_rate_pct": 1.515064,
-    "avg_ca_if_buy": 148.185946,
+    "purchase_probability_pct": 3.153244,
+    "expected_ca": 2.667764,
+    "actual_purchase_rate_pct": 3.168049,
+    "avg_ca_if_buy": 83.122898,
     "computed_on": "recent_split_final_model",
-    "rows": 103428
+    "rows": 166380
   },
   "targets": {
     "ca_if_buy": {
       "selected": "model",
       "selection_metric": "mae",
       "reason": "model_beats_or_matches_baseline",
+      "mean_correction_factor": 1.3494,
+      "mean_correction": {
+        "factor": 1.3494,
+        "raw_ratio": 1.3494,
+        "rows": 5271,
+        "status": "ok",
+        "measured_on": "exam_model_test_purchase_days"
+      },
+      "model_metrics_mean_corrected": {
+        "r2": 0.3427,
+        "mae": 44.4614,
+        "mape": 86.8
+      },
       "baseline_name": "historical_avg_ca_per_order_90d_fallback_vente_avg_3_then_vente_last",
       "model_metrics": {
-        "r2": 0.1796,
-        "mae": 118.0647,
-        "mape": 102.0
+        "r2": 0.2872,
+        "mae": 42.2038,
+        "mape": 61.0
       },
       "baseline_metrics": {
-        "r2": 0.0811,
-        "mae": 136.138,
-        "mape": 145.7
+        "r2": 0.1562,
+        "mae": 49.9327,
+        "mape": 85.9
       },
       "serve_r2_floor": 0.0
     },
     "qte_if_buy": {
-      "selected": "constant",
+      "selected": "model",
       "selection_metric": "mae",
-      "reason": "model_and_baseline_worse_than_mean",
-      "constant_value": 19.326494,
-      "rejected_choice": "model",
-      "rejected_r2": -0.0418,
+      "reason": "model_beats_or_matches_baseline",
+      "mean_correction_factor": 1.3392,
+      "mean_correction": {
+        "factor": 1.3392,
+        "raw_ratio": 1.3392,
+        "rows": 5271,
+        "status": "ok",
+        "measured_on": "exam_model_test_purchase_days"
+      },
+      "model_metrics_mean_corrected": {
+        "r2": 0.2672,
+        "mae": 2.2006,
+        "mape": 99.7
+      },
       "baseline_name": "historical_avg_qte_per_order_90d_fallback_qte_avg_3_then_qte_last",
       "model_metrics": {
-        "r2": -0.0418,
-        "mae": 22.0303,
-        "mape": 392.1
+        "r2": 0.2128,
+        "mae": 2.0205,
+        "mape": 68.4
       },
       "baseline_metrics": {
-        "r2": -0.0653,
-        "mae": 24.8526,
-        "mape": 703.6
+        "r2": 0.0457,
+        "mae": 2.4678,
+        "mape": 101.5
       },
       "serve_r2_floor": 0.0
     },
@@ -65,19 +93,32 @@
       "selected": "constant",
       "selection_metric": "mae",
       "reason": "model_and_baseline_worse_than_mean",
-      "constant_value": 27.332958,
+      "constant_value": 27.086491,
       "rejected_choice": "model",
-      "rejected_r2": -0.2316,
+      "rejected_r2": -0.0134,
+      "mean_correction_factor": 1.121,
+      "mean_correction": {
+        "factor": 1.121,
+        "raw_ratio": 1.121,
+        "rows": 5271,
+        "status": "ok",
+        "measured_on": "exam_model_test_purchase_days"
+      },
+      "model_metrics_mean_corrected": {
+        "r2": 0.0425,
+        "mae": 8.1394,
+        "mape": 55.8
+      },
       "baseline_name": "historical_avg_price_hist_fallback_ca_over_qte",
       "model_metrics": {
-        "r2": -0.2316,
-        "mae": 24.8784,
-        "mape": 195.5
+        "r2": -0.0134,
+        "mae": 7.9798,
+        "mape": 49.4
       },
       "baseline_metrics": {
-        "r2": -0.4541,
-        "mae": 25.909,
-        "mape": 116.5
+        "r2": -0.5392,
+        "mae": 10.2837,
+        "mape": 52.9
       },
       "serve_r2_floor": 0.0
     }
@@ -85,50 +126,50 @@
   "expected": {
     "ca_all_days": {
       "model_metrics": {
-        "r2": 0.0388,
-        "mae": 4.4902,
-        "mape": 81.9
+        "r2": 0.129,
+        "mae": 3.1792,
+        "mape": 76.9
       },
       "baseline_metrics": {
-        "r2": 0.0175,
-        "mae": 5.3609,
-        "mape": 83.4
+        "r2": 0.1357,
+        "mae": 3.3501,
+        "mape": 76.6
       },
       "selected_metrics": {
-        "r2": 0.0388,
-        "mae": 4.4902,
-        "mape": 81.9
+        "r2": 0.1426,
+        "mae": 3.4546,
+        "mape": 73.3
       }
     },
     "qte_all_days": {
       "model_metrics": {
-        "r2": 0.0382,
-        "mae": 0.5374,
-        "mape": 103.2
+        "r2": 0.1105,
+        "mae": 0.1378,
+        "mape": 75.5
       },
       "baseline_metrics": {
-        "r2": 0.0409,
-        "mae": 0.7135,
-        "mape": 140.0
+        "r2": 0.1172,
+        "mae": 0.1493,
+        "mape": 76.6
       },
       "selected_metrics": {
-        "r2": 0.0328,
-        "mae": 0.5323,
-        "mape": 97.1
+        "r2": 0.1205,
+        "mae": 0.1474,
+        "mape": 72.4
       }
     }
   },
   "final_model": {
     "refit_on_full_data": true,
-    "data_cutoff": "2026-09-29",
-    "validation_data_cutoff": "2026-05-24",
-    "rows": 517140,
+    "data_cutoff": "2026-10-21",
+    "validation_data_cutoff": "2026-08-14",
+    "rows": 823440,
     "consistency": {
       "passed": true,
       "failed_checks": [],
       "checks": {
         "buyers_ratio": {
-          "value": 0.9844,
+          "value": 1.0003,
           "bounds": [
             0.8,
             1.25
@@ -136,12 +177,12 @@
           "ok": true
         },
         "rank_correlation": {
-          "value": 0.9776,
+          "value": 0.9494,
           "min": 0.9,
           "ok": true
         },
         "mean_probability_ratio": {
-          "value": 0.9948,
+          "value": 1.0039,
           "bounds": [
             0.8,
             1.25
@@ -149,7 +190,7 @@
           "ok": true
         },
         "ca_median_ratio": {
-          "value": 1.0097,
+          "value": 1.0007,
           "bounds": [
             0.67,
             1.5

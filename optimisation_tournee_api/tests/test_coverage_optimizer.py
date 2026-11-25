@@ -1753,6 +1753,7 @@ def test_ae_max_load_units_limit_is_respected_when_partial_planning_is_allowed()
         operational_capacity_known=True
     )
     payload["allow_partial_plan"] = True
+    payload["planning_mode"] = "sales_coverage"
     payload["commercials"][0]["max_load_units_by_date"] = {
         START_DATE: 5.0
     }
@@ -1958,6 +1959,7 @@ def test_ak_route_time_and_truck_capacity_are_both_enforced():
     payload["allow_partial_plan"] = True
     payload["time_capacity_known"] = True
     payload["commercials"][0]["max_route_minutes_by_date"] = {START_DATE: 40}
+    payload["planning_mode"] = "sales_coverage"
     payload["commercials"][0]["max_load_units_by_date"] = {START_DATE: 5.0}
 
     result = solve_coverage_plan(payload)
@@ -2129,7 +2131,7 @@ def test_ao_coverage_deadline_stays_ahead_of_recovery_priority():
     assert client_dates["deadline-first"] < client_dates["recovery-later"]
 
 
-def test_ap_high_recovery_priority_does_not_bypass_physical_constraints():
+def test_ap_recovery_ignores_truck_capacity():
     clients = build_clients(2, allowed_codes=["C001"], predicted_ca=50.0)
     clients[0]["client_id"] = "locked-high"
     clients[0]["client_code"] = "LOCKED-HIGH"
@@ -2166,8 +2168,9 @@ def test_ap_high_recovery_priority_does_not_bypass_physical_constraints():
         for client in block["clients"]
     ]
 
-    assert result["status"] == "partial_success"
-    assert planned_ids == ["flex-low"]
+    # Recouvrement : pas de marchandise, la capacite camion est ignoree.
+    assert sorted(planned_ids) == ["flex-low", "locked-high"]
+    assert result["diagnostics"]["truck_capacity_issues"] == []
     assert result["diagnostics"]["commercial_capacity_issues"] == []
 
 
@@ -2893,6 +2896,7 @@ def test_az_high_purchase_score_never_breaks_hard_constraints():
         operational_capacity_known=True
     )
     payload["allow_partial_plan"] = True
+    payload["planning_mode"] = "sales_coverage"
     payload["commercials"][0]["max_load_units_by_date"] = {START_DATE: 5.0}
 
     result = solve_coverage_plan(payload)
@@ -3048,7 +3052,6 @@ def test_1c_recovery_physical_constraints_still_hold_under_sales_noise():
     result = solve_coverage_plan(payload)
 
     assert result["status"] == "partial_success"
-    assert result["blocks"][0]["capacity"]["planned_load_units"] <= 5.0 + 1e-9
     assert result["blocks"][0]["time"]["route_minutes_without_break"] <= 40.0 + 1e-9
     assert result["diagnostics"]["truck_capacity_issues"] == []
     assert result["diagnostics"]["time_capacity_issues"] == []

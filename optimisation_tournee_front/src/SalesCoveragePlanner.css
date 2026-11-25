@@ -1,13 +1,13 @@
 .sales-coverage-shell {
   display: grid;
-  gap: 24px;
+  gap: 12px;
 }
 
 .sales-coverage-card {
   background: #ffffff;
   border: 1px solid #d7e0ea;
   border-radius: 20px;
-  padding: 24px;
+  padding: 16px;
 }
 
 .sales-coverage-card h2,
@@ -22,15 +22,15 @@
 }
 
 .sales-coverage-scope-note {
-  font-size: 13px;
+  font-size: 12px;
   color: #35506d;
 }
 
 .sales-coverage-form-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
-  gap: 16px;
-  margin-top: 20px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
+  gap: 12px;
+  margin-top: 14px;
 }
 
 .sales-coverage-field {
@@ -39,17 +39,17 @@
 }
 
 .sales-coverage-field label {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   color: #4b5d70;
 }
 
 .sales-coverage-field input,
 .sales-coverage-field select {
-  min-height: 44px;
+  min-height: 38px;
   border-radius: 10px;
   border: 1px solid #cbd5e1;
-  padding: 10px 12px;
+  padding: 8px 10px;
   font: inherit;
 }
 
@@ -59,10 +59,10 @@
 
 .sales-commercial-trigger {
   width: 100%;
-  min-height: 44px;
+  min-height: 38px;
   border-radius: 10px;
   border: 1px solid #cbd5e1;
-  padding: 10px 12px;
+  padding: 8px 10px;
   background: #ffffff;
   font: inherit;
   display: flex;
@@ -110,13 +110,13 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
-  gap: 16px;
-  margin-top: 20px;
+  gap: 12px;
+  margin-top: 14px;
   flex-wrap: wrap;
 }
 
 .sales-coverage-meta {
-  font-size: 13px;
+  font-size: 12px;
   color: #607284;
 }
 
@@ -144,7 +144,7 @@
 .sales-coverage-readiness {
   display: grid;
   gap: 4px;
-  padding: 10px 12px;
+  padding: 8px 10px;
   border: 1px solid #d7e0ea;
   border-radius: 12px;
   background: #f8fbff;
@@ -152,7 +152,7 @@
 
 .sales-coverage-readiness strong {
   color: #16324f;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-coverage-readiness span {
@@ -181,12 +181,12 @@
 .sales-coverage-submit {
   border: none;
   border-radius: 10px;
-  padding: 13px 24px;
+  padding: 9px 18px;
   background: var(--clediss-gradient-flat);
   color: #ffffff;
   font-weight: 700;
-  font-size: 14px;
-  box-shadow: 0 4px 12px rgba(124, 58, 237, 0.25);
+  font-size: 13px;
+  box-shadow: 0 4px 12px rgba(73, 65, 230, 0.25);
   cursor: pointer;
 }
 
@@ -198,7 +198,7 @@
 .sales-status-banner {
   border-radius: 14px;
   padding: 14px 16px;
-  font-size: 14px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -216,7 +216,7 @@
 
 .sales-coverage-metrics-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr));
   gap: 12px;
   margin-top: 18px;
 }
@@ -236,7 +236,7 @@
 }
 
 .sales-coverage-metric strong {
-  font-size: 18px;
+  font-size: 15px;
   color: #16324f;
 }
 
@@ -264,14 +264,14 @@
 
 .sales-coverage-result-layout {
   display: grid;
-  grid-template-columns: minmax(230px, 290px) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: minmax(190px, 230px) minmax(0, 1fr);
+  gap: 12px;
   align-items: start;
 }
 
 .sales-coverage-sidebar {
-  max-height: calc(100vh - 160px);
-  min-height: 440px;
+  max-height: calc(100vh / var(--ui-zoom, 1) - 160px);
+  min-height: 280px;
   overflow-y: auto;
   overflow-x: hidden;
   scrollbar-gutter: stable;
@@ -313,12 +313,12 @@
 .sales-coverage-block-meta,
 .sales-coverage-block-value {
   color: #5f7389;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-tour-detail {
   display: grid;
-  gap: 16px;
+  gap: 12px;
 }
 
 .sales-tour-summary {
@@ -365,13 +365,13 @@
 .sales-detail-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.3fr) minmax(320px, 0.9fr);
-  gap: 16px;
+  gap: 12px;
   align-items: start;
 }
 
 .sales-side-panels {
   display: grid;
-  gap: 16px;
+  gap: 12px;
 }
 
 .sales-loading-panel,
@@ -389,13 +389,13 @@
 }
 
 .sales-panel-title {
-  font-size: 18px;
+  font-size: 15px;
   font-weight: 700;
   color: inherit;
 }
 
 .sales-panel-subtitle {
-  font-size: 13px;
+  font-size: 12px;
   color: #adc2d6;
 }
 
@@ -535,7 +535,7 @@
   width: 100%;
   border: 1px solid #d0d5dd;
   border-radius: 10px;
-  padding: 10px 12px;
+  padding: 8px 10px;
   font: inherit;
   background: #ffffff;
 }
@@ -579,7 +579,7 @@
 
 .sales-validation-summary-item strong {
   color: #16324f;
-  font-size: 15px;
+  font-size: 13px;
 }
 
 .sales-validation-error {
@@ -590,7 +590,7 @@
   display: flex;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
 }
 
@@ -611,7 +611,7 @@
 .sales-monitoring-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-monitoring-table th,
@@ -638,7 +638,7 @@
 .sales-empty-state,
 .sales-empty-table-cell {
   color: #667085;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-route-panel {
@@ -692,7 +692,7 @@
 .sales-scroll-box li span {
   display: block;
   color: #6c757d;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-guidance-card {
@@ -703,7 +703,7 @@
 }
 
 .sales-guidance-title {
-  font-size: 13px;
+  font-size: 12px;
   font-weight: 700;
   color: #1a2b4c;
   margin-bottom: 8px;
@@ -715,7 +715,7 @@
 
 .sales-guidance-step {
   margin-bottom: 8px;
-  font-size: 13px;
+  font-size: 12px;
   color: #495057;
   line-height: 1.4;
 }
@@ -731,7 +731,7 @@
   align-items: center;
   justify-content: center;
   flex: 1;
-  min-height: 44px;
+  min-height: 38px;
   border-radius: 10px;
   background: #198754;
   color: #ffffff;
@@ -746,7 +746,7 @@
 .sales-coverage-table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 13px;
+  font-size: 12px;
 }
 
 .sales-coverage-table thead {
@@ -782,13 +782,13 @@
   text-align: center;
 }
 
-@media (max-width: 1080px) {
+@media (max-width: 810px) {
   .sales-detail-grid {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 900px) {
+@media (max-width: 675px) {
   .sales-coverage-result-layout {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -799,7 +799,7 @@
   }
 }
 
-@media (max-width: 640px) {
+@media (max-width: 480px) {
   .sales-validation-summary {
     grid-template-columns: 1fr;
   }
@@ -818,6 +818,6 @@
   }
 
   .sales-coverage-card {
-    padding: 18px;
+    padding: 12px;
   }
 }

@@ -56,7 +56,7 @@ export default function CoverageTourClientTable({ block }) {
             <th>Client</th>
             <th>Credit</th>
             <th>Comportement de paiement</th>
-            <th>Montant prevu aujourd&apos;hui — estimation</th>
+            <th>Montant prevu aujourd&apos;hui</th>
             <th>Zone</th>
             <th>Affectation commercial</th>
             <th>Raisons</th>
@@ -65,6 +65,13 @@ export default function CoverageTourClientTable({ block }) {
         <tbody>
           {rows.map(row => {
             const notEstimable = row.expectedCollectionToday == null
+            // Le detail de l'estimation reste accessible au survol, sans encombrer la colonne.
+            const collectionDetails = [
+              'Estimation, pas un paiement garanti',
+              `Niveau de confiance : ${renderConfidence(row.expectedCollectionConfidence)}`,
+              `Raison : ${renderCollectionReason(row.expectedCollectionReason)}`,
+              notEstimable ? null : `Reste apres paiement estime : ${formatNullableCurrency(row.remainingBalanceAfterExpectedPayment, 3)}`
+            ].filter(Boolean).join(' | ')
             return (
               <tr key={row.clientId}>
                 <td>
@@ -76,8 +83,7 @@ export default function CoverageTourClientTable({ block }) {
                   </div>
                 </td>
                 <td>
-                  <strong>{renderScoreIa(row.recoveryPriorityScore)}</strong>
-                  <div className="coverage-detail-metric-label">70 % dette + 30 % retard</div>
+                  <strong title="Score de priorite : 70 % dette + 30 % retard">{renderScoreIa(row.recoveryPriorityScore)}</strong>
                 </td>
                 <td>
                   <div className="coverage-client-ident">
@@ -124,24 +130,12 @@ export default function CoverageTourClientTable({ block }) {
                     <span>Retard vs echeance : {row.daysSinceExpectedPayment == null ? 'Non disponible' : `${formatInteger(row.daysSinceExpectedPayment)} j`}</span>
                   </div>
                 </td>
-                <td>
-                  <div className="coverage-priority-stack">
-                    {notEstimable ? (
-                      <strong>Non estimable</strong>
-                    ) : (
-                      <strong>{formatNullableCurrency(row.expectedCollectionToday)}</strong>
-                    )}
-                    <span className="coverage-inline-badge coverage-inline-badge-muted">
-                      Estimation, pas un paiement garanti
-                    </span>
-                    <span>Niveau de confiance : {renderConfidence(row.expectedCollectionConfidence)}</span>
-                    <span>Raison : {renderCollectionReason(row.expectedCollectionReason)}</span>
-                    {!notEstimable ? (
-                      <span>
-                        Reste apres paiement estime : {formatNullableCurrency(row.remainingBalanceAfterExpectedPayment, 3)}
-                      </span>
-                    ) : null}
-                  </div>
+                <td title={collectionDetails}>
+                  {notEstimable ? (
+                    <strong>Non estimable</strong>
+                  ) : (
+                    <strong>{formatNullableCurrency(row.expectedCollectionToday)}</strong>
+                  )}
                 </td>
                 <td>{row.zoneLabel || 'Non disponible'}</td>
                 <td>

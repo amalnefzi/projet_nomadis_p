@@ -167,19 +167,29 @@ function normalizeRecentPurchasePenalty(daysSinceLastPurchase) {
  * @returns {{ score:number, sub_scores:object, weights:object, objective_mode:string,
  *            missing_signals:string[], score_version:string }}
  */
+// Plafond du signal "x la moyenne" pour la priorite du Dashboard. A 10 x (plafond commun),
+// tous les bons clients du jour saturent (proba 54 % et 71 %, CA 24 et 40 TND -> meme
+// signal plein) et seule l'habitude d'achat les departage : le classement devenait
+// arbitraire en tete de liste. Backtest dist_demo (entraine au 30/09/2026, teste du 01 au
+// 21/10, 124 tournees, top 20) : 10 x -> scores des 200 meilleurs entre 98,0 et 99,3,
+// 31,7 % d'acheteurs, 463 TND ; 40 x -> 86,9 a 95,3, 31,9 % d'acheteurs, 473 TND.
+// Limite au mode dashboard_today : le plan V2 et le filtrage Python gardent 10 x.
+const DASHBOARD_VISIT_SCORE_LIFT_MAX = 40
+
 function computeSalesVisitScore(input = {}, context = {}) {
   const objectiveMode = String(context.objectiveMode || 'balanced').trim().toLowerCase()
   const weights = resolveSalesScoreWeightSet(objectiveMode)
   const reference = context.predictionReference || null
+  const maxLift = objectiveMode === 'dashboard_today' ? DASHBOARD_VISIT_SCORE_LIFT_MAX : undefined
   const expectedCa = Math.max(0, Number(input.predicted_ca) || 0)
   // Proba sur une echelle 0..100 : brute (ancien modele) ou "x la moyenne" (reference).
   const purchaseSignalPct = reference
-    ? liftSignal(input.purchase_probability, reference.purchase_probability_pct) * 100
+    ? liftSignal(input.purchase_probability, reference.purchase_probability_pct, maxLift) * 100
     : (Number(input.purchase_probability) || 0)
 
   const rawValues = {
     expected_ca: reference
-      ? liftSignal(expectedCa, reference.expected_ca)
+      ? liftSignal(expectedCa, reference.expected_ca, maxLift)
       : interpolateThresholds(expectedCa, SALES_EXPECTED_CA_THRESHOLDS),
     purchase_signal: clamp(
       ((purchaseSignalPct * 0.75) +

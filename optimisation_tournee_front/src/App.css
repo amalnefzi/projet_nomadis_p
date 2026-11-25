@@ -7,11 +7,14 @@
 }
 
 .nomadis-filter-input {
-  padding: 10px 12px;
+  padding: 8px 10px;
+  min-height: 36px;
+  min-width: 0;
+  width: 100%;
   border-radius: 10px;
   border: 1.5px solid #e4e7ec;
   background: #f9fafb;
-  font-size: 14px;
+  font-size: 12px;
   color: #1e1b2e;
   transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
 }
@@ -24,11 +27,13 @@
   outline: none;
   border-color: var(--clediss-purple);
   background: #ffffff;
-  box-shadow: 0 0 0 3px rgba(124, 58, 237, 0.14);
+  box-shadow: 0 0 0 3px rgba(73, 65, 230, 0.14);
 }
 
 .nomadis-segmented {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   justify-self: start;
   gap: 2px;
   padding: 3px;
@@ -38,11 +43,12 @@
 }
 
 .nomadis-segmented button {
-  padding: 9px 18px;
+  padding: 7px 13px;
+  min-height: 32px;
   border-radius: 9px;
   border: none;
   font-weight: 600;
-  font-size: 14px;
+  font-size: 12px;
   cursor: pointer;
   transition: background 0.15s, color 0.15s, box-shadow 0.15s;
   background: transparent;
@@ -59,7 +65,7 @@
   position: relative;
   overflow: hidden;
   background-color: white;
-  padding: 22px 20px 20px;
+  padding: 15px 16px;
   border-radius: 14px;
   border: 1px solid #eef0f4;
   box-shadow: 0 1px 2px rgba(16, 24, 40, 0.04);
@@ -89,8 +95,253 @@
 }
 
 .nomadis-stat-value {
-  margin: 10px 0 0 0;
-  font-size: 30px;
+  margin: 6px 0 0 0;
+  font-size: 19px;
   font-weight: 800;
   letter-spacing: -0.01em;
+}
+
+/* Prediction chargement IA — carte compacte, tokens light / dark */
+.ai-load-card {
+  --ai-bg: #ffffff;
+  --ai-surface: #f8f7fc;
+  --ai-surface-hover: #f2effb;
+  --ai-border: #eceaf3;
+  --ai-text: var(--clediss-text-dark);
+  --ai-muted: #6b6880;
+  --ai-accent: var(--clediss-purple);
+  --ai-accent-soft: rgba(73, 65, 230, 0.1);
+  --ai-track: #ebe8f4;
+  --ai-shadow: 0 1px 2px rgba(16, 24, 40, 0.04), 0 4px 14px rgba(16, 24, 40, 0.04);
+
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--ai-border);
+  background: var(--ai-bg);
+  color: var(--ai-text);
+  box-shadow: var(--ai-shadow);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .ai-load-card {
+    --ai-bg: var(--clediss-navy);
+    --ai-surface: #1a1d38;
+    --ai-surface-hover: #212546;
+    --ai-border: #262a4a;
+    --ai-text: #ecebf5;
+    --ai-muted: #9c9ab8;
+    --ai-accent: #958ff6;
+    --ai-accent-soft: rgba(149, 143, 246, 0.14);
+    --ai-track: #2a2e52;
+    --ai-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 18px rgba(0, 0, 0, 0.25);
+  }
+}
+
+:root[data-theme="dark"] .ai-load-card {
+  --ai-bg: var(--clediss-navy);
+  --ai-surface: #1a1d38;
+  --ai-surface-hover: #212546;
+  --ai-border: #262a4a;
+  --ai-text: #ecebf5;
+  --ai-muted: #9c9ab8;
+  --ai-accent: #958ff6;
+  --ai-accent-soft: rgba(149, 143, 246, 0.14);
+  --ai-track: #2a2e52;
+  --ai-shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 6px 18px rgba(0, 0, 0, 0.25);
+}
+
+.ai-load-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--ai-border);
+}
+
+.ai-load-heading {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ai-load-heading-text {
+  min-width: 0;
+}
+
+.ai-load-badge {
+  flex-shrink: 0;
+  display: inline-grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 9px;
+  background: var(--clediss-gradient);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.ai-load-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.3;
+  color: var(--ai-text);
+}
+
+.ai-load-subtitle {
+  margin: 2px 0 0;
+  font-size: 12px;
+  line-height: 1.35;
+  color: var(--ai-muted);
+}
+
+.ai-load-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.ai-load-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--ai-border);
+  background: var(--ai-surface);
+  color: var(--ai-muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ai-load-chip strong {
+  color: var(--ai-text);
+  font-size: 12px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-load-chip-accent {
+  border-color: transparent;
+  background: var(--ai-accent-soft);
+  color: var(--ai-accent);
+}
+
+.ai-load-chip-accent strong {
+  color: var(--ai-accent);
+}
+
+.ai-load-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding-right: 4px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--ai-track) transparent;
+}
+
+.ai-load-row {
+  display: grid;
+  grid-template-columns: 22px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--ai-border);
+  background: var(--ai-surface);
+  transition: background 0.15s, border-color 0.15s;
+}
+
+.ai-load-row:hover {
+  background: var(--ai-surface-hover);
+  border-color: var(--ai-accent-soft);
+}
+
+.ai-load-rank {
+  display: inline-grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 7px;
+  background: var(--ai-bg);
+  border: 1px solid var(--ai-border);
+  color: var(--ai-muted);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-load-info {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ai-load-name {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ai-text);
+}
+
+.ai-load-meta {
+  font-size: 11.5px;
+  color: var(--ai-muted);
+}
+
+.ai-load-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--ai-track);
+  overflow: hidden;
+}
+
+.ai-load-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--clediss-gradient-flat);
+}
+
+.ai-load-qty {
+  min-width: 48px;
+  padding: 3px 8px;
+  border-radius: 8px;
+  background: var(--ai-accent-soft);
+  color: var(--ai-accent);
+  font-size: 12px;
+  font-weight: 700;
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.ai-load-qty small {
+  margin-left: 3px;
+  font-size: 11.5px;
+  font-weight: 600;
+  opacity: 0.8;
+}
+
+.ai-load-empty {
+  padding: 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--ai-border);
+  color: var(--ai-muted);
+  font-size: 12px;
+  text-align: center;
 }

@@ -1,0 +1,36 @@
+# Deploiement complet sur ce poste : a combiner avec docker-compose.yml.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.deploy.yml up -d --build
+#
+# Ajoute l'interface (Nginx, port 8080) et relie les services a la base MySQL
+# et a Ollama qui tournent sur la machine hote, hors de Docker.
+services:
+  ai:
+    environment:
+      DB_HOST: host.docker.internal
+      OLLAMA_BASE_URL: http://host.docker.internal:11434
+      # Dans Docker, la reconstruction du feature store (~1,3 million de lignes) depasse
+      # les 30 minutes par defaut : elle etait abandonnee puis relancee en boucle.
+      NOMADIS_FEATURE_STORE_BUILD_TIMEOUT_SECONDS: "7200"
+      NOMADIS_FEATURE_STORE_INSERT_BATCH_SIZE: "5000"
+    # Un petit init recupere les processus termines et transmet l'arret au service.
+    init: true
+    restart: unless-stopped
+
+  api:
+    environment:
+      DB_HOST: host.docker.internal
+      # 8080 : interface deployee ; 5173 : interface de developpement (npm run dev).
+      CORS_ORIGIN: http://localhost:8080,http://localhost:5173
+    restart: unless-stopped
+
+  front:
+    build:
+      context: ./optimisation_tournee_front
+      args:
+        VITE_API_URL: http://localhost:5000
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped

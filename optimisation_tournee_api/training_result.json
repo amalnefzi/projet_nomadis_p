@@ -1,0 +1,97 @@
+{
+  "status": "success",
+  "trained_at": "2026-10-23T21:46:25.246840+00:00",
+  "artifacts_dir": "C:\\Users\\asus\\Desktop\\Projet_Nomadis_HEAD_BASE\\optimisation_tournee_api",
+  "training_data_cutoff": "2026-10-21",
+  "final_model": {
+    "refit_on_full_data": true,
+    "data_cutoff": "2026-10-21",
+    "validation_data_cutoff": "2026-08-15",
+    "rows": 814680,
+    "consistency": {
+      "passed": true,
+      "failed_checks": [],
+      "checks": {
+        "buyers_ratio": {
+          "value": 1.0004,
+          "bounds": [
+            0.8,
+            1.25
+          ],
+          "ok": true
+        },
+        "rank_correlation": {
+          "value": 0.9568,
+          "min": 0.9,
+          "ok": true
+        },
+        "mean_probability_ratio": {
+          "value": 1.0031,
+          "bounds": [
+            0.8,
+            1.25
+          ],
+          "ok": true
+        },
+        "ca_median_ratio": {
+          "value": 1.0016,
+          "bounds": [
+            0.67,
+            1.5
+          ],
+          "ok": true
+        }
+      }
+    }
+  },
+  "comparison": {
+    "mode": "shared_holdout",
+    "status": "ok",
+    "production_data_cutoff": null,
+    "window_start": "2026-08-15",
+    "window_end": "2026-10-21"
+  },
+  "holdout_window": {
+    "start_date": "2026-08-15",
+    "end_date": "2026-10-21"
+  },
+  "train_rows": 651744,
+  "test_rows": 162936,
+  "production_models_found": false,
+  "feature_schema_version": "sha1:ce1ec1157054110cd628",
+  "current_model": null,
+  "candidate_model": {
+    "purchase_probability": {
+      "comparable_count": 162936,
+      "positive_count": 5243,
+      "negative_count": 157693,
+      "auc": 0.893411,
+      "logloss": 0.093427,
+      "bias": -0.006718
+    },
+    "ca_if_buy": {
+      "comparable_count": 5243,
+      "mae": 41.991484,
+      "rmse": 74.943123,
+      "bias": -20.55015,
+      "mape_valid_count": 5243,
+      "mape": 61.085982,
+      "served_by_model": true
+    },
+    "quantity_if_buy": {
+      "comparable_count": 5243,
+      "mae": 2.017521,
+      "rmse": 3.828638,
+      "bias": -0.850636,
+      "mape_valid_count": 5243,
+      "mape": 68.873988,
+      "served_by_model": true
+    }
+  },
+  "purchase_calibration": {
+    "applied": false,
+    "method": "unweighted_logloss",
+    "expected_to_actual_buyers_ratio": 0.7912,
+    "brier": 0.0235
+  }
+}

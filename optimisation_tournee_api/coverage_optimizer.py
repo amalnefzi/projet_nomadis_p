@@ -25,6 +25,11 @@ DEFAULT_DRIVE_SPEED_KMH = 30.0
 DEFAULT_STOP_HANDLING_MINUTES = 5.0
 RATIO_SCALE = 100
 GREEDY_CP_SAT_CANDIDATE_THRESHOLD = 150_000
+# Recouvrement : au-dela de ce nombre de couples client-creneau, CP-SAT ne trouve plus de
+# solution dans le budget (mesure : ~25 000 couples -> solution, ~72 000 -> aucune), alors
+# que le modele coute ~14 s a construire et a resoudre. On passe directement au plan glouton
+# (le meme que celui deja utilise en repli quand CP-SAT ne trouve rien).
+RECOVERY_CP_SAT_CANDIDATE_THRESHOLD = 40_000
 RECOVERY_DEFAULT_SOLVER_SECONDS = 8.0
 CAPACITY_MODE_VALIDATED_VISIT = "validated_visit_capacity"
 CAPACITY_MODE_SALES_PROXY = "sales_activity_proxy"
@@ -2675,6 +2680,7 @@ def normalize_payload(payload: dict[str, Any]) -> dict[str, Any]:
 
 def build_slots(payload: dict[str, Any]) -> list[NormalizedSlot]:
     slots: list[NormalizedSlot] = []
+    sales_mode = is_sales_coverage_mode(payload)
     for commercial in payload["commercials"]:
         for date_iso in commercial["available_dates"]:
             requested_max_visits = commercial["max_visits_by_date"].get(date_iso, payload["default_max_visits_per_slot"])
@@ -2792,7 +2798,8 @@ def build_slots(payload: dict[str, Any]) -> list[NormalizedSlot]:
                     commercial.get("adjustment_reason_by_date", {}).get(date_iso) or
                     "user_range_accepted"
                 ).strip() or "user_range_accepted",
-                max_load_units=max(0.0, _safe_float(max_load_units, 0.0)) or None,
+                # Capacite camion : marchandise, donc uniquement en tournee de vente.
+                max_load_units=(max(0.0, _safe_float(max_load_units, 0.0)) or None) if sales_mode else None,
                 historical_soft_capacity=historical_soft_capacity,
                 sales_activity_proxy_per_day=sales_activity_proxy_per_day,
                 sales_proxy_source=str(
@@ -5528,6 +5535,9 @@ def build_coverage_cp_sat_model_artifacts(
     slot_load_units_vars: dict[str, Any] = {}
     slot_route_minutes_vars: dict[str, Any] = {}
     slot_ca_vars: dict[str, Any] = {}
+    # Le CA minimum par creneau ne concerne que la tournee de vente : en recouvrement
+    # on parle d'encaissement, donc ni variable de CA ni contrainte associee.
+    ca_constraints_active = is_sales_coverage_mode(payload)
     target_collection_effective_var = None
     target_collection_assigned_var = None
     target_collection_gap_vars: dict[tuple[str, str], Any] = {}
@@ -5616,6 +5626,10 @@ def build_coverage_cp_sat_model_artifacts(
             route_minutes_var = model.NewIntVar(0, max(0, route_minutes_limit), f"route_minutes_{slot.slot_id}")
             slot_route_minutes_vars[slot.slot_id] = route_minutes_var
             builder.register_int_var(("route_minutes", slot.slot_id), 0, max(0, route_minutes_limit), route_minutes_var)
+
+        if not ca_constraints_active:
+            slot_shortfall_vars[slot.slot_id] = None
+            continue
 
         max_ca_limit = max(
             0,
@@ -5754,39 +5768,40 @@ def build_coverage_cp_sat_model_artifacts(
                 "slot_route_minutes_capacity"
             )
 
-        ca_var = slot_ca_vars[slot.slot_id]
-        builder.add_linear_constraint(
-            [(("ca", slot.slot_id), ca_var, 1)] + [
-                (("x", unique_assignments[candidate_index]["client_id"], unique_assignments[candidate_index]["slot_id"]), x_vars_by_index[candidate_index], -int(unique_assignments[candidate_index]["predicted_ca_cents"] or 0))
-                for candidate_index in slot_candidate_indexes
-            ],
-            "==",
-            0,
-            "slot_ca_balance"
-        )
-
-        min_ca_cents = int(round(slot.min_ca * 100))
-        if payload["strict_ca"]:
+        if ca_constraints_active:
+            ca_var = slot_ca_vars[slot.slot_id]
             builder.add_linear_constraint(
-                [(("ca", slot.slot_id), ca_var, 1)],
-                ">=",
-                min_ca_cents,
-                "slot_ca_minimum"
-            )
-        else:
-            shortfall_var = slot_shortfall_vars[slot.slot_id]
-            builder.add_linear_constraint(
-                [(("ca_shortfall", slot.slot_id), shortfall_var, 1), (("ca", slot.slot_id), ca_var, 1)],
-                ">=",
-                min_ca_cents,
-                "slot_ca_shortfall_floor"
-            )
-            builder.add_linear_constraint(
-                [(("ca_shortfall", slot.slot_id), shortfall_var, 1)],
-                ">=",
+                [(("ca", slot.slot_id), ca_var, 1)] + [
+                    (("x", unique_assignments[candidate_index]["client_id"], unique_assignments[candidate_index]["slot_id"]), x_vars_by_index[candidate_index], -int(unique_assignments[candidate_index]["predicted_ca_cents"] or 0))
+                    for candidate_index in slot_candidate_indexes
+                ],
+                "==",
                 0,
-                "slot_ca_shortfall_non_negative"
+                "slot_ca_balance"
             )
+
+            min_ca_cents = int(round(slot.min_ca * 100))
+            if payload["strict_ca"]:
+                builder.add_linear_constraint(
+                    [(("ca", slot.slot_id), ca_var, 1)],
+                    ">=",
+                    min_ca_cents,
+                    "slot_ca_minimum"
+                )
+            else:
+                shortfall_var = slot_shortfall_vars[slot.slot_id]
+                builder.add_linear_constraint(
+                    [(("ca_shortfall", slot.slot_id), shortfall_var, 1), (("ca", slot.slot_id), ca_var, 1)],
+                    ">=",
+                    min_ca_cents,
+                    "slot_ca_shortfall_floor"
+                )
+                builder.add_linear_constraint(
+                    [(("ca_shortfall", slot.slot_id), shortfall_var, 1)],
+                    ">=",
+                    0,
+                    "slot_ca_shortfall_non_negative"
+                )
 
         slot_target = max(0, _safe_int(slot_targets.get(slot.slot_id), 0))
         slot_soft_capacity = max(1, _safe_int(slot_soft_capacities.get(slot.slot_id), 0) or resolve_slot_soft_capacity(slot))
@@ -6056,7 +6071,11 @@ def build_coverage_cp_sat_model_artifacts(
         ))),
         "num_search_workers": max(1, min(8, 4)),
         "random_seed": None,
-        "relative_gap_limit": None,
+        # Arret anticipe : des que la solution est prouvee a moins de N % de l'optimum,
+        # inutile de consommer tout le budget. 0 / absent = comportement historique.
+        "relative_gap_limit": (
+            _safe_float(raw_payload.get("solver_relative_gap"), 0.0) or None
+        ),
         "absolute_gap_limit": None,
         "search_branching": None,
         "cp_model_presolve": None,
@@ -6542,7 +6561,11 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
         candidate_indexes_started_at = time.perf_counter()
         append_solver_direct_stage("python_solver_build_candidate_indexes", candidate_indexes_started_at)
         select_strategy_started_at = time.perf_counter()
-        if len(assignments) > GREEDY_CP_SAT_CANDIDATE_THRESHOLD:
+        recovery_cp_sat_too_large = (
+            not is_sales_coverage_mode(payload) and
+            len(assignments) > RECOVERY_CP_SAT_CANDIDATE_THRESHOLD
+        )
+        if len(assignments) > GREEDY_CP_SAT_CANDIDATE_THRESHOLD or recovery_cp_sat_too_large:
             debug_path["solver_function"] = "solve_greedy_capacity_plan"
             debug_path["cp_sat_candidate_threshold_reached"] = True
             solver_selection["selected_solver"] = "solve_greedy_capacity_plan"
@@ -6616,6 +6639,8 @@ def solve_coverage_plan(raw_payload: dict[str, Any]) -> dict[str, Any]:
             solver.parameters.max_time_in_seconds = cp_sat_artifacts.solver_parameters["max_time_in_seconds"]
             solver.parameters.num_search_workers = cp_sat_artifacts.solver_parameters["num_search_workers"]
             solver.parameters.log_search_progress = cp_sat_artifacts.solver_parameters["log_search_progress"]
+            if cp_sat_artifacts.solver_parameters.get("relative_gap_limit"):
+                solver.parameters.relative_gap_limit = float(cp_sat_artifacts.solver_parameters["relative_gap_limit"])
             solver_selection["search_budget_seconds"] = solver.parameters.max_time_in_seconds
 
             solve_started_at = time.perf_counter()

@@ -148,19 +148,55 @@ def build_valid_sales_document_filters(entete_alias='e', client_alias=None):
     return "\n              AND ".join(filters)
 
 
+def build_document_date_sql(column='e.date'):
+    """Date d'un document ERP (colonne texte) -> DATETIME, NULL si invalide.
+
+    L'ERP a change de format : 'AAAA-MM-JJ' jusqu'a fin 2025, puis
+    'AAAA-MM-JJ HH:MM:SS'. N'accepter que le second faisait ignorer tout
+    l'historique 2023-2025 a l'entrainement. Les dates impossibles
+    ('0000-00-00', '2025-02-29'...) restent NULL (STR_TO_DATE les rejette).
+    """
+    return f"""CASE
+                    WHEN {column} REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}$'
+                         AND {column} <> '0000-00-00 00:00:00'
+                    THEN STR_TO_DATE({column}, '%Y-%m-%d %H:%i:%s')
+                    WHEN {column} REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}$'
+                         AND {column} <> '0000-00-00'
+                    THEN STR_TO_DATE({column}, '%Y-%m-%d')
+                    ELSE NULL
+                END"""
+
+
+def resolve_history_start_date():
+    """Debut de l'historique de ventes utilise par l'IA (IA_HISTORY_START_DATE, AAAA-MM-JJ).
+
+    Vide = tout l'historique. Backtest dist_demo (entraine au 30/09/2026, teste du 1er au
+    21/10) : 3 ans d'historique ou 12 mois glissants n'ameliorent pas le modele et degradent
+    le CA journalier prevu (erreur mediane 26 % contre 14 % depuis le 01/12/2025).
+    """
+    raw = str(os.getenv('IA_HISTORY_START_DATE') or '').strip()
+    if not raw:
+        return None
+    parsed = pd.to_datetime(raw, format='%Y-%m-%d', errors='coerce')
+    if pd.isna(parsed):
+        raise RuntimeError(f"IA_HISTORY_START_DATE invalide: {raw!r}. Utilisez le format YYYY-MM-DD.")
+    return pd.Timestamp(parsed).normalize()
+
+
+def build_history_start_sql_condition(column):
+    start = resolve_history_start_date()
+    if start is None:
+        return ''
+    return f"AND DATE({column}) >= '{start.date().isoformat()}'"
+
+
 def get_base_dataset_query():
     return """
         WITH doc_base AS (
             SELECT
                 TRIM(e.client_code) AS client_code,
                 e.code AS doc_code,
-                CASE
-                    WHEN e.date REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
-                         AND e.date <> '0000-00-00 00:00:00'
-                         AND e.date <> '0000-00-00'
-                    THEN STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s')
-                    ELSE NULL
-                END AS date_valide,
+                __DOCUMENT_DATE__ AS date_valide,
                 COALESCE(c.region, 'Inconnu') AS region,
                 COALESCE(c.delegation, 'Inconnue') AS delegation,
                 COALESCE(c.routing_code, 'Inconnue') AS routing_code,
@@ -182,7 +218,7 @@ def get_base_dataset_query():
                 SUM(COALESCE(l.quantite, 0)) AS qte_doc,
                 COUNT(*) AS line_items_doc,
                 COUNT(DISTINCT CASE
-                    WHEN COALESCE(NULLIF(TRIM(l.produit_code), ''), '') <> '' THEN l.produit_code
+                    WHEN COALESCE(NULLIF(TRIM(l.produit_code), ''), '') <> '' THEN BINARY l.produit_code
                     ELSE NULL
                 END) AS product_refs_doc
             FROM lignecommercials l
@@ -206,6 +242,7 @@ def get_base_dataset_query():
         LEFT JOIN line_stats ls ON d.doc_code = ls.doc_code
         WHERE d.date_valide IS NOT NULL
           AND YEAR(d.date_valide) >= 2001
+          __HISTORY_START__
         GROUP BY
             d.client_code,
             DATE(d.date_valide),
@@ -216,7 +253,9 @@ def get_base_dataset_query():
             d.home_commercial,
             d.potentiel
         ORDER BY d.client_code, date_doc
-    """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c'))
+    """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c')).replace(
+        '__DOCUMENT_DATE__', build_document_date_sql('e.date')
+    ).replace('__HISTORY_START__', build_history_start_sql_condition('d.date_valide'))
 
 
 def get_assignment_dataset_query():
@@ -229,13 +268,7 @@ def get_assignment_dataset_query():
         FROM (
             SELECT
                 TRIM(e.client_code) AS client_code,
-                CASE
-                    WHEN e.date REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
-                         AND e.date <> '0000-00-00 00:00:00'
-                         AND e.date <> '0000-00-00'
-                    THEN STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s')
-                    ELSE NULL
-                END AS date_valide,
+                __DOCUMENT_DATE__ AS date_valide,
                 COALESCE(
                     NULLIF(TRIM(e.commercial_code), ''),
                     NULLIF(TRIM(e.user_code), ''),
@@ -253,6 +286,7 @@ def get_assignment_dataset_query():
         ) t
         WHERE t.date_valide IS NOT NULL
           AND YEAR(t.date_valide) >= 2001
+          __HISTORY_START__
           AND t.commercial_code <> 'Inconnu'
         GROUP BY
             t.client_code,
@@ -260,7 +294,9 @@ def get_assignment_dataset_query():
             DAYOFWEEK(t.date_valide) - 1,
             t.commercial_code
         ORDER BY t.client_code, date_doc
-    """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c'))
+    """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c')).replace(
+        '__DOCUMENT_DATE__', build_document_date_sql('e.date')
+    ).replace('__HISTORY_START__', build_history_start_sql_condition('t.date_valide'))
 
 
 def get_preferences_query(cutoff_date):
@@ -269,25 +305,21 @@ def get_preferences_query(cutoff_date):
         SELECT
             t.client_code,
             COALESCE(t.produit_code, 'Divers') AS produit_code,
-            COALESCE(t.produit_code, 'Divers') AS produit_nom,
+            COALESCE(MAX(t.produit_nom), t.produit_code, 'Divers') AS produit_nom,
             SUM(t.quantite) / NULLIF(COUNT(DISTINCT t.doc_code), 0) AS qte_moyenne
         FROM (
             SELECT
                 TRIM(e.client_code) AS client_code,
                 e.code AS doc_code,
                 COALESCE(p.sousfamille_code, 'Divers') AS produit_code,
+                NULLIF(TRIM(sf.libelle), '') AS produit_nom,
                 COALESCE(l.quantite, 0) AS quantite,
-                CASE
-                    WHEN e.date REGEXP '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}} [0-9]{{2}}:[0-9]{{2}}:[0-9]{{2}}$'
-                         AND e.date <> '0000-00-00 00:00:00'
-                         AND e.date <> '0000-00-00'
-                    THEN DATE(STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s'))
-                    ELSE NULL
-                END AS date_valide
+                DATE({build_document_date_sql('e.date')}) AS date_valide
             FROM lignecommercials l
             JOIN entetecommercials e ON l.entetecommercial_code = e.code
             JOIN clients c ON e.client_code = c.code
             JOIN produits p ON l.produit_code = p.code
+            LEFT JOIN sousfamilles sf ON sf.code = p.sousfamille_code
             WHERE e.type IN ('facture', 'bl', 'blf')
               AND e.net_a_payer > 0
               AND e.client_code IS NOT NULL
@@ -297,6 +329,7 @@ def get_preferences_query(cutoff_date):
         ) t
         WHERE t.date_valide IS NOT NULL
           AND YEAR(t.date_valide) >= 2001
+          {build_history_start_sql_condition('t.date_valide')}
           AND t.date_valide <= DATE('{cutoff_sql}')
         GROUP BY t.client_code, t.produit_code
     """

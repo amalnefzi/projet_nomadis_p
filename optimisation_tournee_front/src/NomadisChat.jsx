@@ -3,6 +3,14 @@ import apiClient from './apiClient'
 import { prepareChatTurn } from './nomadisChatConversation.js'
 import './NomadisChat.css'
 
+function BotIcon({ className = '' }) {
+  return <svg className={className} viewBox="0 0 32 32" fill="none" aria-hidden="true" focusable="false">
+    <path d="M7 6.5h18a4 4 0 0 1 4 4v9a4 4 0 0 1-4 4h-8.2l-5.6 4.4a.8.8 0 0 1-1.3-.6v-3.8H7a4 4 0 0 1-4-4v-9a4 4 0 0 1 4-4Z" fill="currentColor" opacity=".96" />
+    <path d="M16 10.2l1.35 3.15 3.15 1.35-3.15 1.35L16 19.2l-1.35-3.15L11.5 14.7l3.15-1.35L16 10.2Z" fill="var(--chat-icon-spark, #332bcf)" />
+    <circle cx="22.3" cy="11.6" r="1.05" fill="var(--chat-icon-spark, #332bcf)" opacity=".75" />
+  </svg>
+}
+
 function chatErrorMessage(error) {
   if (error.response?.status === 404) return 'Le serveur Node utilise une ancienne version. Redémarrez node server.js depuis le dossier actuel du projet.'
   return error.response?.data?.message || 'Impossible de joindre le serveur du projet. Vérifiez que Node est démarré.'
@@ -100,7 +108,8 @@ export default function NomadisChat() {
   return <div className="nomadis-chat">
     {open && <section id="nomadis-chat-panel" className="nomadis-chat-panel" aria-label="Assistant Nomadis">
       <header className="nomadis-chat-header">
-        <div><strong>Assistant Nomadis</strong><small>{service?.ready ? `Local · ${service.model}` : 'Assistant local'}</small></div>
+        <span className="nomadis-chat-avatar"><BotIcon /></span>
+        <div><strong>Assistant Nomadis</strong><small><i className={'nomadis-chat-dot' + (service?.ready ? ' is-ready' : '')} aria-hidden="true" />{service?.ready ? `En ligne · ${service.model}` : 'Assistant local'}</small></div>
         <button type="button" onClick={() => setOpen(false)} aria-label="Fermer l’assistant">×</button>
       </header>
       <div className="nomadis-chat-toolbar">
@@ -122,7 +131,7 @@ export default function NomadisChat() {
           {message.sources?.length > 0 && <small>Sources : {message.sources.map(source => source.label).join(' · ')}</small>}
           {message.partial && <small>Données partielles : précisez la question pour obtenir davantage de détails.</small>}
         </article>)}
-        {pending && <p>Nomadis prépare sa réponse…</p>}
+        {pending && <p className="nomadis-chat-typing" role="status"><span className="nomadis-chat-dots" aria-hidden="true"><i /><i /><i /></span>Nomadis prépare sa réponse…</p>}
         <div ref={scrollEnd} />
       </div>
       {service && !service.ready && <p className="nomadis-chat-notice">{service.message}</p>}
@@ -137,6 +146,10 @@ export default function NomadisChat() {
       </form>
     </section>}
     <button type="button" className="nomadis-chat-toggle" aria-expanded={open} aria-controls="nomadis-chat-panel"
-      onClick={() => setOpen(value => !value)}>{open ? 'Fermer' : 'Assistant Nomadis'}</button>
+      aria-label={open ? 'Fermer l’assistant Nomadis' : 'Ouvrir l’assistant Nomadis'}
+      onClick={() => setOpen(value => !value)}>
+      {open ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18" /></svg> : <BotIcon className="nomadis-chat-toggle-icon" />}
+      {!open && <span className="nomadis-chat-toggle-label">Assistant</span>}
+    </button>
   </div>
 }

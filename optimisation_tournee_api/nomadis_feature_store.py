@@ -12,6 +12,8 @@ from nomadis_feature_engineering import (
     FEATURE_SCHEMA_VERSION,
     MAIN_CATEGORICAL_COLUMNS,
     build_canonical_feature_bundle,
+    build_document_date_sql,
+    build_history_start_sql_condition,
     build_valid_sales_document_filters,
     resolve_feature_store_serving_horizon_end_date,
     resolve_serving_data_upper_bound_date,
@@ -32,6 +34,12 @@ FEATURE_STORE_INSERT_BATCH_SIZE = max(
 FEATURE_STORE_CLEANUP_BATCH_SIZE = max(
     1,
     int(os.getenv('NOMADIS_FEATURE_STORE_CLEANUP_BATCH_SIZE', '5000') or '5000')
+)
+# Le store est reconstruit quand son horizon de service ne couvre plus que ce nombre
+# de jours apres aujourd'hui (environ une fois par mois au lieu de chaque jour).
+FEATURE_STORE_HORIZON_REFRESH_MARGIN_DAYS = max(
+    1,
+    int(os.getenv('NOMADIS_FEATURE_STORE_HORIZON_REFRESH_MARGIN_DAYS', '90') or '90')
 )
 
 FEATURE_STORE_BASE_COLUMNS = [
@@ -74,12 +82,72 @@ def _serialize_json(value):
     return json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':'))
 
 
-def build_feature_store_source_summary(engine, reference_now=None, target_date=None):
+import threading
+import time
+
+# L'empreinte des donnees sources (agregat sur toute la table des ventes, ~0,25 s) etait
+# recalculee a CHAQUE prediction ; un plan sur 14 jours l'executait 14 fois de suite. Un
+# resultat de quelques secondes suffit : une nouvelle vente est prise en compte au plus
+# FEATURE_STORE_SUMMARY_CACHE_SECONDS plus tard. 0 desactive le cache.
+FEATURE_STORE_SUMMARY_CACHE_SECONDS = max(0.0, float(os.getenv('FEATURE_STORE_SUMMARY_CACHE_SECONDS', '10') or 0))
+# Sur la base actuelle cet agregat prend ~4 s (et non plus 0,25 s) : il dominait le temps
+# de generation d'un plan. Avec allow_stale=True (chemin des requetes de prediction), un
+# resultat expire mais age de moins de FEATURE_STORE_SUMMARY_MAX_STALE_SECONDS est servi
+# tout de suite et recalcule en arriere-plan. Les reconstructions du store (scheduler,
+# train_auto) gardent allow_stale=False : elles attendent toujours une empreinte fraiche.
+FEATURE_STORE_SUMMARY_MAX_STALE_SECONDS = max(0.0, float(os.getenv('FEATURE_STORE_SUMMARY_MAX_STALE_SECONDS', '3600') or 0))
+_source_summary_cache = {}
+_source_summary_cache_lock = threading.Lock()
+_source_summary_refreshing = set()
+
+
+def _refresh_source_summary_in_background(engine, cache_key, source_upper_bound):
+    with _source_summary_cache_lock:
+        if cache_key in _source_summary_refreshing:
+            return
+        _source_summary_refreshing.add(cache_key)
+
+    def _run():
+        try:
+            row = _query_source_summary_row(engine, source_upper_bound)
+            with _source_summary_cache_lock:
+                _source_summary_cache[cache_key] = (time.monotonic(), row)
+        except Exception:
+            # La prochaine requete retentera ; la valeur en cache reste servie d'ici la.
+            pass
+        finally:
+            with _source_summary_cache_lock:
+                _source_summary_refreshing.discard(cache_key)
+
+    threading.Thread(target=_run, name='feature-store-summary-refresh', daemon=True).start()
+
+
+def build_feature_store_source_summary(engine, reference_now=None, target_date=None, allow_stale=False):
     source_upper_bound = pd.Timestamp(resolve_serving_data_upper_bound_date(reference_now)).normalize()
     serving_horizon_end = pd.Timestamp(
         resolve_feature_store_serving_horizon_end_date(reference_now, target_date=target_date)
     ).normalize()
     row = None
+    cache_key = (id(engine), source_upper_bound.date().isoformat())
+    if FEATURE_STORE_SUMMARY_CACHE_SECONDS > 0:
+        with _source_summary_cache_lock:
+            cached = _source_summary_cache.get(cache_key)
+        if cached:
+            age = time.monotonic() - cached[0]
+            if age < FEATURE_STORE_SUMMARY_CACHE_SECONDS:
+                row = cached[1]
+            elif allow_stale and age < FEATURE_STORE_SUMMARY_MAX_STALE_SECONDS:
+                row = cached[1]
+                _refresh_source_summary_in_background(engine, cache_key, source_upper_bound)
+    if row is None:
+        row = _query_source_summary_row(engine, source_upper_bound)
+        if FEATURE_STORE_SUMMARY_CACHE_SECONDS > 0:
+            with _source_summary_cache_lock:
+                _source_summary_cache[cache_key] = (time.monotonic(), row)
+    return _summary_from_row(row, source_upper_bound, serving_horizon_end)
+
+
+def _query_source_summary_row(engine, source_upper_bound):
     with engine.connect() as connection:
         row = connection.execute(text("""
             WITH source_rows AS (
@@ -87,13 +155,7 @@ def build_feature_store_source_summary(engine, reference_now=None, target_date=N
                     e.code AS doc_code,
                     TRIM(e.client_code) AS client_code,
                     CAST(COALESCE(e.net_a_payer, 0) AS DECIMAL(15,3)) AS net_a_payer,
-                    CASE
-                        WHEN e.date REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}$'
-                             AND e.date <> '0000-00-00 00:00:00'
-                             AND e.date <> '0000-00-00'
-                        THEN STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s')
-                        ELSE NULL
-                    END AS date_valide
+                    __DOCUMENT_DATE__ AS date_valide
                 FROM entetecommercials e
                 JOIN clients c ON e.client_code = c.code
                 WHERE e.type IN ('facture', 'bl', 'blf')
@@ -114,10 +176,17 @@ def build_feature_store_source_summary(engine, reference_now=None, target_date=N
             WHERE date_valide IS NOT NULL
               AND YEAR(date_valide) >= 2001
               AND DATE(date_valide) <= DATE(:source_upper_bound)
-        """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c'))), {
+              __HISTORY_START__
+        """.replace('__SALES_DOCUMENT_FILTERS__', build_valid_sales_document_filters('e', 'c')).replace(
+                '__DOCUMENT_DATE__', build_document_date_sql('e.date')
+            ).replace('__HISTORY_START__', build_history_start_sql_condition('date_valide'))), {
             'source_upper_bound': source_upper_bound.date().isoformat()
         }).mappings().first()
+    # dict simple : partage sans risque entre le thread de rafraichissement et les requetes.
+    return dict(row) if row is not None else None
 
+
+def _summary_from_row(row, source_upper_bound, serving_horizon_end):
     has_row = row is not None
     source_max_date = _to_iso_date(row['source_max_date']) if has_row else None
     summary = {
@@ -131,7 +200,12 @@ def build_feature_store_source_summary(engine, reference_now=None, target_date=N
         'total_net_amount': round(float(row['total_net_amount'] or 0.0), 3) if has_row else 0.0,
         'max_doc_code': str(row['max_doc_code'] or '').strip() if has_row else '',
     }
-    summary['watermark'] = f"sha1:{hashlib.sha1(_serialize_json(summary).encode('utf8')).hexdigest()[:20]}"
+    # L'empreinte ne depend que des ventes : avec les dates du jour, elle changeait chaque
+    # matin et declenchait une reconstruction complete (1,3 M lignes) sans nouvelle vente.
+    # L'horizon de service est surveille a part (feature_store_is_current).
+    data_fields = {key: value for key, value in summary.items()
+                   if key not in ('source_upper_bound_date', 'serving_horizon_end_date')}
+    summary['watermark'] = f"sha1:{hashlib.sha1(_serialize_json(data_fields).encode('utf8')).hexdigest()[:20]}"
     return summary
 
 
@@ -302,11 +376,23 @@ def feature_store_build_expired(state, reference_now=None):
 def feature_store_is_current(state, source_summary):
     if not state:
         return False
-    return (
+    return bool(
         state.get('active_feature_schema_version') == FEATURE_SCHEMA_VERSION and
         state.get('active_source_data_watermark') == source_summary.get('watermark') and
-        state.get('active_feature_state_version')
+        state.get('active_feature_state_version') and
+        _serving_horizon_still_ahead(state, source_summary)
     )
+
+
+def _serving_horizon_still_ahead(state, source_summary):
+    """Vrai tant que l'horizon du store depasse aujourd'hui d'au moins la marge."""
+    active_summary = state.get('active_source_summary') or {}
+    horizon_end = pd.to_datetime(active_summary.get('serving_horizon_end_date'), errors='coerce')
+    today = pd.to_datetime(source_summary.get('source_upper_bound_date'), errors='coerce')
+    if pd.isna(horizon_end) or pd.isna(today):
+        return True
+    margin = pd.Timedelta(days=FEATURE_STORE_HORIZON_REFRESH_MARGIN_DAYS)
+    return pd.Timestamp(horizon_end).normalize() >= pd.Timestamp(today).normalize() + margin
 
 
 def feature_store_covers_target_date(state, target_date):

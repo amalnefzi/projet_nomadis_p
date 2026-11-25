@@ -88,6 +88,25 @@ export default function TourRouteMap({
     return undefined
   }, [routePlan])
 
+  useEffect(() => {
+    const element = mapRef.current
+    if (!element || typeof ResizeObserver === 'undefined') return undefined
+    let frame
+    const observer = new ResizeObserver(entries => {
+      const { width, height: observedHeight } = entries[0].contentRect
+      if (width <= 0 || observedHeight <= 0) return
+      cancelAnimationFrame(frame)
+      frame = requestAnimationFrame(() => {
+        leafletMapRef.current?.invalidateSize({ pan: false, debounceMoveend: true })
+      })
+    })
+    observer.observe(element)
+    return () => {
+      observer.disconnect()
+      cancelAnimationFrame(frame)
+    }
+  }, [])
+
   const isEmpty = !routePlan?.origin && !(Array.isArray(routePlan?.orderedStops) && routePlan.orderedStops.length)
 
   return (

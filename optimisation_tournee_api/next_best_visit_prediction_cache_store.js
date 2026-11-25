@@ -242,54 +242,90 @@ async function upsertPredictionCacheRows(queryAsync, rows = [], connection = nul
   if (!normalizedRows.length) return
 
   await ensurePredictionCacheTables(queryAsync, connection)
+  // Meme ordre de cles pour toutes les ecritures : moins de verrous croises.
+  normalizedRows.sort((a, b) => `${a[0]}|${a[2]}`.localeCompare(`${b[0]}|${b[2]}`))
+  const writeChunks = () => insertPredictionCacheChunks(queryAsync, normalizedRows, connection)
+  // Hors transaction, les ecritures du cache passent une par une : plusieurs jours d'un
+  // plan ecrits en parallele provoquaient des deadlocks MySQL sur l'index unique.
+  if (connection) return writeChunks()
+  return runSerializedCacheWrite(writeChunks)
+}
+
+const MYSQL_DEADLOCK_ERRNO = 1213
+const MAX_DEADLOCK_RETRIES = 3
+let cacheWriteQueue = Promise.resolve()
+
+function runSerializedCacheWrite(task) {
+  const run = cacheWriteQueue.then(task, task)
+  cacheWriteQueue = run.catch(() => {})
+  return run
+}
+
+function isDeadlockError(error) {
+  return error?.errno === MYSQL_DEADLOCK_ERRNO || error?.code === 'ER_LOCK_DEADLOCK'
+}
+
+async function insertPredictionCacheChunks(queryAsync, normalizedRows, connection) {
   const insertChunkSize = 100
   for (let index = 0; index < normalizedRows.length; index += insertChunkSize) {
     const chunk = normalizedRows.slice(index, index + insertChunkSize)
-    const placeholders = chunk
-      .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
-      .join(', ')
-    await queryAsync(`
-      INSERT INTO ${PREDICTION_CACHE_TABLE} (
-        client_id,
-        client_code,
-        target_date,
-        model_version,
-        features_version,
-        source_data_version,
-        purchase_probability,
-        predicted_ca,
-        recommended_quantity,
-        model_confidence,
-        score,
-        vip,
-        predicted_ca_if_buy,
-        predicted_quantity_if_buy,
-        probability_model_only,
-        habit_score,
-        recency_score,
-        prediction_source,
-        prediction_payload_json,
-        python_meta_json,
-        computed_at
-      ) VALUES ${placeholders}
-      ON DUPLICATE KEY UPDATE
-        purchase_probability = VALUES(purchase_probability),
-        predicted_ca = VALUES(predicted_ca),
-        recommended_quantity = VALUES(recommended_quantity),
-        model_confidence = VALUES(model_confidence),
-        score = VALUES(score),
-        vip = VALUES(vip),
-        predicted_ca_if_buy = VALUES(predicted_ca_if_buy),
-        predicted_quantity_if_buy = VALUES(predicted_quantity_if_buy),
-        probability_model_only = VALUES(probability_model_only),
-        habit_score = VALUES(habit_score),
-        recency_score = VALUES(recency_score),
-        prediction_source = VALUES(prediction_source),
-        prediction_payload_json = VALUES(prediction_payload_json),
-        python_meta_json = VALUES(python_meta_json),
-        computed_at = VALUES(computed_at)
-    `, chunk.flat(), connection)
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        await insertPredictionCacheChunk(queryAsync, chunk, connection)
+        break
+      } catch (error) {
+        if (!isDeadlockError(error) || connection || attempt >= MAX_DEADLOCK_RETRIES) throw error
+        await new Promise(resolve => setTimeout(resolve, 50 * attempt + Math.floor(Math.random() * 50)))
+      }
+    }
   }
+}
+
+async function insertPredictionCacheChunk(queryAsync, chunk, connection) {
+  const placeholders = chunk
+    .map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .join(', ')
+  await queryAsync(`
+    INSERT INTO ${PREDICTION_CACHE_TABLE} (
+      client_id,
+      client_code,
+      target_date,
+      model_version,
+      features_version,
+      source_data_version,
+      purchase_probability,
+      predicted_ca,
+      recommended_quantity,
+      model_confidence,
+      score,
+      vip,
+      predicted_ca_if_buy,
+      predicted_quantity_if_buy,
+      probability_model_only,
+      habit_score,
+      recency_score,
+      prediction_source,
+      prediction_payload_json,
+      python_meta_json,
+      computed_at
+    ) VALUES ${placeholders}
+    ON DUPLICATE KEY UPDATE
+      purchase_probability = VALUES(purchase_probability),
+      predicted_ca = VALUES(predicted_ca),
+      recommended_quantity = VALUES(recommended_quantity),
+      model_confidence = VALUES(model_confidence),
+      score = VALUES(score),
+      vip = VALUES(vip),
+      predicted_ca_if_buy = VALUES(predicted_ca_if_buy),
+      predicted_quantity_if_buy = VALUES(predicted_quantity_if_buy),
+      probability_model_only = VALUES(probability_model_only),
+      habit_score = VALUES(habit_score),
+      recency_score = VALUES(recency_score),
+      prediction_source = VALUES(prediction_source),
+      prediction_payload_json = VALUES(prediction_payload_json),
+      python_meta_json = VALUES(python_meta_json),
+      computed_at = VALUES(computed_at)
+  `, chunk.flat(), connection)
 }
 
 async function readPredictionCacheStats(queryAsync) {

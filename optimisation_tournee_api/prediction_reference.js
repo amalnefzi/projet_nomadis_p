@@ -3,7 +3,9 @@
 // Seuils RELATIFS aux moyennes apprises par le modele.
 //
 // train_auto.py ecrit dans model_strategy.json un bloc "reference" : la probabilite
-// d'achat moyenne et le CA attendu moyen QUE DONNE CE MODELE sur des ventes non vues.
+// d'achat moyenne et le CA attendu moyen QUE DONNE CE MODELE sur la periode recente
+// (ventes non vues pour le modele d'examen ; incluses dans le refit pour le modele final,
+// voir reference.computed_on).
 // Au lieu de seuils fixes calibres a la main ("proba >= 50%", "CA >= 100 DT") qui ne
 // valent que pour une echelle de probabilites donnee, on compare chaque client a ces
 // moyennes. Un retrain sur d'autres donnees (ex. la vraie base) recale tout seul.
@@ -67,11 +69,13 @@ function loadPredictionReference(baseDir = __dirname) {
 }
 
 // 0..1 : 0 si nul, ~0.29 a la moyenne, ~0.58 a 3x, 1.0 a 10x la moyenne et au-dela.
-function liftSignal(value, referenceValue) {
+// maxLift : au-dela de maxLift fois la moyenne, signal plein (1). Par defaut le meme plafond
+// que le serving Python (parite verifiee par les tests).
+function liftSignal(value, referenceValue, maxLift = LIFT_SIGNAL_MAX) {
   const numeric = Number(value)
   const reference = Number(referenceValue)
   if (!Number.isFinite(numeric) || !Number.isFinite(reference) || reference <= 0 || numeric <= 0) return 0
-  return Math.min(1, Math.log1p(numeric / reference) / Math.log1p(LIFT_SIGNAL_MAX))
+  return Math.min(1, Math.log1p(numeric / reference) / Math.log1p(maxLift))
 }
 
 function purchaseLift(purchaseProbabilityPct, reference) {

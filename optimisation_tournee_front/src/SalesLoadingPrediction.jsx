@@ -1,7 +1,4 @@
-import {
-  formatSalesClientValue,
-  formatSalesProductPredictionSource
-} from './salesCoverageDetails.js'
+import { formatSalesClientValue } from './salesCoverageDetails.js'
 
 function resolveProductTitle(product = {}) {
   return product.productLabel || product.productCode || 'Produit non disponible'
@@ -10,46 +7,51 @@ function resolveProductTitle(product = {}) {
 export default function SalesLoadingPrediction({ loadingPrediction = null }) {
   const products = Array.isArray(loadingPrediction?.products) ? loadingPrediction.products : []
   const coverage = loadingPrediction?.coverage || {}
+  const quantityOf = product => Number(product.recommendedLoadQuantity ?? product.estimatedNeed ?? 0) || 0
+  const maxQuantity = Math.max(...products.map(quantityOf), 1)
+  const totalQuantity = products.reduce((sum, product) => sum + quantityOf(product), 0)
+  // Mention d'honnetete conservee en infobulle : aucun coefficient de securite n'est ajoute.
+  const honestyNote = 'Aucun coefficient de securite arbitraire n est ajoute.'
+  const coverageLabel = loadingPrediction
+    ? `${loadingPrediction.planningDate || 'Date non disponible'} - ${loadingPrediction.commercialCode || 'Commercial non disponible'} - Couverture panier : ${coverage.visitsWithBasketPrediction ?? 0}/${coverage.plannedVisits ?? 0}${coverage.basketPredictionCoveragePct != null ? ` (${coverage.basketPredictionCoveragePct} %)` : ''}`
+    : undefined
 
   return (
-    <div className="sales-loading-panel">
-      <div className="sales-panel-title">Chargement estime</div>
-      <p className="sales-panel-subtitle">
-        Estimation de chargement par produit pour cette date et ce commercial. Aucun coefficient de securite arbitraire n est ajoute.
-      </p>
-
-      {loadingPrediction ? (
-        <div className="sales-loading-meta">
-          <span>{loadingPrediction.planningDate || 'Date non disponible'}</span>
-          <span>{loadingPrediction.commercialCode || 'Commercial non disponible'}</span>
-          <span>
-            Couverture panier : {coverage.visitsWithBasketPrediction ?? 0}/{coverage.plannedVisits ?? 0}
-            {coverage.basketPredictionCoveragePct != null ? ` (${coverage.basketPredictionCoveragePct} %)` : ''}
+    <section className="ai-load-card" aria-label="Chargement estime">
+      <header className="ai-load-header">
+        <div className="ai-load-heading">
+          <span className="ai-load-badge">IA</span>
+          <div className="ai-load-heading-text">
+            <h3 className="ai-load-title">Prediction Chargement IA</h3>
+            <p className="ai-load-subtitle" title={[coverageLabel, honestyNote].filter(Boolean).join(' - ')}>Chargement suggere par l'IA, detaille par produit</p>
+          </div>
+        </div>
+        <div className="ai-load-summary">
+          <span className="ai-load-chip"><strong>{products.length}</strong> produits</span>
+          <span className="ai-load-chip ai-load-chip-accent">
+            <strong>{totalQuantity.toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong> unites
           </span>
         </div>
-      ) : null}
+      </header>
 
-      <div className="sales-loading-list">
-        {products.length ? products.map(product => (
-          <div
-            key={`${product.productCode || product.productLabel || product.productId || 'product'}`}
-            className="sales-loading-row sales-loading-row-stacked"
-          >
-            <div>
-              <strong title={resolveProductTitle(product)}>{resolveProductTitle(product)}</strong>
-              {product.productCode ? <span>{product.productCode}</span> : null}
+      <div className="ai-load-list">
+        {products.length ? products.map((product, index) => {
+          const quantity = quantityOf(product)
+          const ratio = Math.max(3, Math.min(100, (quantity / maxQuantity) * 100))
+          return (
+            <div key={`${product.productCode || product.productLabel || product.productId || 'product'}`} className="ai-load-row">
+              <span className="ai-load-rank">{index + 1}</span>
+              <div className="ai-load-info">
+                <div className="ai-load-name" title={resolveProductTitle(product)}>{resolveProductTitle(product)}</div>
+                <div className="ai-load-bar"><span style={{ width: `${ratio}%` }} /></div>
+              </div>
+              <span className="ai-load-qty">{formatSalesClientValue(product.recommendedLoadQuantity ?? product.estimatedNeed)}</span>
             </div>
-            <div className="sales-loading-metrics">
-              <strong>{formatSalesClientValue(product.recommendedLoadQuantity ?? product.estimatedNeed)}</strong>
-              <span>Besoin estime</span>
-              <span>{formatSalesProductPredictionSource(product.predictionSource)}</span>
-              {product.confidenceOrSupport != null ? <span>Support : {product.confidenceOrSupport}</span> : null}
-            </div>
-          </div>
-        )) : (
-          <div className="sales-loading-empty">Non disponible</div>
+          )
+        }) : (
+          <div className="ai-load-empty">Non disponible</div>
         )}
       </div>
-    </div>
+    </section>
   )
 }

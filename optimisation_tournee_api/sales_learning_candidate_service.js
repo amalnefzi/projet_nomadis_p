@@ -939,6 +939,44 @@ function markStagedPurchaseModelUncalibrated(stageDirectory) {
   return true
 }
 
+// train_auto mesure, pour CHAQUE modele CA / QTE, un facteur log -> moyenne
+// (targets.<cible>.mean_correction_factor) que api_ia applique a ses predictions. Un
+// candidat feedback remplace le modele : le facteur mesure sur l'ancien ne vaut plus,
+// on le remet a 1 (prediction brute, comportement d'avant la correction).
+const FEEDBACK_TARGET_TO_STRATEGY_TARGET = Object.freeze({
+  ca_if_buy: 'ca_if_buy',
+  quantity_if_buy: 'qte_if_buy'
+})
+
+function resetStagedMeanCorrection(stageDirectory, validatedTargetNames = []) {
+  const strategyTargets = validatedTargetNames
+    .map(name => FEEDBACK_TARGET_TO_STRATEGY_TARGET[name])
+    .filter(Boolean)
+  if (strategyTargets.length === 0) return false
+  const strategyPath = path.join(stageDirectory, 'model_strategy.json')
+  if (!fs.existsSync(strategyPath)) return false
+  let strategy
+  try {
+    strategy = JSON.parse(fs.readFileSync(strategyPath, 'utf8'))
+  } catch {
+    return false
+  }
+  if (!strategy || typeof strategy !== 'object' || !strategy.targets || typeof strategy.targets !== 'object') return false
+  let changed = false
+  for (const targetName of strategyTargets) {
+    const entry = strategy.targets[targetName]
+    if (!entry || typeof entry !== 'object') continue
+    strategy.targets[targetName] = {
+      ...entry,
+      mean_correction_factor: 1,
+      mean_correction: { factor: 1, status: 'reset', reason: 'model_replaced_by_feedback_candidate' }
+    }
+    changed = true
+  }
+  if (changed) fs.writeFileSync(strategyPath, JSON.stringify(strategy, null, 2), 'utf8')
+  return changed
+}
+
 function validateCandidateArtifacts(candidate = {}) {
   const artifactFiles = candidate?.artifact_manifest?.files || {}
   const missingTargets = []
@@ -1018,6 +1056,7 @@ function buildStagedProductionBundle({
     if (validation.validated_targets.purchase_probability) {
       markStagedPurchaseModelUncalibrated(stageDirectory)
     }
+    resetStagedMeanCorrection(stageDirectory, Object.keys(validation.validated_targets))
   }
 
   const stagedModelVersion = buildArtifactVersionFromFiles(stageDirectory, MODEL_ARTIFACT_FILES)
@@ -3054,6 +3093,7 @@ module.exports = {
     deduplicateLearningRecords,
     fetchLearningFeedbackRecords,
     markStagedPurchaseModelUncalibrated,
+    resetStagedMeanCorrection,
     pruneModelArchives,
     resolveFullRetrainSchedule,
     retrainAndPromoteFullModel,

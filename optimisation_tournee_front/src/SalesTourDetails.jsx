@@ -9,7 +9,6 @@ import {
 } from './tourRouteUtils.js'
 import SalesTourClientTable from './SalesTourClientTable.jsx'
 import SalesLoadingPrediction from './SalesLoadingPrediction.jsx'
-import SalesBasketPrediction from './SalesBasketPrediction.jsx'
 import SalesReassignment from './SalesReassignment.jsx'
 import {
   buildSalesPredictionConsistency
@@ -260,11 +259,12 @@ export default function SalesTourDetails({
 
   return (
     <div className="sales-tour-detail">
-      <div className="sales-tour-summary">
-        <div>
-          <h3>{header.date}</h3>
-          <p>{header.commercialLabel}</p>
-        </div>
+      <div className="sales-tour-summary sales-tour-head">
+        <div className="sales-tour-head-main">
+          <div>
+            <h3>{header.date}</h3>
+            <p>{header.commercialLabel}</p>
+          </div>
 
         <div className="sales-summary-badges">
           <span className="sales-inline-badge">{header.clientsLabel}</span>
@@ -277,49 +277,9 @@ export default function SalesTourDetails({
           <span className="sales-inline-badge">Distance : {header.distanceLabel}</span>
           <span className="sales-inline-badge">Conduite : {header.driveDurationLabel}</span>
         </div>
-      </div>
-
-      {import.meta.env.DEV && !predictionConsistency.consistent ? (
-        <div className="sales-route-note">
-          Diagnostic predictions: {predictionConsistency.knownRows} connues / {predictionConsistency.unknownRows} inconnues sur {predictionConsistency.totalRows} ligne(s), bloc attendu {predictionConsistency.expectedKnown} / {predictionConsistency.expectedUnknown} sur {predictionConsistency.expectedTotal}.
         </div>
-      ) : null}
 
-      <section className="sales-tour-summary" aria-label="Affectation des visites">
-        <p>Le systeme propose automatiquement les clients, les dates et les commerciaux. Le responsable peut valider cette proposition ou l'ajuster si necessaire.</p>
-        {auth.isManager && !effectiveValidated ? <SalesReassignment
-          key={`${draft?.draft_code}:${resolvedBlock.slot_id}`}
-          block={resolvedBlock} blocks={planBlocks} draft={draft}
-          disabled={validationRequestState.phase === 'validating' || Boolean(routePlan?.loading)}
-          onReassigned={onReassigned}
-        /> : <p>{effectiveValidated
-          ? 'Cette tournee est deja validee ; la reaffectation du brouillon est fermee.'
-          : 'Les ajustements manuels sont reserves au responsable.'}</p>}
-      </section>
-
-      <div className="sales-detail-grid">
-        <SalesTourClientTable rows={clientRows} />
-
-        <div className="sales-side-panels">
-          <SalesBasketPrediction rows={clientRows} />
-          <div className="sales-route-panel sales-validation-panel">
-            <div className="sales-panel-title">Validation de la tournee</div>
-
-            <div className="sales-validation-summary">
-              <div className="sales-validation-summary-item">
-                <span>Date</span>
-                <strong>{header.date}</strong>
-              </div>
-              <div className="sales-validation-summary-item">
-                <span>Commercial</span>
-                <strong>{header.commercialLabel}</strong>
-              </div>
-              <div className="sales-validation-summary-item">
-                <span>Nombre de clients</span>
-                <strong>{clientsCount}</strong>
-              </div>
-            </div>
-
+        <div className="sales-tour-head-actions">
             {validationSummaryMessage ? (
               <div className="sales-route-note">
                 {validationSummaryMessage}
@@ -347,7 +307,31 @@ export default function SalesTourDetails({
                 {' '}<strong>Consulter les tournees validees</strong>.
               </div>
             ) : null}
-          </div>
+        </div>
+      </div>
+
+      {import.meta.env.DEV && !predictionConsistency.consistent ? (
+        <div className="sales-route-note">
+          Diagnostic predictions: {predictionConsistency.knownRows} connues / {predictionConsistency.unknownRows} inconnues sur {predictionConsistency.totalRows} ligne(s), bloc attendu {predictionConsistency.expectedKnown} / {predictionConsistency.expectedUnknown} sur {predictionConsistency.expectedTotal}.
+        </div>
+      ) : null}
+
+      <section className="sales-tour-summary" aria-label="Affectation des visites">
+        <p>Le systeme propose automatiquement les clients, les dates et les commerciaux. Le responsable peut valider cette proposition ou l'ajuster si necessaire.</p>
+        {auth.isManager && !effectiveValidated ? <SalesReassignment
+          key={`${draft?.draft_code}:${resolvedBlock.slot_id}`}
+          block={resolvedBlock} blocks={planBlocks} draft={draft}
+          disabled={validationRequestState.phase === 'validating' || Boolean(routePlan?.loading)}
+          onReassigned={onReassigned}
+        /> : <p>{effectiveValidated
+          ? 'Cette tournee est deja validee ; la reaffectation du brouillon est fermee.'
+          : 'Les ajustements manuels sont reserves au responsable.'}</p>}
+      </section>
+
+      <div className="sales-detail-grid">
+        <SalesTourClientTable rows={clientRows} />
+
+        <div className="sales-side-panels">
           <SalesLoadingPrediction loadingPrediction={loadingPredictionItems} />
 
           <div className="sales-route-panel">
@@ -427,6 +411,7 @@ export default function SalesTourDetails({
           </div>
         </div>
       </div>
+
     </div>
   )
 }

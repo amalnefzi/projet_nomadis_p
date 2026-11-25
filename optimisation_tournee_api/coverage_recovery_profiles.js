@@ -8,6 +8,9 @@ const RECOVERY_CREDIT_NOTE_DOC_TYPE = 'avoir'
 const RECOVERY_CREDIT_SOURCE = 'entetecommercials.net_a_payer_minus_paiements'
 const RECOVERY_PAYMENT_SOURCE = 'paiements.client_code_exact'
 const RECOVERY_DEFAULT_GRACE_DAYS = 7
+// Un document ouvert d'un seul tenant au-dela de ce montant (TND) est signale "a verifier" :
+// il fausse a lui seul le classement (le BL moyen vaut ~200 TND). Signalement uniquement.
+const RECOVERY_EXCEPTIONAL_AMOUNT_THRESHOLD = 20000
 // Suffixe ajoute par l'ERP aux codes documents, absent de paiements.code_bl.
 const RECOVERY_ERP_DOC_CODE_SUFFIX = 'BA12'
 const RECOVERY_MIN_DEBT_DAYS = 2
@@ -90,6 +93,71 @@ function computeRecoveryPaymentLikelihood({
   return 0.2
 }
 
+// Remboursements REELS de dette : un jour donne, seul ce que le client paie AU-DELA de ce
+// qui lui est livre ce jour-la reduit sa dette. Le paiement comptant d'une livraison n'est
+// pas un remboursement : le compter faisait passer pour "bon payeur" (un paiement par
+// semaine) tout client qui paie ses BL a la livraison sans jamais toucher a son reliquat.
+// Backtest dist_demo (6 dates, fenetre 7 j) : ~190 payeurs et ~11 700 TND annonces contre
+// 2 a 6 payeurs et 78 a 530 TND reellement rembourses.
+const RECOVERY_MIN_REPAYMENT_TND = 1
+
+function computeDebtRepaymentBehavior({ payments = [], documents = [], referenceDate } = {}) {
+  const deliveredByDate = new Map()
+  documents
+    .filter(doc => RECOVERY_CREDIT_DOC_TYPES.includes(doc.doc_type) && doc.doc_date)
+    .forEach(doc => {
+      const day = String(doc.doc_date)
+      deliveredByDate.set(day, (deliveredByDate.get(day) || 0) + Math.max(0, Number(doc.net_a_payer) || 0))
+    })
+  const paidByDate = new Map()
+  payments
+    .filter(payment => payment.payment_date && Number(payment.payment_collected) > 0)
+    .forEach(payment => {
+      const day = String(payment.payment_date)
+      paidByDate.set(day, (paidByDate.get(day) || 0) + Number(payment.payment_collected))
+    })
+
+  const repayments = [...paidByDate.entries()]
+    .map(([day, paid]) => ({ day, amount: roundMoney(paid - (deliveredByDate.get(day) || 0)) }))
+    .filter(entry => entry.amount >= RECOVERY_MIN_REPAYMENT_TND)
+    .sort((left, right) => left.day.localeCompare(right.day))
+
+  const amounts = repayments.map(entry => entry.amount)
+  const intervals = []
+  for (let index = 1; index < repayments.length; index += 1) {
+    const interval = diffDays(repayments[index - 1].day, repayments[index].day)
+    if (interval !== null) intervals.push(interval)
+  }
+  const recentAmounts = repayments
+    .filter(entry => {
+      const gap = diffDays(entry.day, referenceDate)
+      return gap !== null && gap <= 180
+    })
+    .map(entry => entry.amount)
+  const intervalDays = median(intervals) ?? average(intervals)
+  const cadenceDays = Number.isFinite(Number(intervalDays)) && Number(intervalDays) > 0 ? roundScore(Number(intervalDays)) : null
+  const lastDate = repayments.length ? repayments[repayments.length - 1].day : null
+  const expectedDate = cadenceDays && lastDate ? addRoundedDays(lastDate, cadenceDays) : null
+  const daysSinceExpected = diffDays(expectedDate, referenceDate)
+  const inWindow = days => repayments.filter(entry => {
+    const gap = diffDays(entry.day, referenceDate)
+    return gap !== null && gap <= days
+  })
+
+  return {
+    count: repayments.length,
+    usualAmount: roundScore(median(recentAmounts) ?? median(amounts) ?? average(amounts) ?? 0) || null,
+    averageAmount: amounts.length ? roundScore(average(amounts)) : null,
+    totalAmount: roundMoney(amounts.reduce((sum, value) => sum + value, 0)),
+    intervalDays: Number.isFinite(Number(intervalDays)) ? Number(intervalDays) : null,
+    cadenceDays,
+    lastDate,
+    last90dCount: inWindow(90).length,
+    paid30d: roundMoney(inWindow(30).reduce((sum, entry) => sum + entry.amount, 0)),
+    missedCycles: cadenceDays ? computeRecoveryMissedPaymentCycles({ daysSinceExpectedPayment: daysSinceExpected, paymentCadenceDays: cadenceDays }) : 0
+  }
+}
+
 // Nombre de cycles de paiement manques : retard sur l'echeance attendue divise par la
 // cadence habituelle du client. 0 si la cadence est inconnue ou si le client n'est pas
 // en retard.
@@ -138,9 +206,17 @@ function allocateRecoveryPayments({ invoices = [], payments = [], creditNotesTot
   })
 
   payments.forEach(payment => {
-    if (!(payment.allocatable > 0) || !payment.payment_code_bl) return
+    if (!payment.payment_code_bl) return
     const target = invoicesByCode.get(String(payment.payment_code_bl))
     if (!target) return
+    // Vente A CREDIT (montant mis en credit, rien d'encaisse) : sa date d'echeance est celle
+    // a laquelle le client doit payer ce BL, meme si la ligne n'impute aucun montant. Sans
+    // cela, le BL retombait sur le delai par defaut (dist_demo : echeance ERP 17/10 -> 23/10).
+    if (Number(payment.payment_credit) > 0 && payment.echeance &&
+        (!target.matched_echeance || payment.echeance < target.matched_echeance)) {
+      target.matched_echeance = payment.echeance
+    }
+    if (!(payment.allocatable > 0)) return
     const applied = Math.min(target.remaining, payment.allocatable)
     target.remaining = roundMoney(target.remaining - applied)
     payment.allocatable = roundMoney(payment.allocatable - applied)
@@ -525,6 +601,12 @@ function buildDefaultProfile(clientRow = {}) {
       age_bucket_31_60: null,
       age_bucket_61_90: null,
       age_bucket_90_plus: null,
+      // Plus gros montant ouvert : son montant restant et son retard propre (days_past_due
+      // est le retard du document le plus ANCIEN, parfois un petit reliquat), plus un
+      // signalement des montants exceptionnels a verifier.
+      main_balance_amount: null,
+      main_balance_days_past_due: null,
+      has_exceptional_amount: false,
       // Montant paye en trop (credit en faveur du client), 0 sinon.
       client_credit_balance: null
     },
@@ -572,7 +654,11 @@ function buildDefaultProfile(clientRow = {}) {
       historical_code_status: clientRow.client_code ? 'matched' : 'missing_client_code',
       skipped_credit_rows: 0,
       skipped_payment_rows: 0,
-      payment_query_failed: false
+      payment_query_failed: false,
+      payment_history_start: null,
+      // Documents anterieurs au debut de l'historique des paiements, ignores.
+      excluded_before_history_docs: 0,
+      excluded_before_history_amount: 0
     },
     legacy: {
       plafond_credit: Number(clientRow.plafond_credit || 0),
@@ -823,6 +909,114 @@ function classifyRecoveryProfilesForPeriod({
   }
 }
 
+// Debut de l'historique des paiements COMPLET en base. Un export partiel peut contenir des
+// BL bien plus anciens que le premier paiement (dist_demo : BL depuis 2023, paiements
+// depuis 12/2025), et les premiers jours importes peuvent etre incomplets (dist_demo : du
+// 1er au 12/12/2025, 25 a 83 % des BL ont un paiement, puis ~100 % chaque jour). Les BL de
+// cette periode apparaitraient comme des dettes alors qu'on ne sait pas s'ils ont ete
+// regles : le recouvrement ne retient donc que les documents a partir de cette date.
+// RECOVERY_HISTORY_START=AAAA-MM-JJ force une date, RECOVERY_HISTORY_START=none desactive.
+// Le calcul parcourt les tables (~1 s sur dist_demo) : resultat garde 10 min par source de
+// donnees (cle = la fonction queryRows, que le serveur garde stable). Une absence de
+// resultat n'est jamais mise en cache.
+const PAYMENT_HISTORY_START_TTL_MS = 10 * 60 * 1000
+const paymentHistoryStartCache = new WeakMap()
+const PAYMENT_HISTORY_WINDOW_DAYS = 7
+const PAYMENT_HISTORY_WARMUP_DAYS = 60
+const PAYMENT_HISTORY_WINDOW_RATIO = 0.98
+const PAYMENT_HISTORY_DAY_RATIO = 0.95
+
+// Premier jour a partir duquel les paiements couvrent les livraisons a leur niveau HABITUEL
+// (couverture d'apres les 60 premiers jours) : ce jour-la >= 95 % et les 7 jours suivants
+// >= 98 % de ce niveau. Relatif, pour ne pas confondre une base ou les clients achetent
+// beaucoup a credit (couverture habituelle 70 %) avec un import incomplet.
+// days : [{ day: 'AAAA-MM-JJ', delivered, paid }] tries par date, depuis le 1er paiement.
+function detectCompletePaymentHistoryStart(days = []) {
+  const rows = (Array.isArray(days) ? days : [])
+    .map(row => ({ day: normalizeSqlDate(row?.day), delivered: Number(row?.delivered) || 0, paid: Number(row?.paid) || 0 }))
+    .filter(row => row.day)
+    .sort((left, right) => left.day.localeCompare(right.day))
+  if (!rows.length) return null
+  const steadyRows = rows.length > PAYMENT_HISTORY_WARMUP_DAYS + 30 ? rows.slice(PAYMENT_HISTORY_WARMUP_DAYS) : rows
+  const steadyDelivered = steadyRows.reduce((sum, row) => sum + row.delivered, 0)
+  const steadyCoverage = steadyDelivered > 0 ? steadyRows.reduce((sum, row) => sum + row.paid, 0) / steadyDelivered : 0
+  if (!(steadyCoverage > 0)) return rows[0].day
+  for (let index = 0; index < rows.length; index += 1) {
+    const day = rows[index]
+    const dayCoverage = day.delivered > 0 ? day.paid / day.delivered : 1
+    if (dayCoverage < steadyCoverage * PAYMENT_HISTORY_DAY_RATIO) continue
+    const window = rows.slice(index, index + PAYMENT_HISTORY_WINDOW_DAYS)
+    const delivered = window.reduce((sum, row) => sum + row.delivered, 0)
+    const coverage = delivered > 0 ? window.reduce((sum, row) => sum + row.paid, 0) / delivered : 1
+    if (coverage >= steadyCoverage * PAYMENT_HISTORY_WINDOW_RATIO) return day.day
+  }
+  return rows[0].day
+}
+
+async function resolveRecoveryPaymentHistoryStart(queryRows, connection = null, { now = Date.now() } = {}) {
+  const override = String(process.env.RECOVERY_HISTORY_START || '').trim()
+  if (override.toLowerCase() === 'none') return null
+  if (/^\d{4}-\d{2}-\d{2}$/.test(override)) return override
+  const cached = paymentHistoryStartCache.get(queryRows)
+  if (cached && now - cached.at < PAYMENT_HISTORY_START_TTL_MS) {
+    return cached.value
+  }
+  // Livraisons (BL/BLF) et encaissements par jour, depuis le premier paiement connu.
+  const rows = await queryRows(`
+    SELECT DATE_FORMAT(daily_flow.day, '%Y-%m-%d') AS day,
+           SUM(daily_flow.delivered) AS delivered,
+           SUM(daily_flow.paid) AS paid
+    FROM (
+      SELECT history_doc.effective_doc_date AS day,
+             CAST(COALESCE(history_doc.net_a_payer, '0') AS DECIMAL(15,3)) AS delivered,
+             0 AS paid
+      FROM entetecommercials AS history_doc
+      WHERE history_doc.deleted_at IS NULL
+        AND history_doc.type_norm IN (${RECOVERY_CREDIT_DOC_TYPES.map(type => `'${type}'`).join(', ')})
+        AND ${buildRecoveryNonCancelledDocumentSqlCondition('history_doc.annule', 'history_doc.type_norm')}
+        AND history_doc.net_a_payer > 0
+      UNION ALL
+      SELECT history_payment.date AS day, 0 AS delivered,
+             CAST(COALESCE(history_payment.montant, '0') AS DECIMAL(15,3)) AS paid
+      FROM paiements AS history_payment
+      WHERE ${buildValidRecoveryPaymentSqlCondition('history_payment')}
+    ) AS daily_flow
+    WHERE daily_flow.day >= (
+      SELECT MIN(first_payment.date) FROM paiements AS first_payment
+      WHERE ${buildValidRecoveryPaymentSqlCondition('first_payment')}
+    )
+    GROUP BY daily_flow.day
+    ORDER BY daily_flow.day
+  `, [], connection)
+  const value = detectCompletePaymentHistoryStart(rows) || null
+  if (value) paymentHistoryStartCache.set(queryRows, { value, at: now })
+  else paymentHistoryStartCache.delete(queryRows)
+  return value
+}
+
+// Resume expose aux ecrans : date de debut de l'historique des paiements et documents
+// anterieurs ignores (pour l'avertissement affiche au responsable).
+function summarizeRecoveryHistoryCoverage(profiles = []) {
+  let start = null
+  let excludedDocs = 0
+  let excludedAmount = 0
+  let excludedClients = 0
+  ;(Array.isArray(profiles) ? profiles : []).forEach(profile => {
+    const diagnostics = profile?.diagnostics || {}
+    if (diagnostics.payment_history_start) start = diagnostics.payment_history_start
+    const docs = Number(diagnostics.excluded_before_history_docs) || 0
+    excludedDocs += docs
+    excludedAmount += Number(diagnostics.excluded_before_history_amount) || 0
+    if (docs > 0) excludedClients += 1
+  })
+  return {
+    payment_history_start: start,
+    excluded_docs: excludedDocs,
+    excluded_amount: roundMoney(excludedAmount),
+    excluded_clients: excludedClients
+  }
+}
+
 async function loadRecoveryProfiles({
   clientIds = [],
   referenceDate,
@@ -830,6 +1024,8 @@ async function loadRecoveryProfiles({
   queryRows,
   clientRows = null,
   outcomeAdjustmentsByClientCode = null,
+  // undefined : resolu depuis la table paiements ; null : aucun filtre.
+  paymentHistoryStart,
   logger = console
 }) {
   if (typeof queryRows !== 'function') {
@@ -914,6 +1110,21 @@ async function loadRecoveryProfiles({
       .map(clientId => profilesById.get(clientId))
       .filter(Boolean)
   }
+
+  let historyStart = paymentHistoryStart === undefined ? null : normalizeSqlDate(paymentHistoryStart)
+  if (paymentHistoryStart === undefined) {
+    try {
+      historyStart = await resolveRecoveryPaymentHistoryStart(queryRows, connection)
+    } catch (error) {
+      historyStart = null
+      if (logger && typeof logger.warn === 'function') {
+        logger.warn('Debut de l\'historique des paiements introuvable, aucun document ignore:', error.message)
+      }
+    }
+  }
+  profilesById.forEach(profile => {
+    profile.diagnostics.payment_history_start = historyStart
+  })
 
   const codePlaceholders = buildSqlPlaceholders(exactClientCodes)
   const nonCancelledDocumentCondition = buildRecoveryNonCancelledDocumentSqlCondition('e.annule', 'e.type_norm')
@@ -1014,6 +1225,20 @@ async function loadRecoveryProfiles({
     // Date reelle si valide, sinon date de creation (document a `date` corrompue).
     const parsedDocDate = normalizeSqlDate(row.doc_date)
     const docDate = parsedDocDate || normalizeSqlDate(row.doc_created_date)
+    if (historyStart && docDate && String(docDate) < historyStart) {
+      const exactCode = normalizeExactClientCode(row.client_code)
+      const matchedClientIds = (exactCode && clientIdsByCode.get(exactCode)) || []
+      if (matchedClientIds.length === 1) {
+        const profile = profilesById.get(matchedClientIds[0])
+        if (profile) {
+          profile.diagnostics.excluded_before_history_docs += 1
+          profile.diagnostics.excluded_before_history_amount = roundMoney(
+            profile.diagnostics.excluded_before_history_amount + (Number.isFinite(netAPayer) ? netAPayer : 0)
+          )
+        }
+      }
+      return
+    }
     attachHistoricalRow(
       documentsByClientId,
       row.client_code,
@@ -1120,6 +1345,8 @@ async function loadRecoveryProfiles({
       let totalOriginal = 0
       let maxOriginal = 0
       let earliestDueDate = null
+      let mainBalanceAmount = 0
+      let mainBalanceDaysPastDue = 0
 
       outstanding.forEach(invoice => {
         const remaining = Number(invoice.remaining) || 0
@@ -1141,6 +1368,10 @@ async function loadRecoveryProfiles({
 
         const daysPastDoc = Math.max(0, diffDays(dueDate, referenceDate) ?? 0)
         if (daysPastDoc > maxDocPastDue) maxDocPastDue = daysPastDoc
+        if (remaining > mainBalanceAmount) {
+          mainBalanceAmount = remaining
+          mainBalanceDaysPastDue = daysPastDoc
+        }
 
         if (daysPastDoc > 0) {
           dueAmount += remaining
@@ -1164,6 +1395,9 @@ async function loadRecoveryProfiles({
         oldest_credit_date: oldestCreditDate,
         last_credit_date: lastCreditDate,
         days_past_due: maxDocPastDue,
+        main_balance_amount: roundMoney(mainBalanceAmount),
+        main_balance_days_past_due: mainBalanceDaysPastDue,
+        has_exceptional_amount: mainBalanceAmount >= RECOVERY_EXCEPTIONAL_AMOUNT_THRESHOLD,
         age_bucket_0_30: roundMoney(overdue0to30),
         age_bucket_31_60: roundMoney(overdue31to60),
         age_bucket_61_90: roundMoney(overdue61to90),
@@ -1338,20 +1572,29 @@ async function loadRecoveryProfiles({
       profile.payment_behavior.days_since_expected_payment = diffDays(profile.legacy.earliest_due_date, referenceDate)
     }
 
+    // Comportement de REMBOURSEMENT (hors paiement comptant des livraisons) : seule base de
+    // l'estimation d'encaissement et de la probabilite de paiement ci-dessous.
+    const repayment = computeDebtRepaymentBehavior({ payments: rawPayments, documents: rawDocs, referenceDate })
+    profile.payment_behavior.repayment_count = repayment.count
+    profile.payment_behavior.usual_repayment_amount = repayment.usualAmount
+    profile.payment_behavior.total_repaid_history = repayment.totalAmount
+    profile.payment_behavior.repayment_cadence_days = repayment.cadenceDays
+    profile.payment_behavior.last_repayment_date = repayment.lastDate
+
     if (Number(profile.legacy.effective_due_balance || 0) > 0) {
-      // MONTANT PREVU AUJOURD'HUI : strictement base sur le comportement de paiement du
-      // client (paiement habituel + rattrapage modeste). Jamais recopie de la dette ni du
+      // MONTANT PREVU AUJOURD'HUI : strictement base sur les remboursements passes du
+      // client (montant habituel + rattrapage modeste). Jamais recopie de la dette ni du
       // montant echu. Plafonne au montant du. null si historique insuffisant.
       const dueBalance = Number(profile.legacy.effective_due_balance || 0)
       const totalBalanceValue = Number(profile.credit?.total_balance || dueBalance)
       const estimation = estimateExpectedCollectionToday({
         dueBalance,
-        usualPaymentAmount: Number(profile.payment_behavior.usual_payment_amount || 0),
-        averagePaymentAmount: Number(profile.payment_behavior.average_payment_amount || 0),
-        paymentCount: Number(profile.payment_behavior.payment_count || 0),
-        totalPaid30d: Number(profile.legacy.total_paid_30d || 0),
-        paymentCadenceDays: profile.payment_behavior.payment_cadence_days,
-        missedPaymentCycles: Number(profile.payment_behavior.missed_payment_cycles || 0)
+        usualPaymentAmount: Number(repayment.usualAmount || 0),
+        averagePaymentAmount: Number(repayment.averageAmount || 0),
+        paymentCount: repayment.count,
+        totalPaid30d: repayment.paid30d,
+        paymentCadenceDays: repayment.cadenceDays,
+        missedPaymentCycles: repayment.missedCycles
       })
 
       profile.recovery.expected_collection_today = estimation.amount
@@ -1371,13 +1614,9 @@ async function loadRecoveryProfiles({
       // de visite (frequence de paiement historique). Champs distincts : l'estimation par
       // client reste le plafond, le montant pondere sert aux agregats.
       const paymentLikelihood = computeRecoveryPaymentLikelihood({
-        paymentCount: Number(profile.payment_behavior.payment_count || 0),
-        paymentIntervalDays: Number(
-          profile.payment_behavior.median_payment_interval_days
-          ?? profile.payment_behavior.payment_cadence_days
-          ?? profile.payment_behavior.average_payment_interval_days
-        ) || null,
-        paymentsLast90d: Number(profile.legacy.nb_payments_90d),
+        paymentCount: repayment.count,
+        paymentIntervalDays: Number(repayment.intervalDays) || null,
+        paymentsLast90d: repayment.last90dCount,
         historySpanDays: Number(profile.legacy.payment_history_span_days)
       })
       profile.recovery.payment_likelihood = paymentLikelihood
@@ -1544,6 +1783,9 @@ function buildRecoveryPlanRowsFromProfiles({
       payment_cadence_available: profile.payment_behavior?.payment_cadence_available ?? false,
       missed_payment_cycles: profile.payment_behavior?.missed_payment_cycles,
       days_overdue: profile.credit?.days_past_due,
+      main_balance_amount: profile.credit?.main_balance_amount ?? null,
+      main_balance_days_overdue: profile.credit?.main_balance_days_past_due ?? null,
+      has_exceptional_amount: Boolean(profile.credit?.has_exceptional_amount),
       invoice_due_date: profile.payment_behavior?.invoice_due_date || null,
       cadence_expected_payment_date: profile.payment_behavior?.cadence_expected_payment_date || null,
       expected_next_payment_date: profile.payment_behavior?.expected_next_payment_date || null,
@@ -1616,6 +1858,9 @@ module.exports = {
   interpolateThresholds,
   estimateLikelyRecoveryAmount,
   loadRecoveryProfiles,
+  detectCompletePaymentHistoryStart,
+  resolveRecoveryPaymentHistoryStart,
+  summarizeRecoveryHistoryCoverage,
   normalizeSqlDate,
   parseSqlDate
 }

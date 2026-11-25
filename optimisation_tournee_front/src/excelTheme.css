@@ -1,0 +1,290 @@
+/* Habillage "tableau de bord" commun a toute l'application, sur le modele du tableau de reference :
+   cadre bleu ardoise (menu + en-tete), contenu dans un grand panneau clair arrondi, onglet actif du
+   menu qui sort et se raccorde au panneau, cartes blanches a titre en majuscules, boutons bleu marine.
+   Charge en dernier : il ne fait que surcharger l'apparence. */
+:root {
+  --x-frame: #33435f;
+  --x-frame-dark: #26344f;
+  --x-canvas: #eef1f6;
+  --x-title: #26324d;
+  --x-card-shadow: 0 4px 16px rgba(31, 42, 68, .07);
+  --x-topbar-h: 76px;
+
+  --c-bg: var(--x-canvas);
+  --c-primary: #34476b;
+  --c-primary-hover: #26344f;
+  --c-primary-soft: #e6ebf4;
+  --c-primary-ring: rgba(52, 71, 107, .25);
+  --grad-primary: linear-gradient(180deg, #41557c 0%, #2c3b58 100%);
+}
+
+/* ---------- Cadre bleu : menu + en-tete, contenu dans un panneau clair ---------- */
+.nomadis-app-shell { background: var(--x-frame); }
+.nomadis-app-shell .shell-workspace { min-width: 0; background: transparent; }
+.nomadis-app-shell .shell-topbar { min-height: var(--x-topbar-h); padding: 10px 20px 10px 22px; background: var(--x-frame); border: 0; border-radius: 0; box-shadow: none; backdrop-filter: none; color: #fff; }
+.nomadis-app-shell .shell-heading { display: flex; align-items: center; gap: 14px; min-width: 0; }
+.nomadis-app-shell .shell-topbar h1 { margin: 0; color: #fff; font-size: 22px; font-weight: 800; letter-spacing: -.02em; line-height: 1.2; }
+.nomadis-app-shell .shell-topbar p { margin: 2px 0 0; color: #c9d3ea; font-size: 12.5px; }
+.shell-page-icon { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 12px; background: #ffffff1c; color: #fff; }
+.shell-page-icon svg { width: 25px; height: 25px; }
+.nomadis-app-shell .shell-role { background: #ffffff14; border: 1px solid #ffffff2e; color: #fff; box-shadow: none; }
+.nomadis-app-shell .shell-role svg { color: #fff; }
+.nomadis-app-shell .shell-role small { color: #c9d3ea; }
+.nomadis-app-shell .shell-content { margin: 0 10px 10px 0; min-height: calc(100vh / var(--ui-zoom, 1) - var(--x-topbar-h) - 10px); border-radius: 24px; background: var(--x-canvas); }
+
+/* ---------- Cartes chiffres : rond de couleur + grande valeur ---------- */
+.ins-tile-icon { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 50%; background: var(--tile-color); color: #fff;
+  box-shadow: 0 6px 14px color-mix(in srgb, var(--tile-color) 35%, transparent); }
+.ins-tile-icon svg { width: 22px; height: 22px; }
+.nomadis-app-shell .shell-content .ins-tile:has(> .ins-tile-icon) { grid-template-columns: 44px minmax(0, 1fr); column-gap: 12px; row-gap: 1px; align-items: center; align-content: center; padding: 14px; }
+.nomadis-app-shell .shell-content .ins-tile > .ins-tile-icon { grid-row: 1 / span 3; grid-column: 1; }
+.nomadis-app-shell .shell-content .ins-tile:has(> .ins-tile-icon) > :not(.ins-tile-icon) { grid-column: 2; }
+.nomadis-app-shell .shell-content .ins-tile strong { font-size: clamp(18px, 1.55vw, 23px); font-weight: 750; color: #1d2335; }
+.nomadis-app-shell .shell-content .dash-kpis .nomadis-stat-card { justify-content: flex-start; gap: 12px; padding: 12px 16px; }
+.nomadis-app-shell .shell-content .dash-kpis .nomadis-stat-value { margin-left: auto !important; font-size: 20px; font-weight: 750; }
+
+/* ---------- Menu lateral ---------- */
+.nomadis-app-shell .shell-sidebar { padding-top: 0; background: var(--x-frame); border-right: 0; box-shadow: none; color: #dfe6f3; scrollbar-color: #5b6b8a transparent; }
+/* Le logo occupe la hauteur de l'en-tete : le premier onglet tombe sous l'arrondi du panneau. */
+.nomadis-app-shell .shell-brand { min-height: var(--x-topbar-h); padding: 0 16px; margin-bottom: 10px; }
+.nomadis-app-shell .shell-brand strong { color: #fff; font-size: 14px; letter-spacing: .06em; }
+.nomadis-app-shell .shell-brand div > span { color: #b7c3da; }
+.nomadis-app-shell .shell-brand img { box-shadow: 0 0 0 3px #ffffff1a; }
+.nomadis-app-shell .shell-group-label { color: #93a3c2; }
+.nomadis-app-shell .shell-nav-group { padding: 0 0 0 12px; }
+.nomadis-app-shell .shell-nav-item { width: calc(100% - 12px); color: #dfe6f3; font-weight: 600; border-radius: 12px; }
+.nomadis-app-shell .shell-nav-item svg { color: #b9c6de; }
+.nomadis-app-shell .shell-nav-item:hover { background: #ffffff17; color: #fff; }
+.nomadis-app-shell .shell-nav-item:hover svg { color: #fff; }
+.nomadis-app-shell .shell-nav-item.is-active { width: 100%; background: var(--x-canvas); color: var(--x-title); font-weight: 750; border-radius: 22px 0 0 22px; }
+.nomadis-app-shell .shell-nav-item.is-active svg { color: var(--x-title); }
+/* Coins inverses : l'onglet actif sort du menu et se fond dans le panneau */
+.nomadis-app-shell .shell-nav-item.is-active::before,
+.nomadis-app-shell .shell-nav-item.is-active::after { content: ''; display: block; position: absolute; left: auto; right: 0; width: 20px; height: 20px; border-radius: 0; pointer-events: none; }
+.nomadis-app-shell .shell-nav-item.is-active::before { top: -20px; bottom: auto; background: radial-gradient(circle at 0 0, transparent 19.5px, var(--x-canvas) 20px); }
+.nomadis-app-shell .shell-nav-item.is-active::after { bottom: -20px; top: auto; background: radial-gradient(circle at 0 100%, transparent 19.5px, var(--x-canvas) 20px); }
+/* Bas du menu, colle en bas (margin-top: auto) : carte utilisateur puis Reduire / theme / Deconnexion */
+.nomadis-app-shell .shell-sidebar-footer { margin: auto 12px 0; padding: 12px 0 8px; }
+.shell-user-card { display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 12px; background: #ffffff12; border: 1px solid #ffffff14; }
+.shell-user-text { display: grid; gap: 3px; flex: 1; min-width: 0; line-height: 1.2; }
+.shell-user-text strong { color: #fff; font-size: 12px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shell-user-text > span { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.shell-user-text b { flex: 0 0 auto; padding: 1px 6px; border-radius: 5px; background: #ffffff24; color: #fff; font-size: 10px; font-weight: 700; }
+.shell-user-text small { color: #b7c3da; font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.shell-avatar-circle { display: grid; place-items: center; width: 32px; height: 32px; flex: 0 0 32px; border-radius: 50%; overflow: hidden; background: linear-gradient(135deg, #f6d365, #f59e0b);
+  color: #2c2a1a; font-size: 12px; font-weight: 800; line-height: 1; letter-spacing: .02em; box-shadow: 0 0 0 2px #ffffff40; }
+.shell-avatar-circle img { width: 100%; height: 100%; object-fit: cover; }
+.shell-footer-actions { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 8px; padding: 0 4px; }
+.nomadis-app-shell .shell-footer-actions :is(.shell-collapse, .shell-logout) { width: auto; gap: 5px; padding: 6px 0 !important; border: 0 !important; font-size: 11px; font-weight: 600; white-space: nowrap; }
+.nomadis-app-shell .shell-footer-actions :is(.shell-collapse, .shell-logout) svg { width: 15px; height: 15px; flex-basis: 15px; }
+.nomadis-app-shell .shell-footer-actions .shell-logout { color: #fff; }
+/* Bouton du theme : simple icone dans la carte utilisateur */
+.nomadis-app-shell .shell-user-card .theme-toggle { display: grid; place-items: center; width: 28px; height: 28px; flex: 0 0 28px; padding: 0; border: 0; border-radius: 8px; background: transparent; }
+.nomadis-app-shell .shell-user-card .theme-toggle:hover { background: #ffffff1f; }
+.nomadis-app-shell .shell-user-card .theme-toggle span { display: none; }
+.nomadis-app-shell .shell-user-card .theme-toggle svg { width: 16px; height: 16px; }
+.nomadis-app-shell.shell-collapsed .shell-user-card { flex-direction: column; gap: 6px; }
+.nomadis-app-shell.shell-collapsed .shell-user-card { justify-content: center; padding: 6px 0; background: none; border: 0; }
+.nomadis-app-shell.shell-collapsed .shell-user-text { display: none; }
+.nomadis-app-shell.shell-collapsed .shell-footer-actions { flex-direction: column; gap: 2px; }
+.shell-topbar-avatar { display: inline-flex; }
+.shell-topbar-avatar .shell-avatar-circle { width: 38px; height: 38px; flex-basis: 38px; }
+.shell-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.nomadis-app-shell .shell-user strong { color: #fff; }
+.nomadis-app-shell .shell-user div > span { color: #b7c3da; }
+.nomadis-app-shell .shell-avatar { background: #ffffff1f; color: #fff; }
+.nomadis-app-shell .shell-sidebar :is(.shell-logout, .shell-collapse, .theme-toggle) { color: #c3cee3; }
+.nomadis-app-shell .shell-sidebar :is(.shell-logout, .shell-collapse, .theme-toggle):hover { color: #fff; }
+.nomadis-app-shell .shell-collapse { border-top-color: #ffffff1f; }
+.nomadis-app-shell .shell-sidebar button:focus-visible { box-shadow: 0 0 0 3px #9ec1ff80; }
+.nomadis-app-shell.shell-collapsed .shell-nav-group { padding: 0 0 0 10px; }
+.nomadis-app-shell.shell-collapsed .shell-nav-item { width: calc(100% - 10px); }
+.nomadis-app-shell.shell-collapsed .shell-nav-item.is-active { width: 100%; padding-right: 10px; }
+
+/* ---------- Cartes : blanches, arrondies, ombre douce ---------- */
+.nomadis-app-shell .shell-content :is(.sales-coverage-card, .coverage-tour-detail, .sales-tour-detail, .nomadis-stat-card, .pd-panel, .pd-kpi, .ai-load-card,
+  .sales-basket-card, .sales-feedback-card, .sales-validation-panel, .sales-loading-panel, .sales-route-panel, .coverage-route-panel,
+  .sales-guidance-card, .coverage-guidance-card, .sales-coverage-quality-card, .sales-coverage-readiness, .nm-panel, .ins-panel, .ins-tile, .ins-toolbar),
+.nomadis-app-shell .shell-content [style*="background-color: white"][style*="border-radius"],
+.nomadis-app-shell .shell-content [style*="background: white"][style*="border-radius"] {
+  border-radius: 14px; border-color: #e6eaf2 !important; box-shadow: var(--x-card-shadow) !important;
+}
+
+/* Titres de cartes en majuscules, comme le tableau de reference */
+.nomadis-app-shell .shell-content :is(.dash-title, .dash-list-title, .sales-panel-title, .pd-panel-title, .sales-coverage-block-title, .sales-guidance-title,
+  .coverage-tour-header-title, .ai-load-title, .ins-panel-head h2, .kpi-panel-head h2, .lg-card-header h2, .lg-card-header h3) {
+  text-transform: uppercase; letter-spacing: .05em; font-size: 12.5px !important; font-weight: 750 !important; color: var(--x-title) !important;
+}
+.nomadis-app-shell .shell-content :is(.ins-tile-label, .nomadis-stat-label, .pd-kpi-label) { text-transform: uppercase !important; letter-spacing: .05em !important; font-weight: 700 !important; color: var(--x-title) !important; }
+
+/* ---------- Boutons principaux : bleu marine du cadre (plus de bleu vif ni d'indigo) ---------- */
+.nomadis-app-shell .shell-content :is(.nm-btn-primary, .sales-coverage-submit, .pd-primary, [style*="clediss-gradient"]):not(:disabled) { background: var(--grad-primary) !important; color: #fff !important; }
+@media (hover: hover) {
+  .nomadis-app-shell .shell-content :is(.nm-btn-primary, .sales-coverage-submit, .pd-primary, [style*="clediss-gradient"]):not(:disabled):hover { background: linear-gradient(180deg, #34476b, #1f2b45) !important; }
+}
+.nomadis-app-shell .shell-content .nm-btn-primary:disabled { background: #9aa6bd !important; }
+.nomadis-app-shell .ins-page { --ins-accent: #34476b; }
+.nomadis-app-shell .ins-page .ins-link { color: #34476b; }
+.nomadis-chat .nomadis-chat-toggle { background: var(--x-frame) !important; }
+.dq-btn-primary { border-color: #34476b; background: var(--grad-primary); }
+.dq-btn-primary:hover { background: linear-gradient(180deg, #34476b, #1f2b45); }
+
+/* ---------- Performance IA : memes cartes chiffres et memes couleurs que les Indicateurs ---------- */
+.nomadis-app-shell .pd-dashboard { --pd-pink: #2563eb; --pd-amber: #f59e0b; }
+.nomadis-app-shell .pd-kpi.pd-pink { --accent: #2563eb; }
+.nomadis-app-shell .pd-kpi.pd-amber { --accent: #16a34a; }
+.nomadis-app-shell .pd-kpi.pd-violet { --accent: #8b3fd9; }
+.nomadis-app-shell .pd-kpi.pd-blue { --accent: #f59e0b; }
+.nomadis-app-shell .shell-content .pd-kpi { display: grid; grid-template-columns: 44px minmax(0, 1fr); column-gap: 12px; align-items: center; padding: 14px; }
+.nomadis-app-shell .shell-content .pd-kpi:hover { transform: none; }
+.nomadis-app-shell .shell-content .pd-kpi .pd-kpi-label { display: contents; }
+.nomadis-app-shell .shell-content .pd-kpi .pd-kpi-label > span { grid-column: 2; grid-row: 1; align-self: end; }
+.nomadis-app-shell .shell-content .pd-kpi .pd-kpi-label > .ia-icon { grid-column: 1; grid-row: 1 / span 2; box-sizing: border-box; width: 44px; height: 44px; flex-basis: 44px; padding: 11px; border-radius: 50%;
+  background: var(--accent); color: #fff; box-shadow: 0 6px 14px color-mix(in srgb, var(--accent) 35%, transparent); }
+.nomadis-app-shell .shell-content .pd-kpi > strong { grid-column: 2; grid-row: 2; align-self: start; font-size: clamp(18px, 1.55vw, 23px); font-weight: 750; letter-spacing: -.4px; line-height: 1.25; color: #1d2335; }
+.nomadis-app-shell .shell-content .pd-kpi > h2 { grid-column: 1 / -1; margin: 10px 0 8px !important; font-size: 12px !important; font-weight: 500; color: #66708a; }
+.nomadis-app-shell .shell-content .pd-kpi > .pd-kpi-note { grid-column: 1 / -1; }
+.nomadis-app-shell .pd-tool-actions .pd-retrain { background: var(--grad-primary); border-color: transparent; }
+.nomadis-app-shell .pd-tool-actions .pd-retrain:hover:not(:disabled) { background: linear-gradient(180deg, #34476b, #1f2b45); }
+.nomadis-app-shell .pd-tool-actions button:not(.pd-retrain) { color: #34476b; }
+.nomadis-app-shell .pd-tool-actions button:not(.pd-retrain):hover { background: #eef1f6; }
+.nomadis-app-shell .pd-bar-0 { fill: #2563eb; }
+.nomadis-app-shell .pd-bar-1 { fill: #b9cdf3; }
+.nomadis-app-shell .pd-bg-pink { background: #2563eb; }
+.nomadis-app-shell .pd-bg-amber { background: #f59e0b; }
+.nomadis-app-shell .pd-target-switch button[aria-pressed="true"] { background: #e6ebf4; color: var(--x-title); }
+.nomadis-app-shell .pd-measure-switch button[aria-pressed="true"] { color: var(--x-title); }
+.nomadis-app-shell :is(.pd-info, .pd-strategy-rows button):hover { color: #34476b; }
+.nomadis-app-shell .pd-context i { background: #34476b; }
+
+/* ---------- Badges d'etat : meme palette que les cartes chiffres ---------- */
+.nomadis-app-shell .ins-status-critical { background: #fde8ed; color: #be123c; } .nomadis-app-shell .ins-status-critical b { background: #e5345b; }
+.nomadis-app-shell .ins-status-warning { background: #fef3dc; color: #b45309; } .nomadis-app-shell .ins-status-warning b { background: #f59e0b; }
+.nomadis-app-shell .ins-status-good { background: #e3f6ea; color: #15803d; } .nomadis-app-shell .ins-status-good b { background: #16a34a; }
+.nomadis-app-shell .ins-status-muted { background: #eef1f6; color: #475569; } .nomadis-app-shell .ins-status-muted b { background: #64748b; }
+.nomadis-app-shell .ins-status-info { background: #e8f0fe; color: #1d4ed8; } .nomadis-app-shell .ins-status-info b { background: #2563eb; }
+
+/* Pastilles de filtre (Portefeuille, Stock) : selection bleu marine au lieu de l'indigo */
+.nomadis-app-shell .ins-chips button[aria-pressed="true"] { border-color: #34476b; background: #34476b; color: #fff; }
+.nomadis-app-shell .ins-chips button[aria-pressed="true"] span { color: #c9d3ea; }
+.nomadis-app-shell .ins-chips button:hover { border-color: #9aa6bd; }
+
+/* ---------- Controle des donnees : cartes-filtres + une ligne par controle ---------- */
+.nomadis-app-shell .shell-content .dq-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.nomadis-app-shell .shell-content .ins-filter-tile { width: 100%; text-align: left; color: inherit; font: inherit; cursor: pointer; background: #fff; border: 1px solid #e6eaf2; }
+.nomadis-app-shell .shell-content .ins-filter-tile:hover { border-color: color-mix(in srgb, var(--tile-color) 45%, #e6eaf2) !important; }
+.nomadis-app-shell .shell-content .ins-filter-tile[aria-pressed="true"] { border-color: var(--tile-color) !important; box-shadow: 0 0 0 1px var(--tile-color), var(--x-card-shadow) !important;
+  background: color-mix(in srgb, var(--tile-color) 6%, #fff); }
+.nomadis-app-shell .shell-content .ins-filter-tile.is-compact { grid-template-columns: 34px minmax(0, 1fr); column-gap: 10px; padding: 10px 12px; }
+.nomadis-app-shell .shell-content .ins-filter-tile.is-compact .ins-tile-icon { width: 34px; height: 34px; }
+.nomadis-app-shell .shell-content .ins-filter-tile.is-compact .ins-tile-icon svg { width: 17px; height: 17px; }
+.nomadis-app-shell .shell-content .ins-filter-tile.is-compact .ins-tile-label { font-size: 10.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.nomadis-app-shell .shell-content .ins-filter-tile.is-compact strong { font-size: 18px; }
+.nomadis-app-shell .shell-content .dq-check { border-left: 1px solid #e6eaf2; }
+.nomadis-app-shell .shell-content .dq-check-head { padding: 12px 16px; background: #fff; }
+.nomadis-app-shell .shell-content .dq-check-head:hover { background: #f7f9fc; }
+.dq-check-icon { display: grid; place-items: center; width: 38px; height: 38px; flex: 0 0 38px; border-radius: 50%; background: var(--sev-color); color: #fff;
+  box-shadow: 0 5px 12px color-mix(in srgb, var(--sev-color) 30%, transparent); }
+.dq-check-icon svg { width: 19px; height: 19px; }
+.nomadis-app-shell .shell-content .dq-check-title strong { color: var(--x-title); font-weight: 700; }
+.nomadis-app-shell .shell-content .dq-check-count { min-width: 64px; text-align: right; font-size: 20px; font-weight: 800; color: var(--sev-color); }
+.nomadis-app-shell .shell-content .dq-facts div { background: #f4f6fa; border-left: 3px solid var(--sev-color); }
+.nomadis-app-shell .shell-content .dq-passed ul { grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 8px 16px; }
+.nomadis-app-shell .shell-content .dq-passed li { display: flex; align-items: center; gap: 8px; color: var(--x-title); }
+.dq-passed-icon { display: grid; place-items: center; width: 22px; height: 22px; flex: 0 0 22px; border-radius: 50%; background: #16a34a; color: #fff; }
+.dq-passed-icon svg { width: 13px; height: 13px; }
+@media (max-width: 860px) { .nomadis-app-shell .shell-content .dq-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .nomadis-app-shell .shell-content .dq-check-head .ins-status { display: none; } }
+
+/* ---------- Portefeuille clients : statuts en cartes-filtres, badges de la meme couleur ---------- */
+.nomadis-app-shell .shell-content .pf-status-tiles { grid-template-columns: repeat(8, minmax(0, 1fr)); gap: 10px; }
+.pf-status { display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px 3px 4px; border-radius: 999px; font-size: 11.5px; font-weight: 650; white-space: nowrap;
+  background: color-mix(in srgb, var(--st-color) 13%, #fff); color: color-mix(in srgb, var(--st-color) 78%, #000); }
+.pf-status b { display: grid; place-items: center; width: 18px; height: 18px; border-radius: 50%; background: var(--st-color); color: #fff; }
+.pf-status b svg { width: 11px; height: 11px; }
+.nomadis-app-shell .ins-page .ins-text-warn { color: #b45309; font-weight: 700; }
+.nomadis-app-shell .ins-page .ins-text-alert { color: #be123c !important; }
+@media (max-width: 1280px) { .nomadis-app-shell .shell-content .pf-status-tiles { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .nomadis-app-shell .shell-content .pf-status-tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
+/* Ecrans de planification (Dashboard, Recouvrement, Tournees de vente et leurs consultations) :
+   champs sur fond gris clair aux coins arrondis, blancs au clic. !important car beaucoup de champs
+   de ces ecrans ont un style ecrit dans le code. */
+.nomadis-app-shell :is(.shell-module-dashboard, .shell-module-recovery, .shell-module-sales)
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), select, textarea) {
+  border-radius: 10px !important; background: #f7f9fc !important; border-color: #d6dae3 !important;
+}
+.nomadis-app-shell :is(.shell-module-dashboard, .shell-module-recovery, .shell-module-sales)
+  :is(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="color"]), select, textarea):focus { background: #fff !important; border-color: #34476b !important; }
+.nomadis-app-shell :is(.shell-module-dashboard, .shell-module-recovery, .shell-module-sales) :is(input, select, textarea):disabled { background: #eef1f6 !important; }
+.nomadis-app-shell .shell-content .dash-filters .nm-field :is(input, select) { min-height: 36px; }
+/* Bouton d'analyse avec icone */
+.nomadis-app-shell .shell-content .dash-submit { gap: 8px; }
+.dash-submit svg { width: 15px; height: 15px; }
+
+/* ---------- Dashboard (1re page) : type de tournee en grandes cartes, etapes, filtres sur une ligne ---------- */
+.dash-modes { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 0 0 14px; }
+.nomadis-app-shell .shell-content .dash-mode { position: relative; display: flex; align-items: center; gap: 14px; width: 100%; min-height: 78px; padding: 14px 18px !important;
+  border: 1.5px solid #e6eaf2 !important; border-radius: 14px; background: #fff !important; box-shadow: var(--x-card-shadow) !important; color: inherit !important; text-align: left; cursor: pointer;
+  transition: border-color .15s, box-shadow .15s, background-color .15s; }
+.nomadis-app-shell .shell-content .dash-mode:hover { border-color: color-mix(in srgb, var(--mode-color) 45%, #e6eaf2) !important; }
+.nomadis-app-shell .shell-content .dash-mode.is-selected { border-color: var(--mode-color) !important; background: color-mix(in srgb, var(--mode-color) 6%, #fff) !important;
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--mode-color) 14%, transparent), var(--x-card-shadow) !important; }
+.dash-mode-text { display: grid; gap: 3px; flex: 1; min-width: 0; }
+.dash-mode-text strong { font-size: 15px; font-weight: 750; color: var(--x-title); }
+.dash-mode-text small { font-size: 12px; color: #66708a; }
+.dash-mode-check { display: grid; place-items: center; width: 24px; height: 24px; flex: 0 0 24px; border-radius: 50%; border: 1.5px solid #d6dae3; color: transparent; }
+.dash-mode.is-selected .dash-mode-check { background: var(--mode-color); border-color: var(--mode-color); color: #fff; }
+.dash-mode-check svg { width: 14px; height: 14px; }
+
+.dash-progress { list-style: none; display: flex; align-items: center; gap: 10px; margin: 0 0 14px; padding: 12px 18px; background: #fff; border: 1px solid #e6eaf2; border-radius: 14px; box-shadow: var(--x-card-shadow); }
+.dash-progress li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; font-weight: 600; color: #8a94ab; white-space: nowrap; }
+.dash-progress li + li::before { content: ''; width: clamp(24px, 8vw, 140px); height: 2px; margin-right: 2px; border-radius: 2px; background: #e3e7ef; }
+.dash-progress li.is-done + li::before { background: #16a34a; }
+.nomadis-app-shell .shell-content .dash-list[hidden] { display: none; }
+.dash-progress li > span { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: #eef1f6; color: #8a94ab; font-size: 12px; font-weight: 750; }
+.dash-progress li > span svg { width: 14px; height: 14px; }
+.dash-progress li.is-current { color: var(--x-title); }
+.dash-progress li.is-current > span { background: #2563eb; color: #fff; box-shadow: 0 0 0 4px #2563eb26; }
+.dash-progress li.is-done { color: #15803d; }
+.dash-progress li.is-done > span { background: #16a34a; color: #fff; }
+@media (min-width: 1200px) {
+  .nomadis-app-shell .shell-content .dash-filters { grid-template-columns: repeat(6, minmax(0, 1fr)) auto; }
+  .nomadis-app-shell .shell-content .dash-submit { width: auto; }
+}
+@media (max-width: 640px) {
+  .dash-modes { grid-template-columns: 1fr; }
+  .dash-progress { flex-wrap: wrap; }
+  .dash-progress li + li::before { display: none; }
+}
+
+/* Onglets segmentes : pastille blanche sur fond ardoise clair */
+.nomadis-app-shell .shell-content .nomadis-segmented { background: #dfe4ee !important; }
+.nomadis-app-shell .shell-content .nomadis-segmented button.active { color: var(--x-title); font-weight: 700; }
+
+
+@media (max-width: 645px) {
+  .nomadis-app-shell .shell-sidebar { background: var(--x-frame); }
+  .nomadis-app-shell .shell-topbar { min-height: 66px; padding: 10px 12px; }
+  .nomadis-app-shell .shell-topbar h1 { font-size: 18px; }
+  .nomadis-app-shell .shell-content { margin: 0 8px 8px; border-radius: 18px; min-height: calc(100vh / var(--ui-zoom, 1) - 74px); }
+  .nomadis-app-shell .shell-mobile-toggle { background: #ffffff1c; color: #fff; border-color: #ffffff2e; }
+  .nomadis-app-shell .shell-nav-group { padding: 0 12px; }
+  .nomadis-app-shell .shell-nav-item, .nomadis-app-shell .shell-nav-item.is-active { width: 100%; border-radius: 12px; }
+  .nomadis-app-shell .shell-nav-item.is-active::before, .nomadis-app-shell .shell-nav-item.is-active::after { display: none; }
+}
+@media (max-width: 420px) {
+  .shell-page-icon { display: none; }
+}
+
+/* ---------- Mode sombre (inversion globale, voir darkMode.css) ----------
+   Le cadre (menu + en-tete) garde son bleu reel ; le panneau occupe tout l'espace restant et
+   l'onglet actif devient une pastille translucide (le raccord clair n'aurait plus de sens). */
+html[data-theme="dark"] :is(.nomadis-app-shell .shell-sidebar, .nomadis-app-shell .shell-topbar, .ins-tile-icon, .pd-kpi-label > .ia-icon, .dq-check-icon, .dq-passed-icon, .dash-mode.is-selected .dash-mode-check,
+  .dash-progress li:is(.is-current, .is-done) > span,  .kpi-refresh, .nm-btn-primary, .pd-retrain) { filter: var(--dm-back); }
+html[data-theme="dark"] .nomadis-app-shell :is(.shell-sidebar, .shell-topbar) :is(img, .ins-bell-icon, .ins-bell-count) { filter: none; }
+html[data-theme="dark"] .nomadis-app-shell .shell-content { margin: 0; border-radius: 0; }
+html[data-theme="dark"] .nomadis-app-shell .shell-nav-item.is-active { width: calc(100% - 12px); background: #ffffff26; color: #fff; border-radius: 12px; }
+html[data-theme="dark"] .nomadis-app-shell .shell-nav-item.is-active svg { color: #fff; }
+html[data-theme="dark"] .nomadis-app-shell .shell-nav-item.is-active::before,
+html[data-theme="dark"] .nomadis-app-shell .shell-nav-item.is-active::after { display: none; }

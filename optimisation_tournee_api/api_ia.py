@@ -42,6 +42,7 @@ from nomadis_model_strategy import (
     resolve_prediction_reference,
     resolve_target_choice,
     resolve_target_constant,
+    resolve_target_mean_correction,
 )
 
 try:
@@ -549,7 +550,9 @@ def ensure_feature_store_ready_for_target_date(target_date):
     global df_master, df_daily_demand, prediction_history_source
 
     engine = get_feature_store_engine()
-    source_summary = build_feature_store_source_summary(engine, target_date=target_date)
+    # Chemin d'une requete de prediction : une empreinte de quelques minutes suffit, elle
+    # est recalculee en arriere-plan au lieu de faire attendre l'utilisateur (~4 s).
+    source_summary = build_feature_store_source_summary(engine, target_date=target_date, allow_stale=True)
     state = read_feature_store_state(engine)
     effective_cutoff = compute_effective_history_cutoff(target_date, state)
     current_source_max = pd.to_datetime(state.get('active_source_max_date'), errors='coerce')
@@ -1240,7 +1243,8 @@ def build_scored_prediction_candidates(data):
 
     def _resolve_prediction(choice, target_name, model_pred, baseline_pred):
         if choice == 'model':
-            return model_pred
+            # expm1(prediction log) ~ mediane : on sert l'esperance (facteur de train_auto).
+            return model_pred * resolve_target_mean_correction(model_strategy, target_name)
         if choice == 'constant':
             # model (et/ou baseline) pire que la moyenne : on sert la constante.
             constant_value = resolve_target_constant(model_strategy, target_name, default=float(np.mean(baseline_pred)) if len(baseline_pred) else 0.0)
@@ -1418,15 +1422,22 @@ def build_dashboard_prediction_output(filtered_clients, selected_limit, selected
 
     allocated_quantities_by_client, _ = allocate_dashboard_client_quantities(filtered_head)
 
+    # Preferences groupees UNE fois par client : filtrer toute la table pour chaque client
+    # (N clients x toutes les preferences) coutait ~2 s par plan. Meme lignes, meme ordre.
+    prefs_by_client = {}
+    if 'client_code' in effective_prefs.columns and not effective_prefs.empty:
+        prefs_by_client = {
+            code: group
+            for code, group in effective_prefs.groupby('client_code', sort=False)
+        }
+    empty_prefs = pd.DataFrame()
+
     result_dict = {}
     for _, row in filtered_head.iterrows():
         code_str = str(row['client_code']).strip()
         allocated_quantity = int(allocated_quantities_by_client.get(code_str, 0) or 0)
 
-        if 'client_code' in effective_prefs.columns and not effective_prefs.empty:
-            df_prefs_filtered = effective_prefs[effective_prefs['client_code'] == code_str]
-        else:
-            df_prefs_filtered = pd.DataFrame()
+        df_prefs_filtered = prefs_by_client.get(code_str, empty_prefs)
 
         product_weights = {}
         if not df_prefs_filtered.empty:

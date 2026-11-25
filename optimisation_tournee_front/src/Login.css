@@ -1,164 +1,144 @@
-@keyframes loginAurora {
-  0% { background-position: 0% 50%, 100% 20%, 50% 80%; }
-  50% { background-position: 100% 50%, 0% 80%, 60% 10%; }
-  100% { background-position: 0% 50%, 100% 20%, 50% 80%; }
-}
-
-@keyframes loginCardIn {
-  from { opacity: 0; transform: translateY(18px) scale(0.98); }
-  to { opacity: 1; transform: translateY(0) scale(1); }
-}
-
-@keyframes loginRingSpin {
-  to { transform: rotate(360deg); }
-}
-
-@keyframes loginShimmer {
-  to { background-position: 200% center; }
-}
-
-.login-page {
+/* Page de connexion, aux couleurs de l'application : colonne de marque bleu ardoise a gauche
+   (comme le menu), carte blanche sur fond clair a droite, bouton bleu marine. Deux themes. Le mode
+   sombre global (darkMode.css) inverse toute la page avec un filtre sur <html> : il est DESACTIVE
+   tant que la page de connexion est affichee (elle a ses propres couleurs sombres). */
+html[data-theme="dark"]:has(.lg-page) { filter: none; background: #161d2c; }
+html[data-theme="dark"]:has(.lg-page) .lg-page .lg-particles { filter: none; }
+.lg-page {
+  /* Theme clair */
+  --lg-bg: #eef1f6;
+  --lg-ink: #26324d;
+  --lg-creative-bg: linear-gradient(160deg, #3a4b6b 0%, #33435f 45%, #26344f 100%);
+  --lg-text: #66708a;
+  --lg-muted: #8a94ab;
+  --lg-soft-bg: #e6ebf4;
+  --lg-soft-border: #c9d3e6;
+  --lg-soft-ink: #34476b;
+  --lg-toggle: #ffffff;
+  --lg-toggle-border: #e6eaf2;
+  --lg-form-side: #eef1f6;
+  --lg-card: #ffffff;
+  --lg-card-border: #e6eaf2;
+  --lg-card-shadow: 0 20px 44px -12px rgba(31, 42, 68, 0.22);
+  --lg-label: #26324d;
+  --lg-input: #ffffff;
+  --lg-input-focus: #ffffff;
+  --lg-input-border: #d6dae3;
+  --lg-link: #34476b;
+  --lg-accent: #34476b;
+  --lg-particle: 148, 163, 196;
   position: relative;
-  min-height: 100vh;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  font-family: "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-  background-color: var(--clediss-navy-deep);
-  background-image:
-    radial-gradient(circle at 20% 30%, rgba(124, 58, 237, 0.45), transparent 42%),
-    radial-gradient(circle at 80% 20%, rgba(214, 36, 159, 0.35), transparent 45%),
-    radial-gradient(circle at 50% 85%, rgba(245, 158, 11, 0.25), transparent 45%);
-  background-size: 180% 180%, 160% 160%, 170% 170%;
-  animation: loginAurora 16s ease-in-out infinite;
+  min-height: calc(100vh / var(--ui-zoom, 1));
+  background-color: var(--lg-bg);
+  color: var(--lg-ink);
+  font-family: 'Plus Jakarta Sans', var(--font-ui, 'Segoe UI'), sans-serif;
+  overflow: hidden;
 }
 
-.login-card {
-  width: 480px;
-  max-width: 92vw;
-  padding: 52px 46px 46px;
-  border-radius: 20px;
-  background: #ffffff;
-  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.35);
-  animation: loginCardIn 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
+html[data-theme="dark"] .lg-page {
+  /* Theme sombre : meme colonne bleu ardoise, carte sombre */
+  --lg-bg: #161d2c;
+  --lg-ink: #eef1f6;
+  --lg-text: #aab4c8;
+  --lg-muted: #8a94ab;
+  --lg-soft-bg: rgba(158, 193, 255, 0.1);
+  --lg-soft-border: rgba(158, 193, 255, 0.28);
+  --lg-soft-ink: #c9d3ea;
+  --lg-toggle: #1f2838;
+  --lg-toggle-border: rgba(255, 255, 255, 0.08);
+  --lg-form-side: #161d2c;
+  --lg-card: #1f2838;
+  --lg-card-border: rgba(255, 255, 255, 0.08);
+  --lg-card-shadow: 0 25px 50px -12px rgba(0, 0, 0, 0.6);
+  --lg-label: #dfe6f3;
+  --lg-input: #161d2c;
+  --lg-input-focus: #121826;
+  --lg-input-border: rgba(255, 255, 255, 0.14);
+  --lg-link: #9ec1ff;
+  --lg-accent: #9ec1ff;
 }
 
-.login-brand {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 10px;
-  margin-bottom: 30px;
-}
+.lg-page *, .lg-page *::before, .lg-page *::after { box-sizing: border-box; }
+.lg-page svg { width: 1em; height: 1em; flex: 0 0 auto; }
+.lg-page button { font-family: inherit; }
 
-.login-brand-ring {
-  width: 92px;
-  height: 92px;
-  border-radius: 50%;
-  background: conic-gradient(from 0deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange), var(--clediss-purple));
-  animation: loginRingSpin 6s linear infinite;
-}
+.lg-particles { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 1; pointer-events: none; }
 
-.login-brand-name {
-  font-weight: 800;
-  font-size: 19px;
-  letter-spacing: 0.06em;
-  color: var(--clediss-text-dark);
-}
+.lg-page .lg-theme { position: absolute; top: 24px; right: 24px; z-index: 5; color: var(--lg-label); background: var(--lg-toggle); border: 1px solid var(--lg-toggle-border); box-shadow: 0 2px 8px rgba(31, 42, 68, 0.08); }
+.lg-page .lg-theme:hover { color: var(--lg-ink); border-color: var(--lg-soft-border); }
 
-.login-brand-tagline {
-  font-size: 14px;
-  color: #8b8798;
-}
+.lg-container { display: flex; min-height: calc(100vh / var(--ui-zoom, 1)); position: relative; z-index: 2; }
 
-.login-title {
-  margin: 0 0 26px;
-  font-size: 25px;
-  font-weight: 700;
-  color: var(--clediss-text-dark);
-  text-align: center;
-}
+/* ---- Colonne de marque ---- */
+.lg-creative { flex: 1.2; padding: 60px; display: flex; flex-direction: column; justify-content: space-between; gap: 40px; position: relative; background: var(--lg-creative-bg); }
+.lg-brand { display: flex; align-items: center; gap: 12px; }
+.lg-brand-logo { width: 46px; height: 46px; flex: 0 0 46px; border-radius: 12px; object-fit: cover; box-shadow: 0 0 0 3px #ffffff1f, 0 8px 18px rgba(0, 0, 0, 0.25); }
+.lg-brand-name { font-size: 20px; font-weight: 800; letter-spacing: 1px; color: #fff; }
+.lg-brand-name span { color: #f6d365; }
 
-.login-field {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  margin-bottom: 20px;
-}
+.lg-hero { max-width: 540px; }
+.lg-hero h1 { margin: 0 0 20px; font-size: 44px; font-weight: 800; line-height: 1.15; letter-spacing: -0.01em; color: #fff; }
+.lg-hero > p { margin: 0; font-size: 16px; line-height: 1.6; color: #c9d3ea; }
 
-.login-field label {
-  font-size: 15px;
-  font-weight: 600;
-  color: #4b4760;
-}
+/* Cartes des modules : verre clair sur le bleu ardoise, icone ronde de couleur comme dans l'app */
+.lg-features { list-style: none; margin: 32px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.lg-features li { display: flex; align-items: flex-start; gap: 12px; padding: 14px; border-radius: 14px; background: #ffffff10; border: 1px solid #ffffff1f; }
+.lg-feature-icon { display: grid; place-items: center; width: 40px; height: 40px; flex: 0 0 40px; border-radius: 50%; background: var(--lg-feature); color: #fff; font-size: 20px;
+  box-shadow: 0 6px 14px color-mix(in srgb, var(--lg-feature) 40%, transparent); }
+.lg-features strong { display: block; font-size: 14px; font-weight: 700; color: #fff; }
+.lg-features div > span { display: block; margin-top: 3px; font-size: 12.5px; line-height: 1.45; color: #b7c3da; }
+@media (max-width: 1200px) { .lg-features { grid-template-columns: 1fr; } }
+.lg-footer { font-size: 13px; color: #b7c3da; }
 
-.login-field input {
-  padding: 13px 14px;
-  border-radius: 10px;
-  border: 1px solid #ddd8e8;
-  font-size: 16px;
-  outline: none;
-  transition: border-color 0.15s, box-shadow 0.15s;
-}
+/* ---- Colonne du formulaire ---- */
+.lg-form-side { flex: 0.9; display: flex; align-items: center; justify-content: center; padding: 40px; background: var(--lg-form-side); }
+.lg-card { width: 100%; max-width: 420px; padding: 40px; border-radius: 24px; background: var(--lg-card); border: 1px solid var(--lg-card-border); box-shadow: var(--lg-card-shadow); animation: lgCardIn .5s ease-out both; }
+@keyframes lgCardIn { from { opacity: 0; transform: translateY(16px); } to { opacity: 1; transform: none; } }
+.lg-card-header h2 { margin: 0 0 8px; font-size: 24px; font-weight: 800; color: var(--lg-ink); }
+.lg-card-header p { margin: 0 0 30px; font-size: 14px; color: var(--lg-text); }
 
-.login-field input:focus {
-  border-color: #8b5cf6;
-  box-shadow: 0 0 0 3px rgba(139, 92, 246, 0.18);
-}
+.lg-input-box { margin-bottom: 20px; }
+.lg-input-box label { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 600; color: var(--lg-label); }
+.lg-input-wrapper { position: relative; display: flex; align-items: center; }
+.lg-input-wrapper input { width: 100%; padding: 14px 46px; border-radius: 12px; border: 1px solid var(--lg-input-border); background: var(--lg-input); color: var(--lg-ink); font: inherit; font-size: 14px; outline: none; transition: all 0.3s ease; }
+.lg-input-wrapper input::placeholder { color: var(--lg-muted); }
+.lg-input-wrapper input:focus { border-color: var(--lg-accent); box-shadow: 0 0 0 4px rgba(52, 71, 107, 0.16); background: var(--lg-input-focus); }
+.lg-input-icon { position: absolute; left: 16px; display: flex; font-size: 17px; color: var(--lg-muted); pointer-events: none; transition: color 0.3s; }
+.lg-input-wrapper input:focus + .lg-input-icon { color: var(--lg-accent); }
+.lg-toggle-pass { position: absolute; right: 10px; display: grid; place-items: center; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--lg-muted); font-size: 17px; cursor: pointer; }
+.lg-toggle-pass:hover { color: var(--lg-ink); }
 
-.login-error {
-  margin-bottom: 18px;
-  padding: 11px 14px;
-  border-radius: 8px;
-  background: #fdecec;
-  color: #b3261e;
-  font-size: 14px;
-}
+.lg-options { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; font-size: 13px; }
+.lg-remember { display: flex; align-items: center; gap: 8px; color: var(--lg-text); cursor: pointer; }
+.lg-remember input { width: 15px; height: 15px; margin: 0; accent-color: #34476b; }
+.lg-forgot { padding: 0; border: 0; background: none; color: var(--lg-link); font-size: 13px; font-weight: 600; cursor: pointer; }
+.lg-forgot:hover { text-decoration: underline; }
+.lg-help { margin: -12px 0 20px; padding: 10px 12px; border-radius: 10px; background: var(--lg-soft-bg); border: 1px solid var(--lg-soft-border); color: var(--lg-soft-ink); font-size: 12px; line-height: 1.5; }
+.lg-error { margin: -8px 0 18px; padding: 10px 12px; border-radius: 10px; border: 1px solid #f5a3b5; background: #fde8ed; color: #be123c; font-size: 13px; }
+html[data-theme="dark"] .lg-error { border-color: #7f1d1d; background: rgba(127, 29, 29, 0.25); color: #fecaca; }
 
-.login-submit {
-  width: 100%;
-  padding: 15px;
-  border: none;
-  border-radius: 10px;
-  color: white;
-  font-weight: 700;
-  font-size: 16px;
-  cursor: pointer;
-  background: linear-gradient(90deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange), var(--clediss-magenta), var(--clediss-purple));
-  background-size: 250% auto;
-  background-position: 0% center;
-  transition: transform 0.05s;
-}
+.lg-submit { width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 10px; padding: 15px; border: 0; border-radius: 12px; background: linear-gradient(180deg, #41557c 0%, #2c3b58 100%); color: #fff; font-size: 15px; font-weight: 700; cursor: pointer; box-shadow: 0 10px 24px rgba(31, 42, 68, 0.3); transition: all 0.3s ease; }
+.lg-submit:hover:not(:disabled) { transform: translateY(-2px); background: linear-gradient(180deg, #34476b 0%, #1f2b45 100%); box-shadow: 0 14px 28px rgba(31, 42, 68, 0.38); }
+.lg-submit:disabled { opacity: .7; cursor: progress; }
+.lg-submit svg { font-size: 18px; }
 
-.login-submit:hover:not(:disabled) {
-  animation: loginShimmer 2.2s linear infinite;
-}
+.lg-security { margin-top: 25px; display: flex; align-items: center; justify-content: center; gap: 6px; font-size: 12px; color: var(--lg-muted); text-align: center; }
+.lg-security svg { font-size: 15px; color: #16a34a; }
 
-.login-submit:active:not(:disabled) {
-  transform: translateY(1px);
-}
+.lg-page :is(button, input):focus-visible { outline: 3px solid #9ec1ff; outline-offset: 2px; }
 
-.login-submit:disabled {
-  opacity: 0.65;
-  cursor: not-allowed;
+/* Sous 950 px, seule la carte de connexion reste. */
+@media (max-width: 950px) {
+  .lg-creative { display: none; }
+  .lg-form-side { flex: 1; padding: 88px 16px 40px; }
+  .lg-page .lg-theme { top: 18px; right: 16px; }
 }
-
-.login-footer {
-  position: absolute;
-  bottom: 22px;
-  left: 0;
-  right: 0;
-  text-align: center;
-  font-size: 12px;
-  color: rgba(255, 255, 255, 0.55);
-  letter-spacing: 0.02em;
+@media (max-width: 480px) {
+  .lg-card { padding: 30px 22px; }
+  .lg-page .lg-theme { padding: 8px; }
+  .lg-page .lg-theme span { display: none; }
 }
-
 @media (prefers-reduced-motion: reduce) {
-  .login-page,
-  .login-card,
-  .login-brand-ring,
-  .login-submit:hover:not(:disabled) {
-    animation: none;
-  }
+  .lg-card { animation: none; }
+  .lg-submit, .lg-input-wrapper input { transition: none; }
 }

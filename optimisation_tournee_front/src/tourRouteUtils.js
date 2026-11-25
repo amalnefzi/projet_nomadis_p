@@ -124,7 +124,10 @@ export function buildRouteOrigin(rawOrigin = null) {
     nom: String(rawOrigin.nom || 'Depot').trim(),
     adresse: String(rawOrigin.adresse || 'Depot').trim(),
     latitude: Number(rawOrigin.latitude),
-    longitude: Number(rawOrigin.longitude)
+    longitude: Number(rawOrigin.longitude),
+    // Position de secours (aucune coordonnee reelle trouvee pour ce depot) : le front
+    // doit avertir plutot que d'afficher silencieusement un faux depot comme s'il etait reel.
+    isFallbackPosition: Boolean(rawOrigin.is_fallback_position)
   }
 }
 

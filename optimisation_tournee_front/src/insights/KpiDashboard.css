@@ -1,0 +1,127 @@
+/* Ecran Indicateurs : bandeau sombre, cartes chiffres a icone ronde et grille de cartes blanches.
+   Le mode sombre reste gere par darkMode.css (inversion) ; les couleurs ici sont celles du clair. */
+.kpi-page { --kpi-title: #2c3650; --kpi-shadow: 0 4px 16px #1f2a4410; gap: 16px; }
+
+/* Barre de periode et filtres : carte blanche (le bandeau bleu est celui de l'en-tete) */
+.kpi-hero { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px 20px; padding: 14px 18px; border-radius: 14px;
+  background: #fff; border: 1px solid #e6eaf2; box-shadow: var(--kpi-shadow); color: var(--kpi-title); }
+.kpi-hero-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.kpi-hero-icon { display: grid; place-items: center; width: 42px; height: 42px; flex: 0 0 42px; border-radius: 12px; background: #e6ebf4; color: #34476b; }
+.kpi-hero-icon svg { width: 22px; height: 22px; }
+/* designSystem.css impose une taille aux h2 du contenu : on reprend la main ici */
+.shell-content .kpi-hero h2, .kpi-hero h2 { margin: 0; color: var(--kpi-title); font-size: 12.5px !important; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; line-height: 1.3; }
+.kpi-hero p { margin: 2px 0 0; font-size: 12.5px; color: #66708a; }
+.kpi-hero-controls { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px; }
+.kpi-hero-controls label { display: grid; gap: 3px; font-size: 11px; font-weight: 600; color: #66708a; letter-spacing: .02em; }
+.kpi-hero-controls :is(input, select) { height: 34px; padding: 0 10px; border: 1px solid #d6dae3; border-radius: 8px; background: #fff; color: var(--kpi-title); font: inherit; min-width: 132px; }
+.kpi-presets { display: inline-flex; gap: 4px; padding: 3px; border-radius: 9px; background: #eef1f6; }
+.kpi-presets button { border: 0; padding: 6px 12px; border-radius: 7px; background: transparent; color: #4a5470; font-size: 12px; font-weight: 600; }
+.kpi-presets button:hover { background: #fff; }
+.kpi-presets button[aria-pressed="true"] { background: #f6d365; color: #2c2a1a; box-shadow: 0 2px 6px #0000001f; }
+.kpi-refresh { display: inline-flex; align-items: center; gap: 7px; height: 34px; padding: 0 14px; border: 0; border-radius: 8px; background: linear-gradient(180deg, #41557c, #2c3b58); color: #fff; font-weight: 700; }
+.kpi-refresh:hover:not(:disabled) { background: linear-gradient(180deg, #34476b, #1f2b45); }
+.kpi-refresh svg { width: 16px; height: 16px; }
+.kpi-refresh:disabled { opacity: .7; cursor: progress; }
+.kpi-hero-updated { display: grid; padding: 4px 0 2px 14px; border-left: 1px solid #e6eaf2; line-height: 1.3; }
+.kpi-hero-updated span { font-size: 11px; color: #66708a; font-weight: 600; }
+.kpi-hero-updated strong { font-size: 13.5px; color: var(--kpi-title); }
+
+/* Cartes chiffres */
+.kpi-cards { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; }
+.kpi-card { min-width: 0; display: grid; gap: 8px; align-content: start; padding: 14px 14px 12px; background: #fff; border: 1px solid #e8ebf2; border-radius: 14px; box-shadow: var(--kpi-shadow); }
+.kpi-card-top { display: flex; align-items: center; gap: 12px; min-width: 0; }
+.kpi-card-icon { display: grid; place-items: center; width: 44px; height: 44px; flex: 0 0 44px; border-radius: 50%; background: var(--kpi-color); color: #fff;
+  box-shadow: 0 6px 14px color-mix(in srgb, var(--kpi-color) 35%, transparent); }
+.kpi-card-icon svg { width: 22px; height: 22px; }
+.kpi-card-text { display: grid; min-width: 0; }
+.kpi-card-label { font-size: 11.5px; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; color: var(--kpi-title); }
+.kpi-card-text strong { font-size: clamp(18px, 1.55vw, 23px); font-weight: 750; letter-spacing: -.4px; color: #1d2335; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; line-height: 1.25; }
+.kpi-card-trend { height: 44px; display: grid; align-items: end; }
+.ins-spark { display: block; width: 100%; height: 44px; overflow: visible; }
+.kpi-period-bars { display: grid; gap: 5px; align-self: center; }
+.kpi-period-bars div { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; align-items: center; gap: 6px; font-size: 10.5px; color: #7b8092; }
+.kpi-period-bars i { height: 7px; border-radius: 4px; background: #eef0f5; overflow: hidden; }
+.kpi-period-bars b { display: block; height: 100%; border-radius: 4px; background: var(--kpi-color); }
+.kpi-period-bars div + div b { opacity: .4; }
+.kpi-period-bars em { font-style: normal; font-weight: 600; color: #4a4f63; font-variant-numeric: tabular-nums; }
+.kpi-card .ins-delta { font-size: 11px; }
+
+/* Grille de cartes */
+.kpi-grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 14px; }
+.kpi-span-3 { grid-column: span 3; } .kpi-span-4 { grid-column: span 4; } .kpi-span-5 { grid-column: span 5; } .kpi-span-8 { grid-column: span 8; } .kpi-span-12 { grid-column: span 12; }
+.kpi-panel { min-width: 0; padding: 14px 16px 16px; background: #fff; border: 1px solid #e8ebf2; border-radius: 14px; box-shadow: var(--kpi-shadow); }
+.kpi-panel-head { margin-bottom: 10px; }
+.kpi-panel-head h2 { margin: 0; font-size: 12.5px; font-weight: 750; letter-spacing: .05em; text-transform: uppercase; color: var(--kpi-title); }
+.kpi-panel-head p { margin: 2px 0 0; font-size: 11.5px; color: var(--ins-muted); }
+.kpi-panel .ins-barlist-track { height: 12px; border-radius: 3px; background: #f1f3f8; }
+.kpi-panel .ins-barlist-track span { border-radius: 3px; }
+
+/* Anneau */
+.ins-donut { display: flex; align-items: center; gap: 16px; min-width: 0; }
+.ins-donut-ring { position: relative; width: 150px; flex: 0 0 150px; }
+.ins-donut-ring svg { display: block; width: 100%; height: auto; overflow: visible; }
+.ins-donut-ring circle { transition: stroke-width .15s; }
+.ins-donut-center { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; pointer-events: none; padding: 0 30px; }
+.ins-donut-center strong { font-size: 18px; font-weight: 750; color: #1d2335; font-variant-numeric: tabular-nums; line-height: 1.15; }
+.ins-donut-center span { font-size: 11px; color: var(--ins-muted); font-weight: 600; overflow: hidden; text-overflow: ellipsis; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.ins-donut-legend { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; flex: 1; min-width: 0; }
+.ins-donut-legend li { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto; align-items: center; gap: 7px; padding: 3px 6px; border-radius: 6px; font-size: 12px; cursor: default; }
+.ins-donut-legend li.is-active { background: var(--ins-soft); }
+.ins-donut-legend i { width: 10px; height: 10px; border-radius: 2px; }
+.ins-donut-legend span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #4a4f63; }
+.ins-donut-legend b { font-weight: 650; font-variant-numeric: tabular-nums; color: #2c3650; }
+.kpi-span-3 .ins-donut { flex-direction: column; align-items: stretch; }
+.kpi-span-3 .ins-donut-ring { align-self: center; }
+
+/* Jauge */
+.kpi-gauge { display: grid; grid-template-columns: minmax(0, 1fr) minmax(150px, 1.3fr) minmax(0, 1fr); align-items: center; gap: 8px; }
+.kpi-gauge-side { display: grid; gap: 2px; text-align: center; }
+.kpi-gauge-side strong { font-size: 16px; font-weight: 750; color: #2c3650; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.kpi-gauge-side.is-actual strong { color: #16a34a; }
+.kpi-gauge-side span { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--ins-muted); }
+.kpi-gauge-dial { position: relative; display: grid; justify-items: center; text-align: center; }
+.ins-arc-gauge { display: block; width: 100%; height: auto; }
+.kpi-gauge-dial > strong { margin-top: -6px; font-size: 22px; font-weight: 800; color: #16a34a; font-variant-numeric: tabular-nums; }
+.kpi-gauge-dial > span { font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; color: var(--ins-muted); }
+.kpi-gauge-scale { position: absolute; top: 100px; left: 0; right: 0; display: flex; justify-content: space-between; padding: 0 2%; }
+.kpi-gauge-scale small { font-size: 10px; color: #8d93a6; }
+
+/* Suivi IA */
+.kpi-facts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin: 0; }
+.kpi-facts div { display: grid; gap: 2px; padding: 10px 12px; border-radius: 10px; background: var(--ins-soft); }
+.kpi-facts dt { font-size: 11px; font-weight: 650; color: var(--ins-muted); }
+.kpi-facts dd { margin: 0; font-size: 19px; font-weight: 750; color: #1d2335; font-variant-numeric: tabular-nums; }
+.kpi-facts dd small { display: block; font-size: 11px; font-weight: 600; color: #5d5ab5; }
+
+/* Points cles */
+.kpi-insights { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.kpi-insights li { display: flex; align-items: flex-start; gap: 10px; }
+.kpi-insights li > span { display: grid; place-items: center; width: 30px; height: 30px; flex: 0 0 30px; border-radius: 9px; background: var(--kpi-color); color: #fff; }
+.kpi-insights li > span svg { width: 17px; height: 17px; }
+.kpi-insights p { margin: 0; font-size: 12.5px; line-height: 1.45; color: #3d4256; }
+.kpi-insights b { color: #1d2335; }
+
+@media (max-width: 1440px) {
+  .kpi-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 1180px) {
+  .kpi-span-3, .kpi-span-4, .kpi-span-5 { grid-column: span 6; }
+  .kpi-span-8, .kpi-grid > .kpi-panel:nth-last-child(2) { grid-column: span 12; }
+  .kpi-span-3 .ins-donut { flex-direction: row; align-items: center; }
+}
+@media (max-width: 760px) {
+  .kpi-span-3, .kpi-span-4, .kpi-span-5, .kpi-span-8 { grid-column: span 12; }
+  .kpi-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .kpi-hero-controls { width: 100%; }
+  .kpi-hero-updated { border-left: 0; padding-left: 0; }
+}
+@media (max-width: 520px) {
+  .kpi-cards { grid-template-columns: 1fr; }
+  .kpi-hero { padding: 14px; }
+  .kpi-hero-controls label, .kpi-hero-controls :is(input, select) { width: 100%; }
+  .kpi-hero-controls label { flex: 1 1 100%; }
+  .ins-donut, .kpi-span-3 .ins-donut { flex-direction: column; align-items: stretch; }
+  .ins-donut-ring { align-self: center; }
+  .kpi-gauge { grid-template-columns: 1fr 1.4fr 1fr; }
+  .kpi-gauge-side strong { font-size: 13.5px; }
+}

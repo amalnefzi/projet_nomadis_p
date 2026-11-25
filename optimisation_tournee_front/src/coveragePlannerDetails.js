@@ -90,7 +90,14 @@ export function translatePriorityReasons(reasonCodes = []) {
 function hasValidGps(client = {}) {
   if (client?.latitude === null || client?.latitude === undefined || client?.latitude === '') return false
   if (client?.longitude === null || client?.longitude === undefined || client?.longitude === '') return false
-  return Number.isFinite(Number(client.latitude)) && Number.isFinite(Number(client.longitude))
+  const lat = Number(client.latitude)
+  const lon = Number(client.longitude)
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false
+  // -1/-1 et 0/0 sont des valeurs de remplissage laissees par l'ERP source (pas de vraie
+  // position), pas des coordonnees reelles.
+  if (lat === -1 || lon === -1) return false
+  if (lat === 0 && lon === 0) return false
+  return true
 }
 
 function normalizeExactString(value) {

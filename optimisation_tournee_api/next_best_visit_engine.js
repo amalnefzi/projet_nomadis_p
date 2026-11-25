@@ -28,6 +28,7 @@ const {
 } = require('./prediction_reference')
 
 const DEFAULT_MAX_CANDIDATE_DATES_PER_CLIENT = 4
+const PREDICTION_DATE_CONCURRENCY = Math.max(1, Number.parseInt(process.env.NBV_PREDICTION_CONCURRENCY, 10) || 4)
 const DEFAULT_MINIMUM_CONFIDENCE = 0
 const DEFAULT_OBJECTIVE_MODE = 'balanced'
 const DEFAULT_DAILY_MAX_MODE = 'flexible'
@@ -991,18 +992,31 @@ async function resolvePredictionsForCandidateDates({
       }))
     })()))
 
-  const predictionResponses = []
-  for (const requestEntry of predictionRequestsByDate) {
-    predictionResponses.push({
-      date: requestEntry.date,
-      requested_client_codes: requestEntry.requested_client_codes,
-      payload: await predictionResolver({
-        targetDate: requestEntry.date,
-        clientCodes: requestEntry.requested_client_codes,
-        requestedClients: requestEntry.requested_entries
-      })
-    })
+  // Un appel par date, jusqu'a PREDICTION_DATE_CONCURRENCY en parallele (14 dates = 14 allers-
+  // retours Flask + base : sequentiels, ils cumulaient ~15 s). L'ordre des reponses suit
+  // celui des dates, donc le resultat est identique.
+  const predictionResponses = new Array(predictionRequestsByDate.length)
+  let nextRequestIndex = 0
+  const runPredictionWorker = async () => {
+    while (nextRequestIndex < predictionRequestsByDate.length) {
+      const index = nextRequestIndex
+      nextRequestIndex += 1
+      const requestEntry = predictionRequestsByDate[index]
+      predictionResponses[index] = {
+        date: requestEntry.date,
+        requested_client_codes: requestEntry.requested_client_codes,
+        payload: await predictionResolver({
+          targetDate: requestEntry.date,
+          clientCodes: requestEntry.requested_client_codes,
+          requestedClients: requestEntry.requested_entries
+        })
+      }
+    }
   }
+  await Promise.all(Array.from(
+    { length: Math.max(1, Math.min(PREDICTION_DATE_CONCURRENCY, predictionRequestsByDate.length)) },
+    runPredictionWorker
+  ))
 
   await (perfTracker
     ? perfTracker.run('prediction_response_mapping', async () => {

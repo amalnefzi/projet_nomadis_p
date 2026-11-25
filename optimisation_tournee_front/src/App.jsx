@@ -1,5 +1,5 @@
 import SavedPlansPanel from './SavedPlansPanel.jsx'
-import { useState, useEffect, useMemo } from 'react'
+import { useState, useEffect, useMemo, useCallback } from 'react'
 import apiClient from './apiClient'
 import './App.css'
 import CoveragePlanner from './CoveragePlanner'
@@ -20,7 +20,6 @@ import {
 } from './dashboardValidationGuard.js'
 import { getSalesPlanApiErrorMessage } from './salesPlanApiError.js'
 import { formatCommercialZone } from './salesCoverageDetails.js'
-import { describeModelLearningStatus } from './modelLearningStatus.js'
 import { API_URL } from './apiConfig'
 import TourRouteMap from './TourRouteMap'
 import useOptimizedTourRoute from './useOptimizedTourRoute'
@@ -35,6 +34,58 @@ import { useAuth } from './useAuth.js'
 import { recoveryFinancialStop } from './recoveryFinancialStop.js'
 import Login from './Login.jsx'
 import NomadisChat from './NomadisChat.jsx'
+import ModelPerformance from './ModelPerformance.jsx'
+import AppShell from './AppShell.jsx'
+import KpiDashboard from './insights/KpiDashboard.jsx'
+import LiveTracking from './insights/LiveTracking.jsx'
+import ClientProfile from './insights/ClientProfile.jsx'
+import ClientPortfolio from './insights/ClientPortfolio.jsx'
+import StockProducts from './insights/StockProducts.jsx'
+import NotificationBell from './insights/NotificationBell.jsx'
+import DataQuality from './insights/DataQuality.jsx'
+import { DataQualityGateDialog } from './insights/DataQualityDialogs.jsx'
+import { DataQualityContext, useDataQualityGateState, useDataQualitySummary } from './insights/dataQuality.js'
+import RecoveryHistoryNotice from './RecoveryHistoryNotice.jsx'
+import { KpiIcon, TileIcon } from './insights/KpiIcon.jsx'
+
+// Raisons de la presence d'un client dans la tournee du jour (urgence du portefeuille et/ou
+// prediction IA), une puce par raison.
+const VISIT_REASON_TONES = {
+  credit_echu: { color: '#a3201a', background: '#fdecec', border: '#f5c2bf' },
+  retard: { color: '#8a5300', background: '#fff5e0', border: '#f5d38a' },
+  nouveau: { color: '#3f38d0', background: '#ececfb', border: '#cfcdf6' }
+}
+function VisitReasons({ reasons, status }) {
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '5px' }}>
+      {reasons.map((reason, index) => {
+        const fromIa = reason.endsWith('(IA)')
+        const tone = fromIa ? { color: '#475467', background: '#f2f4f7', border: '#e4e7ec' } : (VISIT_REASON_TONES[status] || VISIT_REASON_TONES.retard)
+        return (
+          <span key={index} style={{ padding: '1px 7px', borderRadius: '999px', fontSize: '10.5px', fontWeight: 600, lineHeight: 1.6, color: tone.color, background: tone.background, border: `1px solid ${tone.border}` }}>
+            {reason}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+const INSIGHTS_MODULES = [
+  { id: 'insights_portfolio', label: 'Portefeuille clients' },
+  { id: 'insights_stock', label: 'Stock & produits' },
+  { id: 'insights_quality', label: 'Contrôle des données' },
+  { id: 'insights_kpi', label: 'Indicateurs' },
+  { id: 'insights_live', label: 'Suivi en direct' },
+  { id: 'insights_client', label: 'Fiche client' }
+]
+
+// Premiere page : choix du type de tournee en grandes cartes, puis etapes de preparation.
+const DASHBOARD_MODES = [
+  { value: 'vente', title: 'Tournée de vente', text: 'Clients classés par priorité et chance d’achat (IA)', color: '#2563eb' },
+  { value: 'recouvrement', title: 'Tournée de recouvrement', text: 'Clients classés par priorité de recouvrement', color: '#16a34a' }
+]
+const DASHBOARD_STEPS = ['Filtres', 'Analyse IA', 'Ajustement et validation']
 
 const JOURS_TO_INDEX = {
   Dimanche: 0,
@@ -116,13 +167,12 @@ function getClientSelectionKey(row) {
 
 function App() {
   const auth = useAuth()
-  const [activeModule, setActiveModule] = useState('dashboard')
+  const [selectedModule, setActiveModule] = useState('dashboard')
+  const activeModule = selectedModule === 'ia_performance' && !auth.isManager ? 'dashboard' : selectedModule
   const [loading, setLoading] = useState(false)
   const [erreur, setErreur] = useState(null)
   const [topClientsInput, setTopClientsInput] = useState('')
   const [targetChiffreInput, setTargetChiffreInput] = useState('')
-  const [isTraining, setIsTraining] = useState(false)
-  const [learningStatus, setLearningStatus] = useState(null)
   const [options, setOptions] = useState({ routes: [], commerciaux: [], defaultRouteByCommercial: {}, produits: [] })
   const [routeAutoAligned, setRouteAutoAligned] = useState(null)
   const [donneesTournee, setDonneesTournee] = useState(null)
@@ -141,7 +191,26 @@ function App() {
     () => ['Lundi', 'Mardi', 'Mercredi', 'Jeudi', 'Vendredi', 'Samedi', 'Dimanche'],
     []
   )
-  const plannerModules = useMemo(() => buildPlannerModules(), [])
+  const plannerModules = useMemo(() => {
+    const modules = [...buildPlannerModules(), ...INSIGHTS_MODULES]
+    return auth.isManager ? [...modules, { id: 'ia_performance', label: 'Performance IA' }] : modules
+  }, [auth.isManager])
+  const [insightsClientCode, setInsightsClientCode] = useState('')
+  const openInsightsClient = useCallback(code => {
+    setInsightsClientCode(String(code || '').trim())
+    setActiveModule('insights_client')
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [])
+  // Controle des donnees : resume (cloche + alerte de connexion) et verification avant generation.
+  const dataQualitySummary = useDataQualitySummary(auth.isAuthenticated)
+  const dataQualityGate = useDataQualityGateState()
+  const { confirmBeforeGenerate } = dataQualityGate
+  const dataQualityContext = useMemo(() => ({ confirmBeforeGenerate }), [confirmBeforeGenerate])
+  // Les anomalies ne s'affichent plus a l'ouverture : seulement avant la generation d'un plan.
+  const openDataQuality = useCallback(() => {
+    setActiveModule('insights_quality')
+    window.scrollTo({ top: 0, behavior: 'instant' })
+  }, [])
 
   const [filtres, setFiltres] = useState({
     route: '',
@@ -203,23 +272,6 @@ function App() {
     }
   }, [auth.isAuthenticated])
 
-  const loadLearningStatus = async () => {
-    try {
-      const res = await apiClient.get(`${API_URL}/api/tournees/next-best-visits/learning/status`)
-      setLearningStatus(res.data)
-    } catch (error) {
-      console.error('Erreur chargement statut apprentissage IA:', error)
-      setLearningStatus(null)
-    }
-  }
-
-  useEffect(() => {
-    if (!auth.isAuthenticated) {
-      return
-    }
-    loadLearningStatus()
-  }, [auth.isAuthenticated])
-
   useEffect(() => {
     if (!navigator.geolocation) return
 
@@ -267,6 +319,11 @@ function App() {
   }, [effectiveDatePrecise, filtres.mode_date])
 
   const rechercherTournees = async () => {
+    const allowed = await confirmBeforeGenerate({
+      mode: filtres.mode_tournee === 'recouvrement' ? 'recouvrement' : 'vente',
+      commercials: filtres.commercial ? [filtres.commercial] : []
+    })
+    if (!allowed) return
     try {
       setLoading(true)
       setErreur(null)
@@ -358,22 +415,6 @@ function App() {
     }
   }
 
-  const entrainerIA = async () => {
-    if (window.confirm("Un nouveau modele va etre entraine sur tout l'historique. Il ne remplacera le modele actuel que s'il est meilleur sur les ventes recentes. Lancer maintenant ?")) {
-      setIsTraining(true)
-      try {
-        const res = await apiClient.post(`${API_URL}/api/train-ia`)
-        alert(res.data.message)
-      } catch (err) {
-        alert(err?.response?.data?.message || "Le reentrainement manuel a echoue. L'application continue d'utiliser le dernier modele valide.")
-      } finally {
-        setIsTraining(false)
-        loadLearningStatus()
-      }
-    }
-  }
-
-  const learningSummary = useMemo(() => describeModelLearningStatus(learningStatus), [learningStatus])
   const tournees = useMemo(() => editableTournees, [editableTournees])
   const chargeTotale = useMemo(() => {
     if (!tournees.length) {
@@ -440,11 +481,20 @@ function App() {
 
   const suggestionRows = useMemo(() => {
     const selectedKeys = new Set(tournees.map(row => getClientSelectionKey(row)).filter(Boolean))
-    return additionalSuggestions.filter(row => {
+    const notAlreadySelected = additionalSuggestions.filter(row => {
       const key = getClientSelectionKey(row)
       return key && !selectedKeys.has(key)
     })
-  }, [additionalSuggestions, tournees])
+    // Recouvrement : panneau "A reporter" = clients urgents en surplus de capacite ;
+    // leur CA predit n'est pas le critere, on les garde tous.
+    if (isRecouvrementMode) return notAlreadySelected
+    // Vente : le panneau dit "pour augmenter le chiffre d'affaire predit". Un client
+    // urgent sans prediction IA (chiffre_brut = 0, score 0) n'ajoute aucun CA : il
+    // n'a pas sa place ici. On ne garde que les vrais gains, du meilleur au moindre.
+    return notAlreadySelected
+      .filter(row => Number(row.chiffre_brut) > 0)
+      .sort((a, b) => Number(b.chiffre_brut || 0) - Number(a.chiffre_brut || 0))
+  }, [additionalSuggestions, tournees, isRecouvrementMode])
 
   const routingCandidates = useMemo(() => {
     return tourneesAffichees
@@ -783,67 +833,20 @@ function App() {
   }
 
   return (
-    <div style={{ fontFamily: '"Segoe UI", Roboto, Helvetica, Arial, sans-serif', backgroundColor: '#f4f7fa', minHeight: '100vh', color: '#333' }}>
-      <div style={{
-        position: 'sticky',
-        top: 0,
-        zIndex: 20,
-        backgroundColor: 'rgba(255, 255, 255, 0.85)',
-        backdropFilter: 'blur(10px)',
-        WebkitBackdropFilter: 'blur(10px)',
-        borderBottom: '1px solid #e7e9f0',
-        boxShadow: '0 1px 0 rgba(16, 24, 40, 0.04)'
-      }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '14px 40px' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-            <img src="/clediss-logo.jpg" alt="" style={{ width: '44px', height: '44px', borderRadius: '11px' }} />
-            <span style={{ fontWeight: 800, fontSize: '22px', letterSpacing: '0.03em', color: '#1e1b2e' }}>NOMADIS</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
-            <span style={{
-              padding: '6px 14px',
-              borderRadius: '999px',
-              fontSize: '13px',
-              fontWeight: 700,
-              letterSpacing: '0.02em',
-              color: 'var(--clediss-purple)',
-              backgroundColor: 'rgba(124, 58, 237, 0.1)'
-            }}>
-              {auth.isManager ? 'RESPONSABLE' : 'COMMERCIAL'} {auth.code ? `· ${auth.code}` : ''}
-            </span>
-            <button
-              type="button"
-              onClick={auth.logout}
-              style={{ padding: '8px 16px', borderRadius: '8px', border: 'none', background: 'transparent', color: '#64748b', fontWeight: '600', fontSize: '14px', cursor: 'pointer' }}
-            >
-              Se deconnecter
-            </button>
-          </div>
-        </div>
-        <div style={{ display: 'flex', gap: '30px', padding: '0 40px', flexWrap: 'wrap' }}>
-          {plannerModules.map(module => (
-            <button
-              key={module.id}
-              onClick={() => setActiveModule(module.id)}
-              style={{
-                padding: '13px 2px',
-                background: 'none',
-                border: 'none',
-                borderBottom: activeModule === module.id ? '2.5px solid var(--clediss-purple)' : '2.5px solid transparent',
-                color: activeModule === module.id ? 'var(--clediss-purple)' : '#64748b',
-                fontWeight: activeModule === module.id ? '700' : '500',
-                fontSize: '15px',
-                cursor: 'pointer',
-                transition: 'color 0.15s, border-color 0.15s'
-              }}
-            >
-              {module.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div style={{ padding: '28px 40px' }}>
+    <AppShell modules={plannerModules} activeModule={activeModule} onModuleChange={setActiveModule} auth={auth}
+      topbarExtras={<NotificationBell onOpenClient={openInsightsClient} quality={dataQualitySummary} onOpenQuality={openDataQuality} />}>
+      <DataQualityContext.Provider value={dataQualityContext}>
+      {dataQualityGate.dialog && <DataQualityGateDialog dialog={dataQualityGate.dialog}
+        onContinue={() => dataQualityGate.close(true)} onCancel={() => dataQualityGate.close(false)}
+        onOpen={() => { dataQualityGate.close(false); openDataQuality() }} />}
+      <div className="nomadis-module-content">
+      {activeModule === 'ia_performance' && auth.isManager && <ModelPerformance />}
+      {activeModule === 'insights_portfolio' && <ClientPortfolio onOpenClient={openInsightsClient} />}
+      {activeModule === 'insights_stock' && <StockProducts />}
+      {activeModule === 'insights_quality' && <DataQuality onOpenClient={openInsightsClient} />}
+      {activeModule === 'insights_kpi' && <KpiDashboard onOpenClient={openInsightsClient} />}
+      {activeModule === 'insights_live' && <LiveTracking onOpenClient={openInsightsClient} />}
+      {activeModule === 'insights_client' && <ClientProfile clientCode={insightsClientCode} onClientChange={setInsightsClientCode} />}
       <div style={{ display: activeModule === 'recovery' ? 'block' : 'none' }}>
         <CoveragePlanner api={API_URL} />
       </div>
@@ -857,8 +860,17 @@ function App() {
       </div>
 
       <div style={{ display: activeModule === 'dashboard' ? 'block' : 'none' }}>
+      {/* Type de tournee : deux grandes cartes a la place du menu deroulant */}
+      <div className="dash-modes" role="radiogroup" aria-label="Type de tournée">
+        {DASHBOARD_MODES.map(mode => <button key={mode.value} type="button" role="radio" aria-checked={filtres.mode_tournee === mode.value}
+          className={'dash-mode' + (filtres.mode_tournee === mode.value ? ' is-selected' : '')} style={{ '--mode-color': mode.color }}
+          onClick={() => handleChangeFiltre('mode_tournee', mode.value)}>
+          <span className="dash-mode-text"><strong>{mode.title}</strong><small>{mode.text}</small></span>
+          <span className="dash-mode-check" aria-hidden="true"><KpiIcon name="check" /></span>
+        </button>)}
+      </div>
       {filtres.mode_tournee === 'vente' || filtres.mode_tournee === 'recouvrement' ? (
-        <div className="nomadis-segmented" style={{ marginBottom: '20px' }}>
+        <div className="nomadis-segmented" style={{ marginBottom: '14px' }}>
           <button
             type="button"
             className={(filtres.mode_tournee === 'vente' ? dashboardVenteView : dashboardRecouvrementView) === 'plan' ? 'active' : ''}
@@ -882,68 +894,53 @@ function App() {
         ) ? 'none' : 'block'
       }}>
       {routeAutoAligned && (
-        <div style={{ backgroundColor: '#eef6ff', border: '1px solid #bcdcff', color: '#0958a5', borderRadius: '8px', padding: '10px 14px', marginBottom: '14px', fontSize: '13px' }}>
+        <div style={{ backgroundColor: '#eef6ff', border: '1px solid #bcdcff', color: '#0958a5', borderRadius: '8px', padding: '10px 14px', marginBottom: '14px', fontSize: '12px' }}>
           Un commercial peut avoir des clients sur plusieurs routes : la route sert d'information,
           elle ne filtre plus ses clients. Tous les clients actifs de ce commercial sont inclus
           (sa route principale est <b>Route {routeAutoAligned.boundRoute}</b>, le select affichait Route {routeAutoAligned.requestedRoute || '?'}).
         </div>
       )}
 
-      <div style={{ backgroundColor: 'white', padding: '24px', borderRadius: '16px', border: '1px solid #eef0f4', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)', marginBottom: '30px' }}>
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '18px' }}>
-          <div>
-            <h2 style={{ margin: 0, color: '#1e1b2e', fontSize: '22px', fontWeight: 800, letterSpacing: '-0.01em' }}>Dashboard Optimisation - IA Nomadis</h2>
-            <p style={{ margin: '6px 0 0 0', color: '#6c757d', fontSize: '14px' }}>Systeme intelligent de repartition et de chargement</p>
-            <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginTop: '8px' }}>
-              <span style={{ width: '7px', height: '7px', borderRadius: '50%', backgroundColor: learningSummary.tone === 'warning' ? '#f59e0b' : (learningSummary.tone === 'ok' ? '#22c55e' : '#9ca3af'), display: 'inline-block', flexShrink: 0 }} />
-              <span style={{ color: '#4b5563', fontSize: '12px', fontWeight: '600' }}>{learningSummary.text}</span>
-            </div>
+      {/* Ou en est la preparation : filtres, analyse IA, puis ajustement et validation */}
+      <ol className="dash-progress" aria-label="Étapes de préparation">
+        {DASHBOARD_STEPS.map((label, index) => {
+          const current = loading ? 1 : tournees.length > 0 ? 2 : 0
+          const state = index < current ? 'done' : index === current ? 'current' : 'todo'
+          return <li key={label} className={'is-' + state} aria-current={state === 'current' ? 'step' : undefined}>
+            <span>{state === 'done' ? <KpiIcon name="check" /> : index + 1}</span>{label}
+          </li>
+        })}
+      </ol>
+
+      <div className="nm-panel dash-panel">
+        <div className="dash-head">
+          <div className="dash-head-text">
+            <h2 className="dash-title">Dashboard Optimisation - IA Nomadis</h2>
+            <p className="dash-sub">Systeme intelligent de repartition et de chargement</p>
           </div>
 
-          <button
-            onClick={entrainerIA}
-            disabled={isTraining || !auth.isManager}
-            title={auth.isManager ? undefined : 'Reserve au responsable.'}
-            style={{
-              padding: '10px 18px',
-              background: isTraining ? '#fff7ed' : '#f9fafb',
-              color: isTraining ? '#c2410c' : '#475569',
-              border: '1.5px solid ' + (isTraining ? '#fed7aa' : '#e4e7ec'),
-              borderRadius: '10px',
-              cursor: isTraining || !auth.isManager ? 'not-allowed' : 'pointer',
-              fontWeight: '600',
-              fontSize: '14px',
-              transition: '0.15s',
-              opacity: auth.isManager ? 1 : 0.5,
-              whiteSpace: 'nowrap'
-            }}
-          >
-            {isTraining ? 'Reentrainement en cours...' : '⟳ Forcer un reentrainement IA'}
-          </button>
         </div>
 
-        <div style={{ fontSize: '13px', fontWeight: 700, color: '#1e1b2e', marginBottom: '16px', textTransform: 'uppercase', letterSpacing: '0.04em', borderTop: '1px solid #eef0f4', paddingTop: '18px' }}>
-          Filtres de generation
-        </div>
-        <div style={{ display: 'flex', alignItems: 'flex-end', gap: '15px', flexWrap: 'wrap' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Route / Depot</label>
+        <div className="dash-filters-label">Filtres de generation</div>
+        <div className="dash-filters">
+        <div className="nm-field">
+          <label className="nm-label">Route / Depot</label>
           <select className="nomadis-filter-input" value={filtres.route} onChange={e => handleChangeFiltre('route', e.target.value)}>
             <option value="">-- Toutes --</option>
             {options.routes.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Commercial</label>
+        <div className="nm-field">
+          <label className="nm-label">Commercial</label>
           <select className="nomadis-filter-input" value={filtres.commercial} onChange={e => handleChangeFiltre('commercial', e.target.value)}>
             <option value="">-- Tous --</option>
             {options.commerciaux.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
           </select>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Date precise</label>
+        <div className="nm-field">
+          <label className="nm-label">Date precise</label>
           <input
             type="date"
             min={businessTodayIso()}
@@ -952,14 +949,14 @@ function App() {
             onChange={e => handleChangeFiltre('date_precise', e.target.value)}
           />
           {periode && (
-            <div style={{ marginTop: '6px', fontSize: '11px', color: '#6c757d' }}>
+            <div style={{ marginTop: '6px', fontSize: '11.5px', color: '#6c757d' }}>
               Periode: <b>{periode.date_debut}</b> {'->'} <b>{periode.date_fin}</b>
             </div>
           )}
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '150px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Nombre de clients</label>
+        <div className="nm-field">
+          <label className="nm-label">Nombre de clients</label>
           <input
             type="number"
             className="nomadis-filter-input"
@@ -980,8 +977,8 @@ function App() {
           />
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>
+        <div className="nm-field">
+          <label className="nm-label">
             {filtres.mode_tournee === 'recouvrement' ? 'Seuil encours (TND)' : 'Objectif CA (TND)'}
           </label>
           <input
@@ -1000,20 +997,8 @@ function App() {
           />
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Type de tournee</label>
-          <select
-            className="nomadis-filter-input"
-            value={filtres.mode_tournee}
-            onChange={e => handleChangeFiltre('mode_tournee', e.target.value)}
-          >
-            <option value="vente">Prediction de vente</option>
-            <option value="recouvrement">Tournee de recouvrement</option>
-          </select>
-        </div>
-
-        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minWidth: '170px' }}>
-          <label style={{ fontSize: '13px', fontWeight: '600', color: '#4b5563', marginBottom: '6px' }}>Jour de la semaine</label>
+        <div className="nm-field">
+          <label className="nm-label">Jour de la semaine</label>
           <select
             className="nomadis-filter-input"
             value={filtres.jour_semaine}
@@ -1026,51 +1011,57 @@ function App() {
           </select>
         </div>
 
-        <button onClick={rechercherTournees} disabled={loading} style={{ padding: '11px 26px', background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)', color: 'white', border: 'none', borderRadius: '10px', cursor: loading ? 'not-allowed' : 'pointer', fontWeight: '700', fontSize: '14px', height: '42px', boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)', transition: '0.2s' }}>
-          {loading ? 'Recherche IA...' : "Analyser avec l'IA"}
+        <button onClick={rechercherTournees} disabled={loading} className="nm-btn nm-btn-primary dash-submit">
+          <KpiIcon name={loading ? 'refresh' : 'sparkles'} />{loading ? 'Recherche IA...' : "Analyser avec l'IA"}
         </button>
         </div>
       </div>
 
-      {erreur && <div style={{ padding: '15px', backgroundColor: '#f8d7da', color: '#721c24', borderRadius: '6px', marginBottom: '20px' }}>{erreur}</div>}
+      {erreur && <div style={{ padding: '15px', backgroundColor: '#f8d7da', color: '#721c24', borderRadius: '6px', marginBottom: '14px' }}>{erreur}</div>}
+
+      {donneesTournee && isRecouvrementMode && <RecoveryHistoryNotice history={donneesTournee.recovery_history} />}
 
       {donneesTournee && (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '18px', marginBottom: '30px' }}>
+        <div className="dash-kpis">
           <div className="nomadis-stat-card">
-            <span className="nomadis-stat-accent" style={{ background: 'var(--clediss-gradient-flat)' }} />
-            <p className="nomadis-stat-label">{isRecouvrementMode ? 'Clients a visiter' : 'Clients VIP Detectes'}</p>
+            <TileIcon name="users" color="#2563eb" />
+            <p className="nomadis-stat-label">Clients a visiter</p>
             <h2 className="nomadis-stat-value" style={{ color: '#1e1b2e' }}>{tourneesAffichees.length}</h2>
           </div>
           <div className="nomadis-stat-card">
-            <span className="nomadis-stat-accent" style={{ backgroundColor: '#22c55e' }} />
+            <TileIcon name="money" color="#16a34a" />
             <p className="nomadis-stat-label">{isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'Vente Predite (IA)'}</p>
-            <h2 className="nomadis-stat-value" style={{ color: '#16a34a' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '16px' }}>TND</span></h2>
+            <h2 className="nomadis-stat-value" style={{ color: '#16a34a' }}>{Math.round(chiffreTotal).toLocaleString()} <span style={{ fontSize: '13.5px' }}>TND</span></h2>
             {isRecouvrementMode && (
-              <p style={{ margin: '6px 0 0 0', fontSize: '11px', color: '#6c757d' }}>
+              <p style={{ margin: '6px 0 0 0', fontSize: '11.5px', color: '#6c757d' }}>
                 Plafond si tous paient : {Math.round(collectePlafondTotal).toLocaleString()} TND
               </p>
             )}
           </div>
           <div className="nomadis-stat-card">
-            <span className="nomadis-stat-accent" style={{ backgroundColor: '#f97316' }} />
+            <TileIcon name="truck" color="#f59e0b" />
             <p className="nomadis-stat-label">{isRecouvrementMode ? 'Encours moyen / client' : 'Charge IA Suggeree'}</p>
             <h2 className="nomadis-stat-value" style={{ color: '#ea580c' }}>
               {isRecouvrementMode
                 ? `${montantMoyenRecouvrement.toLocaleString(undefined, { maximumFractionDigits: 1 })} `
                 : `${quantiteTotalCamion} `}
-              <span style={{ fontSize: '16px' }}>{isRecouvrementMode ? 'TND' : 'Unites'}</span>
+              <span style={{ fontSize: '13.5px' }}>{isRecouvrementMode ? 'TND' : 'Unites'}</span>
             </h2>
           </div>
         </div>
       )}
 
-      <div style={{ display: 'flex', gap: '30px', flexWrap: 'wrap' }}>
-        <div style={{ flex: '2', minWidth: '600px', backgroundColor: 'white', borderRadius: '16px', border: '1px solid #eef0f4', padding: '22px', boxShadow: '0 1px 2px rgba(16, 24, 40, 0.04)' }}>
-          <h3 style={{ margin: '0 0 14px 0', color: '#1e1b2e', fontSize: '16px', fontWeight: 700, paddingBottom: '14px', borderBottom: '1px solid #eef0f4' }}>
+      <div className="dash-results">
+        {/* Liste affichee seulement quand l'analyse a renvoye des clients (pas de bloc vide avant) */}
+        <div className="nm-panel dash-list" hidden={tournees.length === 0}>
+          <div className="dash-list-head">
+          <h3 className="dash-list-title">
             {isRecouvrementMode ? 'Liste des clients (tries par priorite de recouvrement)' : 'Liste des clients (tries par Intelligence IA)'}
           </h3>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: '12px', alignItems: 'center', flexWrap: 'wrap', marginBottom: '12px' }}>
-            <div style={{ fontSize: '12px', color: '#667085', fontWeight: '600' }}>
+          {tourneesAffichees.length > 0 && <span className="nm-badge nm-badge-primary">{tourneesAffichees.length} client{tourneesAffichees.length > 1 ? 's' : ''}</span>}
+          </div>
+          <div className="dash-list-hint-row">
+            <div className="dash-list-hint">
               {isRecouvrementMode
                 ? "Tu peux modifier l'ordre des clients avant validation."
                 : "Tu peux modifier la quantite et l'ordre des clients avant validation."}
@@ -1079,53 +1070,47 @@ function App() {
               <button
                 type="button"
                 onClick={resetManualRouteOrder}
-                style={{
-                  padding: '8px 12px',
-                  borderRadius: '8px',
-                  border: '1px solid #d0d5dd',
-                  backgroundColor: 'white',
-                  color: '#344054',
-                  fontWeight: '700',
-                  cursor: 'pointer'
-                }}
+                className="nm-btn nm-btn-secondary nm-btn-sm"
               >
                 Reoptimiser l'ordre
               </button>
             )}
           </div>
-          <div style={{ overflowX: 'auto', maxHeight: '380px' }}>
-            <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '13px' }}>
-              <thead style={{ position: 'sticky', top: 0, backgroundColor: '#f8f9fa' }}>
+          <div className="dash-list-scroll">
+            <table className="dash-client-table" style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+              <thead>
                 <tr>
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>{isRecouvrementMode ? 'PRIORITE' : 'SCORE VIP'}</th>
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>{isRecouvrementMode ? 'MONTANT ECHU' : 'QTE. RECO'}</th>
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>JOUR</th>
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>CLIENT</th>
+                  <th title={isRecouvrementMode ? undefined : "Priorite de visite : la plus forte entre l'urgence du client (credit echu, retard sur son rythme, nouveau client) et le score IA de vente."}>PRIORITE</th>
+                  <th>{isRecouvrementMode ? 'MONTANT ECHU' : 'QTE. RECO'}</th>
+                  <th>JOUR</th>
+                  <th>CLIENT</th>
                   {!isRecouvrementMode && (
-                    <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>CHIFFRE PREDIT</th>
+                    <th>CHIFFRE PREDIT</th>
                   )}
-                  <th style={{ textAlign: 'left', padding: '12px 8px', borderBottom: '2px solid #dee2e6', color: '#495057' }}>ZONE COMM.</th>
+                  <th>ZONE COMM.</th>
                 </tr>
               </thead>
               <tbody>
                 {tournees.length === 0 ? (
-                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '48px 20px', textAlign: 'center' }}>
-                    <div style={{ fontSize: '32px', marginBottom: '8px', opacity: 0.5 }}>◌</div>
-                    <div style={{ color: '#475569', fontWeight: 600, fontSize: '14px' }}>Aucun resultat pour le moment</div>
-                    <div style={{ color: '#94a3b8', fontSize: '13px', marginTop: '4px' }}>Lance une analyse avec l'IA ou verifie tes filtres.</div>
+                  <tr><td colSpan={isRecouvrementMode ? 5 : 6} style={{ padding: '32px 16px', textAlign: 'center' }}>
+                    <div style={{ fontSize: '22px', marginBottom: '8px', opacity: 0.5 }}>◌</div>
+                    <div style={{ color: '#475569', fontWeight: 600, fontSize: '13px' }}>Aucun resultat pour le moment</div>
+                    <div style={{ color: '#94a3b8', fontSize: '12px', marginTop: '4px' }}>Lance une analyse avec l'IA ou verifie tes filtres.</div>
                   </td></tr>
                 ) : (
                   tourneesAffichees.map((row, idx) => {
-                    let scoreColor = '#dc3545'
-                    if (row.score_ia >= 80) scoreColor = '#198754'
-                    else if (row.score_ia >= 50) scoreColor = '#fd7e14'
-
                     const jourLabel = getJourLabel(idx)
 
                     return (
-                      <tr key={idx} style={{ backgroundColor: idx % 2 === 0 ? 'white' : '#f8f9fa', transition: '0.2s' }}>
-                        <td style={{ padding: '10px 8px', borderBottom: '1px solid #e9ecef', fontWeight: 'bold', color: scoreColor }}>
-                          {Number(row.score_ia || 0).toFixed(1)} / 100
+                      <tr key={idx}>
+                        <td>
+                          {(() => {
+                            const priority = Number(row.priority_score ?? row.score_ia ?? 0)
+                            return <span className={'nm-score ' + (priority >= 80 ? 'nm-score-high' : (priority >= 50 ? 'nm-score-mid' : 'nm-score-low'))}>{priority.toFixed(1)}<small> / 100</small></span>
+                          })()}
+                          {!isRecouvrementMode && row.priority_source === 'urgence' && (
+                            <div style={{ fontSize: '10.5px', color: '#98a2b3', marginTop: '3px' }}>Score IA : {Number(row.score_ia || 0).toFixed(1)}</div>
+                          )}
                         </td>
                         <td style={{ padding: '10px 8px', borderBottom: '1px solid #e9ecef' }}>
                           {isRecouvrementMode ? (
@@ -1141,19 +1126,37 @@ function App() {
                                     border: '1px solid #e4e7ec',
                                     backgroundColor: '#f8fafc',
                                     fontWeight: '700',
-                                    color: '#0d6efd',
+                                    color: '#2563eb',
                                     textAlign: 'right'
                                   }}
                                 >
                                   {Number(row.encours_credit || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}
                                 </div>
-                                <span style={{ fontWeight: '700', color: '#0d6efd' }}>TND</span>
+                                <span style={{ fontWeight: '700', color: '#2563eb' }}>TND</span>
                               </div>
-                              <div style={{ fontSize: '11px', color: '#6c757d', marginTop: '4px' }}>
+                              <div style={{ fontSize: '11.5px', color: '#6c757d', marginTop: '4px' }}>
                                 Dette totale : {Number(row.encours_total ?? row.encours_credit ?? 0).toFixed(1)} TND
-                                {row.days_overdue != null ? ` - ${Math.round(Number(row.days_overdue))} j de retard` : ''}
                               </div>
-                              <div style={{ fontSize: '11px', color: '#98a2b3', marginTop: '2px' }}>
+                              {row.main_balance_amount != null && Number(row.main_balance_amount) > 0 && (
+                                <div style={{ fontSize: '11.5px', color: '#6c757d', marginTop: '2px' }}>
+                                  Plus gros montant : {Number(row.main_balance_amount).toFixed(1)} TND
+                                  {row.main_balance_days_overdue != null ? ` - ${Math.round(Number(row.main_balance_days_overdue))} j de retard` : ''}
+                                </div>
+                              )}
+                              {row.days_overdue != null && (
+                                <div style={{ fontSize: '11.5px', color: '#6c757d', marginTop: '2px' }}>
+                                  Plus ancien reliquat : {Math.round(Number(row.days_overdue))} j de retard
+                                </div>
+                              )}
+                              {row.has_exceptional_amount && (
+                                <div
+                                  title="Un seul document dépasse 20 000 TND : à vérifier avant de planifier la visite."
+                                  style={{ display: 'inline-block', marginTop: '4px', padding: '1px 8px', borderRadius: '999px', fontSize: '11.5px', fontWeight: 600, color: '#b54708', background: '#fffaeb', border: '1px solid #fedf89' }}
+                                >
+                                  ⚠ Montant exceptionnel, à vérifier
+                                </div>
+                              )}
+                              <div style={{ fontSize: '11.5px', color: '#98a2b3', marginTop: '2px' }}>
                                 {row.collecte_prevue == null
                                   ? 'Paiement habituel : historique insuffisant'
                                   : `Paiement habituel estime : ${Number(row.collecte_prevue).toFixed(1)} TND`}
@@ -1174,15 +1177,15 @@ function App() {
                                     borderRadius: '6px',
                                     border: '1px solid #cbd5e1',
                                     fontWeight: '700',
-                                    color: '#0d6efd'
+                                    color: '#2563eb'
                                   }}
                                 />
                                 <div
                                   onClick={() => setClickedClient(clickedClient === idx ? null : idx)}
                                   style={{
                                     fontWeight: 'bold',
-                                    fontSize: '13px',
-                                    color: '#0d6efd',
+                                    fontSize: '12px',
+                                    color: '#2563eb',
                                     cursor: 'pointer',
                                     padding: '4px 8px',
                                     borderRadius: '4px',
@@ -1204,7 +1207,7 @@ function App() {
                                     row.produits.map((prod, pIdx) => (
                                       <div key={pIdx} style={{ display: 'flex', justifyContent: 'space-between', padding: '4px 0', borderBottom: pIdx < row.produits.length - 1 ? '1px solid #e9ecef' : 'none', color: '#333' }}>
                                         <span style={{ fontWeight: '500' }}>{prod.nom}</span>
-                                        <span style={{ fontWeight: 'bold', color: '#0d6efd' }}>{prod.quantite} unites</span>
+                                        <span style={{ fontWeight: 'bold', color: '#2563eb' }}>{prod.quantite} unites</span>
                                       </div>
                                     ))
                                   ) : (
@@ -1256,7 +1259,20 @@ function App() {
                                 ↓
                               </button>
                             </div>
-                            <div>{row.nom} ({row.nbr_client})</div>
+                            <div>
+                              {row.nom} ({row.nbr_client})
+                              {row.has_gps === false && (
+                                <span
+                                  title="Ce client n'a pas de coordonnees GPS reelles en base : il est absent de la carte et des calculs de distance."
+                                  style={{ marginLeft: '6px', padding: '1px 6px', borderRadius: '999px', fontSize: '10.5px', fontWeight: 600, color: '#b54708', background: '#fffaeb', border: '1px solid #fedf89' }}
+                                >
+                                  ⚠ GPS manquant
+                                </span>
+                              )}
+                              {!isRecouvrementMode && Array.isArray(row.visit_reasons) && row.visit_reasons.length > 0 && (
+                                <VisitReasons reasons={row.visit_reasons} status={row.urgency_status} />
+                              )}
+                            </div>
                           </div>
                         </td>
                         {!isRecouvrementMode && (
@@ -1292,9 +1308,9 @@ function App() {
         </div>
 
         {donneesTournee && (
-          <div style={{ flex: '1', minWidth: '350px', display: 'flex', flexDirection: 'column', gap: '20px' }}>
+          <div className="dash-side">
             {!isRecouvrementMode && suggestionRows.length > 0 && (
-              <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
+              <div style={{ backgroundColor: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
                 <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>Autres propositions IA</h3>
                 <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: '#667085', fontWeight: '600' }}>
                   Ajoute les clients que tu veux pour augmenter le chiffre d'affaire predit.
@@ -1316,7 +1332,7 @@ function App() {
                       }}
                     >
                       <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: '800', color: '#1d2939', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${row.nom} (${row.nbr_client})`}>
+                        <div style={{ fontWeight: '800', color: '#1d2939', fontSize: '13px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${row.nom} (${row.nbr_client})`}>
                           {row.nom} ({row.nbr_client})
                         </div>
                         <div style={{ marginTop: '4px', fontSize: '12px', color: '#667085' }}>
@@ -1324,7 +1340,7 @@ function App() {
                           {' - '}
                           {Number(row.qte_reco || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })} unites
                         </div>
-                        <div style={{ marginTop: '2px', fontSize: '11px', color: '#98a2b3', fontWeight: '700' }}>
+                        <div style={{ marginTop: '2px', fontSize: '11.5px', color: '#98a2b3', fontWeight: '700' }}>
                           Score IA: {Number(row.score_ia || 0).toFixed(1)} / 100
                         </div>
                       </div>
@@ -1352,7 +1368,7 @@ function App() {
             )}
 
             {isRecouvrementMode && donneesTournee?.recovery_capacity?.applied && (
-              <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
+              <div style={{ backgroundColor: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
                 <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>A reporter</h3>
                 <p style={{ margin: '0 0 14px 0', fontSize: '12px', color: '#667085', fontWeight: '600' }}>
                   Capacite du commercial : {donneesTournee.recovery_capacity.max_clients} client(s)
@@ -1368,13 +1384,13 @@ function App() {
                         style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '12px', padding: '12px', borderRadius: '10px', border: '1px solid #e4e7ec', backgroundColor: '#fcfcfd' }}
                       >
                         <div style={{ minWidth: 0 }}>
-                          <div style={{ fontWeight: '800', color: '#1d2939', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${row.nom} (${row.nbr_client})`}>
+                          <div style={{ fontWeight: '800', color: '#1d2939', fontSize: '13px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={`${row.nom} (${row.nbr_client})`}>
                             {row.nom} ({row.nbr_client})
                           </div>
                           <div style={{ marginTop: '4px', fontSize: '12px', color: '#667085' }}>
                             Encours : {Number(row.encours_credit || 0).toLocaleString(undefined, { maximumFractionDigits: 1 })} TND
                           </div>
-                          <div style={{ marginTop: '2px', fontSize: '11px', color: '#98a2b3', fontWeight: '700' }}>
+                          <div style={{ marginTop: '2px', fontSize: '11.5px', color: '#98a2b3', fontWeight: '700' }}>
                             Score IA: {Number(row.score_ia || 0).toFixed(1)} / 100
                           </div>
                         </div>
@@ -1392,61 +1408,95 @@ function App() {
               </div>
             )}
 
-            <div style={{ backgroundColor: '#1a2b4c', color: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.1)' }}>
-              <h3 style={{ marginTop: 0, color: '#0d6efd', borderBottom: '1px solid #334466', paddingBottom: '10px' }}>
-                {isRecouvrementMode ? 'Recouvrement a traiter' : 'Prediction Chargement IA'}
-              </h3>
-              <p style={{ fontSize: '13px', color: '#adb5bd' }}>
-                {isRecouvrementMode
-                  ? "Clients a visiter aujourd'hui (montant echu) :"
-                  : "L'IA suggere ce chargement detaille par produit :"}
-              </p>
+            <section className="ai-load-card">
+              <header className="ai-load-header">
+                <div className="ai-load-heading">
+                  <span className="ai-load-badge">IA</span>
+                  <div className="ai-load-heading-text">
+                    <h3 className="ai-load-title">
+                      {isRecouvrementMode ? 'Recouvrement a traiter' : 'Prediction Chargement IA'}
+                    </h3>
+                    <p className="ai-load-subtitle">
+                      {isRecouvrementMode
+                        ? "Clients a visiter aujourd'hui (montant echu)"
+                        : "Chargement suggere par l'IA, detaille par produit"}
+                    </p>
+                  </div>
+                </div>
+                <div className="ai-load-summary">
+                  {isRecouvrementMode ? (
+                    <>
+                      <span className="ai-load-chip"><strong>{recouvrementList.length}</strong> clients</span>
+                      <span className="ai-load-chip ai-load-chip-accent">
+                        <strong>{recouvrementList.reduce((sum, item) => sum + item.encours, 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong> TND
+                      </span>
+                    </>
+                  ) : chargeTotale.detailsProduits && chargeTotale.detailsProduits.length > 0 ? (
+                    <>
+                      <span className="ai-load-chip"><strong>{chargeTotale.detailsProduits.length}</strong> produits</span>
+                      <span className="ai-load-chip ai-load-chip-accent">
+                        <strong>{chargeTotale.detailsProduits.reduce((sum, prod) => sum + Number(prod.quantite || 0), 0).toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong> unites
+                      </span>
+                    </>
+                  ) : (
+                    <span className="ai-load-chip ai-load-chip-accent"><strong>{quantiteTotalCamion.toLocaleString(undefined, { maximumFractionDigits: 1 })}</strong> unites</span>
+                  )}
+                </div>
+              </header>
 
-              <div style={{ maxHeight: '250px', overflowY: 'auto', paddingRight: '5px' }}>
+              <div className="ai-load-list">
                 {isRecouvrementMode ? (
                   recouvrementList.length > 0 ? recouvrementList.map((item, idx) => (
-                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#2c3e5d', padding: '10px 15px', borderRadius: '8px', marginBottom: '8px', gap: '12px' }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontWeight: 'bold', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }} title={item.nom}>{item.nom}</div>
-                        <div style={{ fontSize: '11px', color: '#9fb3c8' }}>
+                    <div key={idx} className="ai-load-row">
+                      <span className="ai-load-rank">{idx + 1}</span>
+                      <div className="ai-load-info">
+                        <div className="ai-load-name" title={item.nom}>{item.nom}</div>
+                        <div className="ai-load-meta">
                           {item.collecte == null ? 'Paiement habituel : non estimable' : `Paiement habituel estime : ${item.collecte.toFixed(1)} TND`}
                         </div>
                       </div>
-                      <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#20c997', whiteSpace: 'nowrap' }}>{item.encours.toFixed(1)} TND</span>
+                      <span className="ai-load-qty">{item.encours.toFixed(1)}<small>TND</small></span>
                     </div>
                   )) : (
-                    <div style={{ color: '#adb5bd', fontSize: '13px' }}>Aucun encours de recouvrement pour cette selection.</div>
+                    <div className="ai-load-empty">Aucun encours de recouvrement pour cette selection.</div>
                   )
                 ) : chargeTotale.detailsProduits && chargeTotale.detailsProduits.length > 0 ? (
-                  chargeTotale.detailsProduits.map((prod, idx) => (
-                    <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#2c3e5d', padding: '10px 15px', borderRadius: '8px', marginBottom: '8px' }}>
-                      <span style={{ fontWeight: 'bold', fontSize: '14px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', maxWidth: '70%' }} title={prod.nom}>{prod.nom}</span>
-                      <span style={{ fontSize: '16px', fontWeight: 'bold', color: '#20c997' }}>{prod.quantite}</span>
+                  chargeTotale.detailsProduits.map((prod, idx) => {
+                    const maxQuantite = Math.max(...chargeTotale.detailsProduits.map(p => Number(p.quantite || 0)), 1)
+                    const ratio = Math.max(3, Math.min(100, (Number(prod.quantite || 0) / maxQuantite) * 100))
+                    return (
+                      <div key={idx} className="ai-load-row">
+                        <span className="ai-load-rank">{idx + 1}</span>
+                        <div className="ai-load-info">
+                          <div className="ai-load-name" title={prod.nom}>{prod.nom}</div>
+                          <div className="ai-load-bar"><span style={{ width: `${ratio}%` }} /></div>
+                        </div>
+                        <span className="ai-load-qty">{prod.quantite}</span>
+                      </div>
+                    )
+                  })
+                ) : (
+                  [
+                    { label: 'Agro-Alimentaire', value: chargeTotale.agro },
+                    { label: 'Chips & Snacks', value: chargeTotale.chips },
+                    { label: 'Bureautique', value: chargeTotale.bureautique }
+                  ].map((category, idx) => (
+                    <div key={category.label} className="ai-load-row">
+                      <span className="ai-load-rank">{idx + 1}</span>
+                      <div className="ai-load-info">
+                        <div className="ai-load-name">{category.label}</div>
+                      </div>
+                      <span className="ai-load-qty">{category.value}</span>
                     </div>
                   ))
-                ) : (
-                  <>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#2c3e5d', padding: '10px 15px', borderRadius: '8px', marginBottom: '10px' }}>
-                      <span style={{ fontWeight: 'bold' }}>Agro-Alimentaire</span>
-                      <span style={{ fontSize: '18px', fontWeight: 'bold', color: '#fff' }}>{chargeTotale.agro}</span>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#2c3e5d', padding: '10px 15px', borderRadius: '8px', marginBottom: '10px' }}>
-                      <span style={{ fontWeight: 'bold' }}>Chips & Snacks</span>
-                      <span style={{ fontSize: '18px', fontWeight: 'bold', color: '#fff' }}>{chargeTotale.chips}</span>
-                    </div>
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', backgroundColor: '#2c3e5d', padding: '10px 15px', borderRadius: '8px' }}>
-                      <span style={{ fontWeight: 'bold' }}>Bureautique</span>
-                      <span style={{ fontSize: '18px', fontWeight: 'bold', color: '#fff' }}>{chargeTotale.bureautique}</span>
-                    </div>
-                  </>
                 )}
               </div>
-            </div>
+            </section>
 
-            <div style={{ backgroundColor: 'white', padding: '20px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
+            <div style={{ backgroundColor: 'white', padding: '16px', borderRadius: '10px', boxShadow: '0 4px 6px rgba(0,0,0,0.05)' }}>
               <h3 style={{ marginTop: 0, color: '#1a2b4c', borderBottom: '2px solid #f1f3f5', paddingBottom: '10px' }}>Itineraire Optimise</h3>
               <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', marginBottom: '12px' }}>
-                <div style={{ padding: '8px 12px', borderRadius: '8px', backgroundColor: '#eef5ff', color: '#0d6efd', fontSize: '12px', fontWeight: '700' }}>
+                <div style={{ padding: '8px 12px', borderRadius: '8px', backgroundColor: '#e8f0fe', color: '#2563eb', fontSize: '12px', fontWeight: '700' }}>
                   {routePlan.summary ? `${formatDistanceMeters(routePlan.summary.distance)} - ${formatDurationSeconds(routePlan.summary.duration)}` : 'Trace simplifie'}
                 </div>
                 <div style={{ padding: '8px 12px', borderRadius: '8px', backgroundColor: '#f3f7f9', color: '#495057', fontSize: '12px', fontWeight: '700' }}>
@@ -1455,7 +1505,12 @@ function App() {
                     : 'Depart: premier client optimise'}
                 </div>
               </div>
-              <div style={{ marginBottom: '20px' }}>
+              {(routePlan.depotMissing || routePlan.origin?.isFallbackPosition) && (
+                <div style={{ marginBottom: '12px', padding: '10px 12px', borderRadius: '8px', backgroundColor: '#fff3cd', color: '#8a6d3b', fontSize: '12px', fontWeight: '600' }}>
+                  ⚠️ Position du depot non configuree dans la base : la carte affiche un point par defaut, pas le vrai depot.
+                </div>
+              )}
+              <div style={{ marginBottom: '14px' }}>
                 <TourRouteMap routePlan={routePlan} height={360} />
               </div>
               {routePlan.error && (
@@ -1481,16 +1536,16 @@ function App() {
               <div style={{ display: 'grid', gridTemplateColumns: 'minmax(260px, 1fr) minmax(260px, 1fr)', gap: '16px' }}>
                 <div style={{ maxHeight: '220px', overflowY: 'auto', paddingRight: '8px' }}>
                   {routePlan.orderedStops.length ? (
-                    <ol style={{ paddingLeft: '18px', fontSize: '14px', color: '#555' }}>
+                    <ol style={{ paddingLeft: '18px', fontSize: '13px', color: '#555' }}>
                       {routePlan.orderedStops.map((etape, i) => (
                         <li key={i} style={{ marginBottom: '10px' }}>
                           <strong>{etape.step}. {etape.nom}</strong><br />
-                          <span style={{ color: '#6c757d', fontSize: '13px' }}>{etape.adresse}</span>
+                          <span style={{ color: '#6c757d', fontSize: '12px' }}>{etape.adresse}</span>
                         </li>
                       ))}
                     </ol>
                   ) : (
-                    <ul style={{ paddingLeft: '20px', fontSize: '14px', color: '#555' }}>
+                    <ul style={{ paddingLeft: '20px', fontSize: '13px', color: '#555' }}>
                       {itineraire.map((etape, i) => (
                         <li key={i} style={{ marginBottom: '8px' }}>{etape}</li>
                       ))}
@@ -1498,17 +1553,17 @@ function App() {
                   )}
                 </div>
                 <div style={{ backgroundColor: '#f8fbff', border: '1px solid #d8e9ff', borderRadius: '10px', padding: '14px' }}>
-                  <div style={{ fontSize: '13px', fontWeight: '700', color: '#1a2b4c', marginBottom: '8px' }}>Guidage detaille</div>
+                  <div style={{ fontSize: '12px', fontWeight: '700', color: '#1a2b4c', marginBottom: '8px' }}>Guidage detaille</div>
                   <div style={{ maxHeight: '180px', overflowY: 'auto', paddingRight: '6px' }}>
                     {routePlan.steps.length ? routePlan.steps.map(step => (
-                      <div key={step.id} style={{ marginBottom: '8px', fontSize: '13px', color: '#495057', lineHeight: 1.4 }}>
+                      <div key={step.id} style={{ marginBottom: '8px', fontSize: '12px', color: '#495057', lineHeight: 1.4 }}>
                         <strong>{step.text}</strong>
                         <div style={{ color: '#6c757d', fontSize: '12px' }}>
                           {formatDistanceMeters(step.distance)} - {formatDurationSeconds(step.duration)}
                         </div>
                       </div>
                     )) : (
-                      <div style={{ color: '#6c757d', fontSize: '13px' }}>
+                      <div style={{ color: '#6c757d', fontSize: '12px' }}>
                         Le detail tournant par tournant n'est pas encore disponible pour cet itineraire.
                       </div>
                     )}
@@ -1579,11 +1634,11 @@ function App() {
             }}
           >
             <div style={{ padding: '22px 24px', borderBottom: '1px solid #e4e7ec', backgroundColor: '#f8fbff' }}>
-              <div style={{ fontSize: '12px', fontWeight: '800', color: '#0d6efd', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
+              <div style={{ fontSize: '12px', fontWeight: '800', color: '#2563eb', textTransform: 'uppercase', letterSpacing: '0.05em' }}>
                 Confirmation
               </div>
-              <h3 style={{ margin: '8px 0 0 0', color: '#1a2b4c', fontSize: '24px' }}>Valider le Plan de Route</h3>
-              <p style={{ margin: '8px 0 0 0', color: '#667085', fontSize: '14px' }}>
+              <h3 style={{ margin: '8px 0 0 0', color: '#1a2b4c', fontSize: '18px' }}>Valider le Plan de Route</h3>
+              <p style={{ margin: '8px 0 0 0', color: '#667085', fontSize: '13px' }}>
                 Verifie bien les informations ci-dessous avant d'enregistrer la tournee finale.
               </p>
             </div>
@@ -1591,45 +1646,45 @@ function App() {
             <div style={{ padding: '24px', display: 'grid', gap: '14px' }}>
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' }}>
                 <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e4e7ec' }}>
-                  <div style={{ fontSize: '11px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Date</div>
-                  <div style={{ marginTop: '6px', fontSize: '15px', color: '#101828', fontWeight: '700' }}>{validationSelectedDate}</div>
+                  <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Date</div>
+                  <div style={{ marginTop: '6px', fontSize: '13px', color: '#101828', fontWeight: '700' }}>{validationSelectedDate}</div>
                 </div>
                 <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e4e7ec' }}>
-                  <div style={{ fontSize: '11px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Mode</div>
-                  <div style={{ marginTop: '6px', fontSize: '15px', color: '#101828', fontWeight: '700' }}>
+                  <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Mode</div>
+                  <div style={{ marginTop: '6px', fontSize: '13px', color: '#101828', fontWeight: '700' }}>
                     {isRecouvrementMode ? 'Recouvrement' : 'Vente'}
                   </div>
                 </div>
               </div>
 
               <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e4e7ec' }}>
-                <div style={{ fontSize: '11px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Commercial</div>
-                <div style={{ marginTop: '6px', fontSize: '15px', color: '#101828', fontWeight: '700' }}>{selectedCommercialLabel}</div>
+                <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Commercial</div>
+                <div style={{ marginTop: '6px', fontSize: '13px', color: '#101828', fontWeight: '700' }}>{selectedCommercialLabel}</div>
               </div>
 
               <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#f8fafc', border: '1px solid #e4e7ec' }}>
-                <div style={{ fontSize: '11px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Route / Depot</div>
-                <div style={{ marginTop: '6px', fontSize: '15px', color: '#101828', fontWeight: '700' }}>
+                <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: '800', textTransform: 'uppercase' }}>Route / Depot</div>
+                <div style={{ marginTop: '6px', fontSize: '13px', color: '#101828', fontWeight: '700' }}>
                   {validationRouteCode ? `${selectedRouteLabel} - ${validationDepotName}` : validationDepotName}
                 </div>
               </div>
 
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '12px' }}>
                 <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#ecfdf3', border: '1px solid #abefc6' }}>
-                  <div style={{ fontSize: '11px', color: '#027a48', fontWeight: '800', textTransform: 'uppercase' }}>Clients</div>
-                  <div style={{ marginTop: '6px', fontSize: '18px', color: '#027a48', fontWeight: '800' }}>{tourneesAffichees.length}</div>
+                  <div style={{ fontSize: '11.5px', color: '#027a48', fontWeight: '800', textTransform: 'uppercase' }}>Clients</div>
+                  <div style={{ marginTop: '6px', fontSize: '15px', color: '#027a48', fontWeight: '800' }}>{tourneesAffichees.length}</div>
                 </div>
-                <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#eef5ff', border: '1px solid #bfd7ff' }}>
-                  <div style={{ fontSize: '11px', color: '#175cd3', fontWeight: '800', textTransform: 'uppercase' }}>
+                <div style={{ padding: '12px 14px', borderRadius: '12px', backgroundColor: '#e8f0fe', border: '1px solid #bfd7ff' }}>
+                  <div style={{ fontSize: '11.5px', color: '#175cd3', fontWeight: '800', textTransform: 'uppercase' }}>
                     {isRecouvrementMode ? 'Collecte attendue (ponderee)' : 'CA predit'}
                   </div>
-                  <div style={{ marginTop: '6px', fontSize: '18px', color: '#175cd3', fontWeight: '800' }}>
+                  <div style={{ marginTop: '6px', fontSize: '15px', color: '#175cd3', fontWeight: '800' }}>
                     {chiffreTotal.toLocaleString(undefined, { maximumFractionDigits: 1 })} TND
                   </div>
                 </div>
               </div>
 
-              <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#fff7ed', border: '1px solid #fed7aa', color: '#9a3412', fontSize: '13px', fontWeight: '700', lineHeight: 1.5 }}>
+              <div style={{ padding: '14px 16px', borderRadius: '12px', backgroundColor: '#fff7ed', border: '1px solid #fed7aa', color: '#9a3412', fontSize: '12px', fontWeight: '700', lineHeight: 1.5 }}>
                 L'ancienne version enregistree pour cette date et ce commercial sera remplacee.
               </div>
             </div>
@@ -1659,7 +1714,7 @@ function App() {
                   padding: '11px 16px',
                   borderRadius: '10px',
                   border: 'none',
-                  backgroundColor: validationLoading || commercialValidationMessage ? '#94a3b8' : '#0d6efd',
+                  backgroundColor: validationLoading || commercialValidationMessage ? '#9aa6bd' : '#34476b',
                   color: 'white',
                   fontWeight: '800',
                   cursor: validationLoading || commercialValidationMessage ? 'not-allowed' : 'pointer'
@@ -1688,8 +1743,9 @@ function App() {
       ) : null}
       </div>
       </div>
+      </DataQualityContext.Provider>
       <NomadisChat key={`${auth.code}:${auth.role}`} />
-    </div>
+    </AppShell>
   )
 }
 

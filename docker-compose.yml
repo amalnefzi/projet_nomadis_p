@@ -27,8 +27,11 @@ services:
     volumes:
       # Node promotes models in this directory; Flask reloads the same files.
       - ./optimisation_tournee_api:/app
+    # The Node API reaches this service as http://ai:5001 on the compose network.
+    # api_ia has no authentication (/api/reload-models, /api/predict return client
+    # data), so the port is only published on the host's loopback, never the LAN.
     ports:
-      - "5001:5001"
+      - "127.0.0.1:5001:5001"
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:5001/health')"]
       interval: 10s

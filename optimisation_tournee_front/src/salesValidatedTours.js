@@ -121,7 +121,14 @@ export function buildValidatedTourHeaderModel(tourDetail = {}, options = []) {
 }
 
 function hasValidGps(stop = {}) {
-  return Number.isFinite(Number(stop?.latitude)) && Number.isFinite(Number(stop?.longitude))
+  const lat = Number(stop?.latitude)
+  const lon = Number(stop?.longitude)
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false
+  // -1/-1 et 0/0 sont des valeurs de remplissage laissees par l'ERP source, pas de vraies
+  // coordonnees.
+  if (lat === -1 || lon === -1) return false
+  if (lat === 0 && lon === 0) return false
+  return true
 }
 
 export function buildValidatedTourRows(tourDetail = {}) {

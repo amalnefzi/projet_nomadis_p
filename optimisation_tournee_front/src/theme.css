@@ -3,8 +3,8 @@
 :root {
   --clediss-navy-deep: #0b0c1c;
   --clediss-navy: #12142b;
-  --clediss-purple: #7c3aed;
-  --clediss-magenta: #d6249f;
+  --clediss-purple: #4941e6;
+  --clediss-magenta: #332bcf;
   --clediss-orange: #f59e0b;
   --clediss-gradient: linear-gradient(135deg, var(--clediss-purple) 0%, var(--clediss-magenta) 60%, var(--clediss-orange) 130%);
   --clediss-gradient-flat: linear-gradient(90deg, var(--clediss-purple), var(--clediss-magenta), var(--clediss-orange));

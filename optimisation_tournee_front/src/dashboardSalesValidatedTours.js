@@ -18,7 +18,12 @@ function normalizeNullableNumber(value) {
 function hasValidGps(latitude, longitude) {
   const lat = normalizeNullableNumber(latitude)
   const lon = normalizeNullableNumber(longitude)
-  return lat !== null && lon !== null && !(lat === 0 && lon === 0)
+  if (lat === null || lon === null) return false
+  // -1/-1 et 0/0 sont des valeurs de remplissage laissees par l'ERP source, pas de vraies
+  // coordonnees.
+  if (lat === -1 || lon === -1) return false
+  if (lat === 0 && lon === 0) return false
+  return true
 }
 
 export function buildDashboardSalesValidatedToursParams(filters = {}) {

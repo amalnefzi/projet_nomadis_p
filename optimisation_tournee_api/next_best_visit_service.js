@@ -251,20 +251,15 @@ async function querySalesHistoryRowsForClients({
         TRIM(e.client_code) AS historical_client_code,
         DATE(e.date) AS purchase_date,
         CAST(COALESCE(e.net_a_payer, '0') AS DECIMAL(15,3)) AS order_value,
-        COALESCE(doc_quantities.total_quantity, 0) AS order_quantity,
+        COALESCE(SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))), 0) AS order_quantity,
         COALESCE(NULLIF(TRIM(e.commercial_code), ''), NULLIF(TRIM(e.user_code), '')) AS commercial_code
       FROM entetecommercials e
-      LEFT JOIN (
-        SELECT
-          l.entetecommercial_code AS doc_code,
-          SUM(CAST(COALESCE(l.quantite, '0') AS DECIMAL(15,3))) AS total_quantity
-        FROM lignecommercials l
-        GROUP BY l.entetecommercial_code
-      ) doc_quantities ON doc_quantities.doc_code = e.code
+      LEFT JOIN lignecommercials l ON l.entetecommercial_code = e.code
       WHERE e.deleted_at IS NULL
         AND e.type IN ('facture', 'bl', 'blf')
         AND DATE(e.date) <= ?
         ${historyFilter.sql}
+      GROUP BY e.id
       ORDER BY DATE(e.date) ASC, e.code ASC
     `,
     [referenceDate, ...historyFilter.params]
@@ -1204,7 +1199,12 @@ function buildCachedBatchPredictionResolver({
           python_meta: missMeta
         }
       })
-      await perfTracker.run('prediction_cache_write', async () => upsertPredictionCacheRows(queryAsync, rowsToPersist))
+      // Le cache n'est qu'une acceleration : un echec d'ecriture ne doit pas bloquer le plan.
+      try {
+        await perfTracker.run('prediction_cache_write', async () => upsertPredictionCacheRows(queryAsync, rowsToPersist))
+      } catch (error) {
+        console.warn(`[NBV_PREDICTION_CACHE] ecriture ignoree (${targetDate}) : ${error.message}`)
+      }
 
       rowsToPersist.forEach(row => {
         cacheReadResult.by_key.set(`${row.client_id}::${row.client_code}::${row.target_date}`, {
@@ -1267,6 +1267,13 @@ function decorateNextBestVisitPayload(payload = {}, serviceStages = []) {
     ...serviceStages,
     ...engineStages
   ])
+  // Meme journal que [COVERAGE_PERF] : les etapes les plus longues d'une generation.
+  const slowest = [...serviceStages, ...engineStages]
+    .filter(stage => Number(stage?.duration_ms) >= 200)
+    .sort((a, b) => b.duration_ms - a.duration_ms)
+    .slice(0, 8)
+    .map(stage => `${stage.stage}=${stage.duration_ms}ms`)
+  if (slowest.length) console.log(`[NBV_PERF] ${slowest.join(' ')}`)
 
   return {
     ...payload,

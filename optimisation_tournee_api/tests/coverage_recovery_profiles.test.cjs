@@ -12,7 +12,9 @@ const {
   computeRecoveryMissedPaymentCycles,
   computeRecoveryPaymentLikelihood,
   RECOVERY_SCORE_WEIGHTS,
-  loadRecoveryProfiles
+  loadRecoveryProfiles,
+  detectCompletePaymentHistoryStart,
+  summarizeRecoveryHistoryCoverage
 } = require('../coverage_recovery_profiles')
 
 // Le mock accepte les données au format historique (creditRows: credit_date/doc_solde,
@@ -22,11 +24,16 @@ function createQueryRowsMock({
   creditRows = [],
   documentRows = null,
   paymentRows = [],
+  historyStart = null,
   inspectSql = null
 } = {}) {
   return async (sql, params = []) => {
     if (typeof inspectSql === 'function') {
       inspectSql(sql, params)
+    }
+
+    if (sql.includes('AS daily_flow')) {
+      return historyStart ? [{ day: historyStart, delivered: 100, paid: 100 }] : []
     }
 
     if (sql.includes('FROM entetecommercials e')) {
@@ -113,6 +120,125 @@ test('distinct client ids keep exact historical codes 00152 and 152 separate', a
   assert.equal(byId.get('2').credit.total_balance, 110)
   assert.equal(byId.get('1').payment_behavior.total_paid_history, 40)
   assert.equal(byId.get('2').payment_behavior.total_paid_history, 90)
+})
+
+test('documents before the first recorded payment are ignored and reported', async () => {
+  // Export partiel : BL depuis 2023 mais paiements seulement depuis 12/2025. Les BL
+  // anterieurs n'ont aucun paiement en face : ils ne doivent pas devenir une dette.
+  const options = {
+    clientIds: ['21'],
+    referenceDate: '2026-10-26',
+    clientRows: [{ client_id: '21', nbr_client: '271', plafond: 0, delai_paiement: 0 }],
+    queryRows: createQueryRowsMock({
+      historyStart: '2025-12-01',
+      creditRows: [
+        { client_code: '271', credit_date: '2023-03-10', doc_solde: 500 },
+        { client_code: '271', credit_date: '2025-11-30', doc_solde: 300 },
+        { client_code: '271', credit_date: '2026-01-05', doc_solde: 200 }
+      ],
+      paymentRows: [
+        { payment_id: 'p1', client_code: '271', payment_date: '2026-01-05', payment_amount: 200 }
+      ]
+    })
+  }
+
+  const [filtered] = await loadRecoveryProfiles(options)
+  assert.equal(filtered.credit.total_balance, null)
+  assert.equal(filtered.diagnostics.payment_history_start, '2025-12-01')
+  assert.equal(filtered.diagnostics.excluded_before_history_docs, 2)
+  assert.equal(filtered.diagnostics.excluded_before_history_amount, 800)
+  assert.deepEqual(summarizeRecoveryHistoryCoverage([filtered]), {
+    payment_history_start: '2025-12-01',
+    excluded_docs: 2,
+    excluded_amount: 800,
+    excluded_clients: 1
+  })
+
+  // paymentHistoryStart: null desactive explicitement le filtre (ancien comportement).
+  const [unfiltered] = await loadRecoveryProfiles({ ...options, paymentHistoryStart: null })
+  assert.equal(unfiltered.credit.total_balance, 800)
+  assert.equal(unfiltered.diagnostics.excluded_before_history_docs, 0)
+})
+
+test('a credit sale uses its ERP due date even though nothing was collected', async () => {
+  const [profile] = await loadRecoveryProfiles({
+    clientIds: ['41'],
+    referenceDate: '2026-10-21',
+    clientRows: [{ client_id: '41', nbr_client: '1187', plafond: 0, delai_paiement: 0 }],
+    paymentHistoryStart: null,
+    queryRows: createQueryRowsMock({
+      documentRows: [{ client_code: '1187', doc_code: '1-BL-C204285', doc_date: '2026-10-16', net_a_payer: 176 }],
+      paymentRows: [{
+        payment_id: 'c1', client_code: '1187', payment_date: '2026-10-16',
+        payment_montant: 176, payment_credit: 176, payment_code_bl: '1-BL-C204285', echeance_credit: '2026-10-17'
+      }]
+    })
+  })
+  assert.equal(profile.credit.total_balance, 176)
+  assert.equal(profile.credit.due_amount, 176)
+  assert.equal(profile.credit.days_past_due, 4)
+})
+
+test('payment history start skips the incomplete first days of the payment import', () => {
+  // Cas dist_demo : les premiers jours importes ne couvrent qu'une partie des livraisons.
+  const days = []
+  const start = Date.parse('2025-12-01T00:00:00Z')
+  for (let index = 0; index < 120; index += 1) {
+    const day = new Date(start + index * 86400000).toISOString().slice(0, 10)
+    const coverage = index < 5 ? 0.3 + index * 0.1 : 1
+    days.push({ day, delivered: 1000, paid: 1000 * coverage })
+  }
+  assert.equal(detectCompletePaymentHistoryStart(days), '2025-12-06')
+
+  // Base ou les clients achetent beaucoup a credit : 70 % de couverture habituelle n'est
+  // pas un import incomplet, le debut reste le premier paiement.
+  const creditDays = days.map(row => ({ ...row, paid: 700 }))
+  assert.equal(detectCompletePaymentHistoryStart(creditDays), '2025-12-01')
+  assert.equal(detectCompletePaymentHistoryStart([]), null)
+})
+
+test('cash payments of same-day deliveries are not counted as debt repayments', async () => {
+  // Le client a un vieux reliquat de 500 et paie chaque livraison comptant : aucun
+  // remboursement reel, donc aucune collecte attendue sur sa dette.
+  const deliveries = ['2026-06-01', '2026-06-08', '2026-06-15', '2026-06-22']
+  const [cashOnly] = await loadRecoveryProfiles({
+    clientIds: ['31'],
+    referenceDate: '2026-07-01',
+    clientRows: [{ client_id: '31', nbr_client: '3100', plafond: 0, delai_paiement: 7 }],
+    paymentHistoryStart: null,
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '3100', doc_code: 'OLD', doc_date: '2026-05-01', net_a_payer: 500 },
+        ...deliveries.map((day, index) => ({ client_code: '3100', doc_code: `BL${index}`, doc_date: day, net_a_payer: 100 }))
+      ],
+      paymentRows: deliveries.map((day, index) => ({ payment_id: `p${index}`, client_code: '3100', payment_date: day, payment_amount: 100 }))
+    })
+  })
+  assert.equal(cashOnly.credit.total_balance, 500)
+  assert.equal(cashOnly.payment_behavior.payment_count, 4)
+  assert.equal(cashOnly.payment_behavior.repayment_count, 0)
+  assert.equal(cashOnly.recovery.expected_collection_today, null)
+  assert.equal(cashOnly.recovery.expected_collection_probability_weighted, null)
+
+  // Meme client qui paie 50 de plus a chaque livraison : 4 remboursements de 50.
+  const [repaying] = await loadRecoveryProfiles({
+    clientIds: ['32'],
+    referenceDate: '2026-07-01',
+    clientRows: [{ client_id: '32', nbr_client: '3200', plafond: 0, delai_paiement: 7 }],
+    paymentHistoryStart: null,
+    queryRows: createQueryRowsMock({
+      documentRows: [
+        { client_code: '3200', doc_code: 'OLD', doc_date: '2026-05-01', net_a_payer: 500 },
+        ...deliveries.map((day, index) => ({ client_code: '3200', doc_code: `BL${index}`, doc_date: day, net_a_payer: 100 }))
+      ],
+      paymentRows: deliveries.map((day, index) => ({ payment_id: `p${index}`, client_code: '3200', payment_date: day, payment_amount: 150 }))
+    })
+  })
+  assert.equal(repaying.credit.total_balance, 300)
+  assert.equal(repaying.payment_behavior.repayment_count, 4)
+  assert.equal(repaying.payment_behavior.usual_repayment_amount, 50)
+  assert.ok(repaying.recovery.expected_collection_today >= 50)
+  assert.ok(repaying.recovery.expected_collection_today <= 300)
 })
 
 test('javascript Date credit rows keep overdue debt and earliest due date without timezone drift', async () => {

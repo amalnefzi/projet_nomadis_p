@@ -1,8 +1,10 @@
 import SavedPlansPanel from './SavedPlansPanel.jsx'
+import { useDataQualityGuard } from './insights/dataQuality.js'
 import { getPlanDateError } from './dashboardDateGuard.js'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from './apiClient'
 import './CoveragePlanner.css'
+import RecoveryHistoryNotice from './RecoveryHistoryNotice.jsx'
 import {
   DEFAULT_COVERAGE_PERIOD_DAYS,
   DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS,
@@ -454,25 +456,10 @@ function summaryTone(value, inverted = false) {
 
 function MetricCard({ label, value, tone = null, helper = null }) {
   return (
-    <div
-      style={{
-        border: `1px solid ${tone?.border || '#d7e0ea'}`,
-        borderRadius: 16,
-        padding: 16,
-        background: tone?.background || '#ffffff'
-      }}
-    >
-      <div style={{ fontSize: 12, color: '#607284', marginBottom: 8, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-        {label}
-      </div>
-      <div style={{ fontSize: 28, fontWeight: 700, color: tone?.color || '#16324f' }}>
-        {value}
-      </div>
-      {helper ? (
-        <div style={{ marginTop: 8, fontSize: 13, color: '#5f7389' }}>
-          {helper}
-        </div>
-      ) : null}
+    <div className="nm-metric" style={tone?.background ? { background: tone.background } : undefined}>
+      <div className="nm-metric-label">{label}</div>
+      <div className="nm-metric-value" style={tone?.color ? { color: tone.color } : undefined}>{value}</div>
+      {helper ? <div className="nm-metric-helper">{helper}</div> : null}
     </div>
   )
 }
@@ -496,13 +483,13 @@ function BlockSummary({ block, selected, onSelect }) {
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, marginBottom: 8 }}>
-        <strong style={{ color: '#16324f' }}>{summary.date}</strong>
-        <span style={{ color: '#607284', fontSize: 13 }}>{summary.commercialLabel}</span>
+        <strong style={{ color: '#26324d' }}>{summary.date}</strong>
+        <span style={{ color: '#607284', fontSize: 12 }}>{summary.commercialLabel}</span>
       </div>
-      <div style={{ fontSize: 14, color: '#16324f', marginBottom: 4 }}>
+      <div style={{ fontSize: 13, color: '#26324d', marginBottom: 4 }}>
         {summary.clientsLabel}
       </div>
-      <div style={{ fontSize: 13, color: '#5f7389', display: 'grid', gap: 4 }}>
+      <div style={{ fontSize: 12, color: '#5f7389', display: 'grid', gap: 4 }}>
         <span>{summary.collectionLabel}</span>
         <span>{summary.completenessLabel}</span>
         <span>Distance estimee : {formatDistanceKm(block.estimated_distance_km || 0)}</span>
@@ -588,7 +575,7 @@ function CommercialMultiSelect({
           borderRadius: 14,
           padding: '12px 14px',
           background: disabled ? '#f8fafc' : '#ffffff',
-          color: '#16324f',
+          color: '#26324d',
           cursor: disabled ? 'not-allowed' : 'pointer',
           boxShadow: effectiveOpen ? '0 0 0 3px rgba(37, 99, 235, 0.12)' : 'none'
         }}
@@ -611,7 +598,7 @@ function CommercialMultiSelect({
                 borderRadius: 999,
                 background: '#eff6ff',
                 color: '#1d4ed8',
-                fontSize: 13,
+                fontSize: 12,
                 fontWeight: 600
               }}
             >
@@ -625,7 +612,7 @@ function CommercialMultiSelect({
                 borderRadius: 999,
                 background: '#f1f5f9',
                 color: '#516579',
-                fontSize: 13,
+                fontSize: 12,
                 fontWeight: 600
               }}
             >
@@ -734,7 +721,7 @@ function CommercialMultiSelect({
                     }}
                   />
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ color: '#16324f', fontWeight: 600 }}>
+                    <div style={{ color: '#26324d', fontWeight: 600 }}>
                       {option.displayName}
                     </div>
                     <div style={{ color: '#7b8da1', fontSize: 12 }}>
@@ -750,7 +737,7 @@ function CommercialMultiSelect({
                   padding: 14,
                   background: '#f8fafc',
                   color: '#607284',
-                  fontSize: 13
+                  fontSize: 12
                 }}
               >
                 Aucun commercial ne correspond a cette recherche.
@@ -765,6 +752,7 @@ function CommercialMultiSelect({
 
 export default function CoveragePlanner() {
   const auth = useAuth()
+  const confirmBeforeGenerate = useDataQualityGuard()
   const [filters, setFilters] = useState({
     start_date: todayIsoDate(),
     period_days: String(DEFAULT_COVERAGE_PERIOD_DAYS),
@@ -908,6 +896,7 @@ export default function CoveragePlanner() {
   }, [])
 
   const runPlanner = async () => {
+    if (selectedCommercials.length && !await confirmBeforeGenerate({ mode: 'recouvrement', commercials: selectedCommercials })) return
     const normalizedFilters = normalizePlannerFilters(filters)
 
     setFilters(normalizedFilters)
@@ -1098,8 +1087,8 @@ export default function CoveragePlanner() {
         }}
       >
         <div style={{ marginBottom: 18 }}>
-          <h2 style={{ margin: 0, fontSize: 22, fontWeight: 800, letterSpacing: '-0.01em', color: '#1e1b2e' }}>Plan de Recouvrement</h2>
-          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6, fontSize: 14 }}>
+          <h2 style={{ margin: 0, fontSize: 17, fontWeight: 800, letterSpacing: '-0.01em', color: '#1e1b2e' }}>Plan de Recouvrement</h2>
+          <p style={{ margin: '8px 0 0', color: '#5f7389', lineHeight: 1.6, fontSize: 13 }}>
             La frequence de visite reste fixe a {DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS} jours. Les clients actifs sont charges automatiquement selon les commerciaux utilises, sans liste technique ni selection manuelle massive.
           </p>
         </div>
@@ -1112,7 +1101,7 @@ export default function CoveragePlanner() {
           }}
         >
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Date de debut</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#4b5563' }}>Date de debut</span>
             <input
               type="date"
               min={todayIsoDate()}
@@ -1123,7 +1112,7 @@ export default function CoveragePlanner() {
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Periode (jours)</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#4b5563' }}>Periode (jours)</span>
             <input
               type="number"
               className="nomadis-filter-input"
@@ -1135,7 +1124,7 @@ export default function CoveragePlanner() {
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Objectif de collecte sur la periode (DT)</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#4b5563' }}>Objectif de collecte sur la periode (DT)</span>
             <input
               type="number"
               className="nomadis-filter-input"
@@ -1148,7 +1137,7 @@ export default function CoveragePlanner() {
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients min / commercial / jour</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#4b5563' }}>Clients min / commercial / jour</span>
             <input
               type="number"
               className="nomadis-filter-input"
@@ -1160,7 +1149,7 @@ export default function CoveragePlanner() {
           </label>
 
           <label style={{ display: 'grid', gap: 6 }}>
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#4b5563' }}>Clients max / commercial / jour</span>
+            <span style={{ fontSize: 12, fontWeight: 600, color: '#4b5563' }}>Clients max / commercial / jour</span>
             <input
               type="number"
               className="nomadis-filter-input"
@@ -1192,7 +1181,7 @@ export default function CoveragePlanner() {
             }}
           >
             <label style={{ display: 'grid', gap: 8 }}>
-              <span style={{ fontSize: 13, color: '#516579' }}>Commercial</span>
+              <span style={{ fontSize: 12, color: '#516579' }}>Commercial</span>
               <CommercialMultiSelect
                 options={normalizedCommercialOptions}
                 selectedValues={selectedCommercials}
@@ -1208,7 +1197,7 @@ export default function CoveragePlanner() {
                 padding: '14px 16px',
                 background: '#ffffff',
                 border: '1px solid #e2e8f0',
-                color: '#16324f'
+                color: '#26324d'
               }}
             >
               <div style={{ fontWeight: 600, marginBottom: 4 }}>
@@ -1216,7 +1205,7 @@ export default function CoveragePlanner() {
                   ? 'Chargement du portefeuille actif...'
                   : `${formatInteger(includedActiveClientsCount)} clients actifs seront inclus automatiquement dans le plan.`}
               </div>
-              <div style={{ fontSize: 13, color: '#607284', lineHeight: 1.5 }}>
+              <div style={{ fontSize: 12, color: '#607284', lineHeight: 1.5 }}>
                 {allCommercialsSelected
                   ? 'Tous les clients actifs, y compris ceux sans commercial historique, seront pris en compte automatiquement.'
                   : 'Le moteur utilisera automatiquement les clients actifs rattaches aux commerciaux selectionnes.'}
@@ -1237,14 +1226,14 @@ export default function CoveragePlanner() {
               background: loading ? '#9ca3af' : 'var(--clediss-gradient-flat)',
               color: '#ffffff',
               fontWeight: 700,
-              fontSize: 14,
-              boxShadow: loading ? 'none' : '0 4px 12px rgba(124, 58, 237, 0.25)',
+              fontSize: 13,
+              boxShadow: loading ? 'none' : '0 4px 12px rgba(73, 65, 230, 0.25)',
               cursor: loading ? 'wait' : 'pointer'
             }}
           >
             {loading ? 'Generation en cours...' : 'Generer le plan de couverture'}
           </button>
-          <span style={{ color: '#607284', fontSize: 14 }}>
+          <span style={{ color: '#607284', fontSize: 13 }}>
             Frequence de visite appliquee automatiquement: {DEFAULT_COVERAGE_VISIT_FREQUENCY_DAYS} jours.
           </span>
         </div>
@@ -1291,7 +1280,7 @@ export default function CoveragePlanner() {
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'start', flexWrap: 'wrap' }}>
             <div>
-              <h3 style={{ margin: 0, fontSize: 20, color: '#16324f' }}>Analyse de faisabilite</h3>
+              <h3 style={{ margin: 0, fontSize: 16, color: '#26324d' }}>Analyse de faisabilite</h3>
               <p style={{ margin: '8px 0 0', color: '#5f7389' }}>{analysisView.message}</p>
             </div>
           <div
@@ -1404,6 +1393,8 @@ export default function CoveragePlanner() {
         </section>
       ) : null}
 
+      {planView ? <RecoveryHistoryNotice history={planView.diagnostics?.recovery_eligibility?.recovery_history} style={{ marginBottom: 0 }} /> : null}
+
       {planView ? (
         <section
           style={{
@@ -1416,7 +1407,7 @@ export default function CoveragePlanner() {
           }}
         >
           <div>
-            <h3 style={{ margin: 0, fontSize: 20, color: '#16324f' }}>Resultat de generation</h3>
+            <h3 style={{ margin: 0, fontSize: 16, color: '#26324d' }}>Resultat de generation</h3>
             <p style={{ margin: '8px 0 0', color: '#5f7389' }}>{planView.message}</p>
           </div>
 
@@ -1508,12 +1499,12 @@ export default function CoveragePlanner() {
                 <>
                   <div className="coverage-tour-header">
                     <div className="coverage-tour-header-title">
-                      <h4 style={{ margin: 0, color: '#16324f' }}>{selectedBlockHeader.date}</h4>
+                      <h4 style={{ margin: 0, color: '#26324d' }}>{selectedBlockHeader.date}</h4>
                       <div style={{ color: '#5f7389' }}>
                         {selectedBlockHeader.commercialLabel}
                       </div>
                       {selectedBlockHeader.zoneLabel ? (
-                        <div style={{ color: '#607284', fontSize: 13 }}>
+                        <div style={{ color: '#607284', fontSize: 12 }}>
                           Zone principale : {selectedBlockHeader.zoneLabel}
                         </div>
                       ) : null}
@@ -1598,11 +1589,11 @@ export default function CoveragePlanner() {
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', gap: 12, alignItems: 'center', flexWrap: 'wrap' }}>
                         <div>
-                          <div style={{ fontSize: 15, fontWeight: 700, color: '#16324f' }}>Validation de la tournee</div>
-                          <div style={{ marginTop: 4, fontSize: 13, color: '#5f7389' }}>
+                          <div style={{ fontSize: 13, fontWeight: 700, color: '#26324d' }}>Validation de la tournee</div>
+                          <div style={{ marginTop: 4, fontSize: 12, color: '#5f7389' }}>
                             Enregistre ce bloc dans la base sans quitter la navigation courante.
                           </div>
-                          <div style={{ marginTop: 6, fontSize: 13, color: '#16324f', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
+                          <div style={{ marginTop: 6, fontSize: 12, color: '#26324d', display: 'flex', gap: 16, flexWrap: 'wrap' }}>
                             <span><strong>Credit total du bloc :</strong> {selectedBlockHeader.totalCreditBalanceLabel}</span>
                             <span><strong>A encaisser aujourd&apos;hui :</strong> {selectedBlockHeader.expectedCollectionLabel}</span>
                           </div>
@@ -1615,7 +1606,7 @@ export default function CoveragePlanner() {
                             border: 'none',
                             borderRadius: 12,
                             padding: '12px 16px',
-                            background: validationButtonDisabled ? '#94a3b8' : '#0d6efd',
+                            background: validationButtonDisabled ? '#9aa6bd' : 'var(--clediss-gradient-flat)',
                             color: '#ffffff',
                             fontWeight: 700,
                             cursor: validationButtonDisabled ? 'not-allowed' : 'pointer'
@@ -1639,7 +1630,7 @@ export default function CoveragePlanner() {
                             color: '#b91c1c',
                             borderRadius: 12,
                             padding: 12,
-                            fontSize: 13
+                            fontSize: 12
                           }}
                         >
                           <strong>Plan non validable (INFEASIBLE)</strong>
@@ -1650,7 +1641,7 @@ export default function CoveragePlanner() {
                       ) : null}
 
                       {selectedBlockValidationState.tourneeCode ? (
-                        <div style={{ fontSize: 13, color: '#516579' }}>
+                        <div style={{ fontSize: 12, color: '#516579' }}>
                           Code tournee : {selectedBlockValidationState.tourneeCode}
                         </div>
                       ) : null}
@@ -1719,32 +1710,32 @@ export default function CoveragePlanner() {
                       <div className="coverage-route-columns">
                         <div className="coverage-scroll-box">
                           {selectedBlockRoutePlan.orderedStops.length ? (
-                            <ol style={{ paddingLeft: 18, fontSize: 14, color: '#555', margin: 0 }}>
+                            <ol style={{ paddingLeft: 18, fontSize: 13, color: '#555', margin: 0 }}>
                               {selectedBlockRoutePlan.orderedStops.map(stop => (
                                 <li key={`${stop.client_id || stop.id}-${stop.step}`} style={{ marginBottom: 10 }}>
                                   <strong>{stop.step}. {stop.nom}</strong><br />
-                                  <span style={{ color: '#6c757d', fontSize: 13 }}>{stop.adresse}</span>
+                                  <span style={{ color: '#6c757d', fontSize: 12 }}>{stop.adresse}</span>
                                 </li>
                               ))}
                             </ol>
                           ) : (
-                            <div style={{ color: '#6c757d', fontSize: 13 }}>
+                            <div style={{ color: '#6c757d', fontSize: 12 }}>
                               Aucun ordre de visite detaille n&apos;est disponible.
                             </div>
                           )}
                         </div>
                         <div className="coverage-guidance-card">
-                          <div style={{ fontSize: 13, fontWeight: 700, color: '#1a2b4c', marginBottom: 8 }}>Guidage detaille</div>
+                          <div style={{ fontSize: 12, fontWeight: 700, color: '#1a2b4c', marginBottom: 8 }}>Guidage detaille</div>
                           <div className="coverage-scroll-box" style={{ maxHeight: 180, paddingRight: 6 }}>
                             {selectedBlockRoutePlan.steps.length ? selectedBlockRoutePlan.steps.map(step => (
-                              <div key={step.id} style={{ marginBottom: 8, fontSize: 13, color: '#495057', lineHeight: 1.4 }}>
+                              <div key={step.id} style={{ marginBottom: 8, fontSize: 12, color: '#495057', lineHeight: 1.4 }}>
                                 <strong>{step.text}</strong>
                                 <div style={{ color: '#6c757d', fontSize: 12 }}>
                                   {formatDistanceMeters(step.distance)} - {formatDurationSeconds(step.duration)}
                                 </div>
                               </div>
                             )) : (
-                              <div style={{ color: '#6c757d', fontSize: 13 }}>
+                              <div style={{ color: '#6c757d', fontSize: 12 }}>
                                 Le detail tournant par tournant n&apos;est pas disponible pour cette tournee.
                               </div>
                             )}

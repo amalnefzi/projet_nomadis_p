@@ -9,15 +9,16 @@ export const VALIDATION_LAB_MODULE = Object.freeze({
   label: 'V2 Intelligence Validation Lab'
 })
 
+// Banc d'essai developpeur (scenarios synthetiques) : jamais affiche aux utilisateurs,
+// meme en mode developpement, sauf activation explicite.
 export function resolveValidationLabEnabled(env = DEFAULT_ENV) {
-  const nodeEnv = String(env?.NODE_ENV || env?.MODE || '').trim().toLowerCase()
   const explicitFlag = String(
     env?.ENABLE_V2_VALIDATION_LAB ??
     env?.VITE_ENABLE_V2_VALIDATION_LAB ??
     ''
   ).trim().toLowerCase()
 
-  return nodeEnv === 'development' || explicitFlag === 'true'
+  return explicitFlag === 'true'
 }
 
 export function buildPlannerModules(baseModules = PLANNER_MODULES, enabled = resolveValidationLabEnabled()) {

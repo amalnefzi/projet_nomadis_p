@@ -14,11 +14,19 @@ if str(API_DIR) not in sys.path:
     sys.path.insert(0, str(API_DIR))
 
 import api_ia  # noqa: E402
-from nomadis_feature_engineering import blend_expected_quantity  # noqa: E402
+from nomadis_feature_engineering import (  # noqa: E402
+    blend_expected_quantity,
+    get_assignment_dataset_query,
+    get_base_dataset_query,
+    get_preferences_query,
+)
 from nomadis_model_strategy import (  # noqa: E402
     build_historical_baselines,
     choose_strategy,
+    chronological_date_split_mask,
+    compute_mean_correction_factor,
     compute_regression_metrics,
+    resolve_target_mean_correction,
     load_strategy,
     resolve_effective_target_choice,
     resolve_target_choice,
@@ -40,6 +48,58 @@ class _StaticRegressor:
 
     def predict(self, frame):
         return np.full(len(frame), np.log1p(self.prediction), dtype=float)
+
+
+class ChronologicalDateSplitTest(unittest.TestCase):
+    def test_split_never_shares_a_day_between_train_and_test(self):
+        # 10 jours x 7 lignes : la ligne a 80% tombe au milieu du jour 9.
+        dates = pd.Series(pd.date_range("2026-01-01", periods=10, freq="D").repeat(7))
+        mask = chronological_date_split_mask(dates, 0.8)
+        train_days = set(dates[mask])
+        test_days = set(dates[~mask])
+        self.assertFalse(train_days & test_days)
+        self.assertLess(max(train_days), min(test_days))
+        self.assertEqual(len(test_days), 2)
+
+    def test_split_ignores_input_order_and_time_of_day(self):
+        dates = pd.Series(pd.to_datetime([
+            "2026-01-03 10:00", "2026-01-01 00:00", "2026-01-02 00:00", "2026-01-03 08:00", "2026-01-02 17:00",
+        ]))
+        mask = chronological_date_split_mask(dates, 0.8)
+        self.assertEqual(mask.tolist(), [False, True, True, False, True])
+
+    def test_dominant_first_day_goes_to_train(self):
+        dates = pd.Series(pd.to_datetime(["2026-01-01"] * 9 + ["2026-01-02"]))
+        mask = chronological_date_split_mask(dates, 0.8)
+        self.assertEqual(int(mask.sum()), 9)
+
+    def test_empty_input(self):
+        self.assertEqual(len(chronological_date_split_mask([], 0.8)), 0)
+
+
+class MeanCorrectionTest(unittest.TestCase):
+    def test_factor_restores_the_mean_of_a_median_like_prediction(self):
+        rng = np.random.default_rng(0)
+        actual = np.expm1(rng.normal(4.0, 0.8, 5000))
+        median_like = np.full(actual.shape, np.expm1(4.0))
+        correction = compute_mean_correction_factor(actual, median_like)
+        self.assertEqual(correction["status"], "ok")
+        self.assertGreater(correction["factor"], 1.2)
+        self.assertAlmostEqual((median_like * correction["factor"]).mean(), actual.mean(), delta=actual.mean() * 0.001)
+
+    def test_factor_is_clipped_and_needs_enough_rows(self):
+        clipped = compute_mean_correction_factor(np.full(100, 10.0), np.full(100, 1.0))
+        self.assertEqual(clipped["status"], "clipped")
+        self.assertEqual(clipped["factor"], 1.6)
+        few = compute_mean_correction_factor([10.0, 20.0], [5.0, 5.0])
+        self.assertEqual(few["factor"], 1.0)
+        self.assertEqual(few["status"], "insufficient_data")
+
+    def test_resolve_defaults_to_one(self):
+        self.assertEqual(resolve_target_mean_correction({}, "ca_if_buy"), 1.0)
+        self.assertEqual(resolve_target_mean_correction({"targets": {"ca_if_buy": {"mean_correction_factor": "x"}}}, "ca_if_buy"), 1.0)
+        self.assertEqual(resolve_target_mean_correction({"targets": {"ca_if_buy": {"mean_correction_factor": 1.24}}}, "ca_if_buy"), 1.24)
+        self.assertEqual(resolve_target_mean_correction({"targets": {"ca_if_buy": {"mean_correction_factor": 9}}}, "ca_if_buy"), 1.6)
 
 
 class ModelStrategyTest(unittest.TestCase):
@@ -286,8 +346,24 @@ class ModelStrategyTest(unittest.TestCase):
         self.assertIn("pd.read_sql(text(get_base_dataset_query()), engine)", train_auto_source)
         self.assertIn("pd.read_sql(text(get_assignment_dataset_query()), engine)", train_auto_source)
         self.assertIn("pd.read_sql(text(query_prefs), engine)", train_auto_source)
-        self.assertIn("STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s')", feature_source)
         self.assertNotIn("%%Y", feature_source)
+        # Les deux formats de date de l'ERP (avec et sans heure) sont lus, dans chaque requete.
+        for query in (get_base_dataset_query(), get_assignment_dataset_query(), get_preferences_query('2026-10-21')):
+            self.assertIn("STR_TO_DATE(e.date, '%Y-%m-%d %H:%i:%s')", query)
+            self.assertIn("STR_TO_DATE(e.date, '%Y-%m-%d')", query)
+            self.assertNotIn("__DOCUMENT_DATE__", query)
+            self.assertNotIn("__HISTORY_START__", query)
+
+    def test_history_start_date_limits_every_training_query(self):
+        with mock.patch.dict("os.environ", {"IA_HISTORY_START_DATE": "2025-12-01"}):
+            self.assertIn("AND DATE(d.date_valide) >= '2025-12-01'", get_base_dataset_query())
+            self.assertIn("AND DATE(t.date_valide) >= '2025-12-01'", get_assignment_dataset_query())
+            self.assertIn("AND DATE(t.date_valide) >= '2025-12-01'", get_preferences_query('2026-10-21'))
+        with mock.patch.dict("os.environ", {"IA_HISTORY_START_DATE": ""}):
+            self.assertNotIn(">= '2025-12-01'", get_base_dataset_query())
+        with mock.patch.dict("os.environ", {"IA_HISTORY_START_DATE": "01/12/2025"}):
+            with self.assertRaises(RuntimeError):
+                get_base_dataset_query()
 
 
 if __name__ == "__main__":

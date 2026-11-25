@@ -195,7 +195,7 @@ test('recovery details keep recouvrement fields visible', () => {
   assert.equal(tableSource.includes('Credit total'), true)
   assert.equal(tableSource.includes('Credit echu'), true)
   assert.equal(tableSource.includes('Paiement habituel'), true)
-  assert.equal(/Montant prevu aujourd(&apos;|')hui\s+—\s+estimation/.test(tableSource), true)
+  assert.equal(/Montant prevu aujourd(&apos;|')hui<\/th>/.test(tableSource), true)
   assert.equal(tableSource.includes('Reste apres paiement estime'), true)
   assert.equal(tableSource.includes('Niveau de confiance'), true)
   assert.equal(tableSource.includes('Estimation, pas un paiement garanti'), true)

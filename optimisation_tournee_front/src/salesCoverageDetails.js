@@ -115,10 +115,15 @@ function hasCoordinateValue(value) {
 }
 
 function hasValidGps(client = {}) {
-  return hasCoordinateValue(client?.latitude) &&
-    hasCoordinateValue(client?.longitude) &&
-    Number.isFinite(Number(client?.latitude)) &&
-    Number.isFinite(Number(client?.longitude))
+  if (!hasCoordinateValue(client?.latitude) || !hasCoordinateValue(client?.longitude)) return false
+  const lat = Number(client?.latitude)
+  const lon = Number(client?.longitude)
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false
+  // -1/-1 et 0/0 sont des valeurs de remplissage laissees par l'ERP source, pas de vraies
+  // coordonnees.
+  if (lat === -1 || lon === -1) return false
+  if (lat === 0 && lon === 0) return false
+  return true
 }
 
 function normalizePredictedProducts(products = []) {

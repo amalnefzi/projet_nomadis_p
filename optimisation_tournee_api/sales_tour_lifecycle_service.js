@@ -151,8 +151,21 @@ function normalizeV2Stop(stop) {
 }
 
 async function getUnifiedSalesValidatedTourDetail(deps, tourneeCode) {
-  const { queryAsync, fetchDashboardSalesValidatedTourDetail, fetchValidatedSalesTourDetail } = deps
+  const { queryAsync, fetchDashboardSalesValidatedTourDetail, fetchValidatedSalesTourDetail, resolveDepotOrigin } = deps
   const engine = await resolveSalesTourEngine(queryAsync, tourneeCode)
+
+  // La consultation d'une tournee validee ne recalculait jamais la position du depot (elle
+  // restait a null cote front, sans aucun avertissement) : on la resout ici, comme pour la
+  // generation d'un plan, pour que l'ecran de consultation affiche le meme avertissement
+  // "position par defaut" quand le depot n'a pas de vraies coordonnees en base.
+  const resolveOrigin = async (routeCode, commercialCode) => {
+    if (typeof resolveDepotOrigin !== 'function') return null
+    try {
+      return await resolveDepotOrigin(routeCode || null, commercialCode || null)
+    } catch (error) {
+      return null
+    }
+  }
 
   if (engine === 'plan_v2') {
     const detail = await fetchValidatedSalesTourDetail(tourneeCode)
@@ -167,6 +180,7 @@ async function getUnifiedSalesValidatedTourDetail(deps, tourneeCode) {
       commercial_code: detail.commercial_code ?? null,
       route_code: detail.route_code ?? null,
       depot_code: detail.depot_code ?? null,
+      depot_origin: await resolveOrigin(detail.route_code, detail.commercial_code),
       libelle: detail.libelle ?? null,
       clients_count: stops.length,
       lifecycle_status: lifecycleStatus,
@@ -190,6 +204,7 @@ async function getUnifiedSalesValidatedTourDetail(deps, tourneeCode) {
     commercial_code: detail.commercial_code ?? null,
     route_code: detail.route_code ?? null,
     depot_code: detail.depot_code ?? null,
+    depot_origin: await resolveOrigin(detail.route_code, detail.commercial_code),
     libelle: detail.libelle ?? null,
     clients_count: stops.length,
     lifecycle_status: normalizeLifecycleStatus(detail.lifecycle_status),

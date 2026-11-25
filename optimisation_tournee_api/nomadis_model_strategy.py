@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 from scipy.stats import spearmanr
 from sklearn.metrics import (
     accuracy_score,
@@ -16,6 +17,27 @@ from sklearn.metrics import (
 MODEL_STRATEGY_FILENAME = "model_strategy.json"
 STRATEGY_VERSION = 1
 SELECTION_METRIC = "mae"
+
+
+def chronological_date_split_mask(dates, train_ratio=0.8):
+    """Masque train d'un decoupage chronologique qui ne coupe JAMAIS une journee.
+
+    Un decoupage a la ligne (iloc[:80%]) placait une partie des clients d'un meme jour
+    dans le train et le reste dans le test (fuite), et le partage changeait d'un run a
+    l'autre. Ici la frontiere est la date de la ligne a ~80% : tout ce qui est
+    strictement avant va au train, cette date et la suite au test. Si la premiere date
+    porte a elle seule plus de 80% des lignes, elle va au train.
+    """
+    normalized = pd.to_datetime(pd.Series(list(dates))).dt.normalize()
+    if normalized.empty:
+        return np.zeros(0, dtype=bool)
+    ordered = normalized.sort_values(kind="stable").reset_index(drop=True)
+    split_index = min(max(1, int(len(ordered) * train_ratio)), len(ordered) - 1)
+    boundary = ordered.iloc[split_index]
+    mask = (normalized < boundary).to_numpy()
+    if not mask.any():
+        mask = (normalized <= boundary).to_numpy()
+    return mask
 
 
 def _as_float_array(values):
@@ -306,6 +328,47 @@ def resolve_target_constant(strategy, target_name, default=0.0):
     except (TypeError, ValueError):
         return default
     return value if np.isfinite(value) else default
+
+
+# Les regressions CA / QTE / prix apprennent log1p(cible) : expm1(prediction) redonne
+# une valeur proche de la MEDIANE, pas de la moyenne (mesure : CA si achat servi 64 DT
+# pour 80 DT reels en moyenne). Or l'aval somme ces valeurs (CA attendu = proba x CA,
+# budget, chargement) : il faut l'esperance. Facteur multiplicatif mesure HORS
+# echantillon (modele d'examen, jours d'achat du test) = somme reelle / somme predite.
+MEAN_CORRECTION_BOUNDS = (0.67, 1.6)
+MEAN_CORRECTION_MIN_ROWS = 50
+
+
+def compute_mean_correction_factor(y_true, y_pred, bounds=MEAN_CORRECTION_BOUNDS, min_rows=MEAN_CORRECTION_MIN_ROWS):
+    actual = _as_float_array(y_true)
+    predicted = _as_float_array(y_pred)
+    valid = np.isfinite(actual) & np.isfinite(predicted)
+    actual, predicted = actual[valid], predicted[valid]
+    if actual.size < min_rows or predicted.sum() <= 0:
+        return {"factor": 1.0, "raw_ratio": None, "rows": int(actual.size), "status": "insufficient_data"}
+    raw_ratio = float(actual.sum() / predicted.sum())
+    factor = float(np.clip(raw_ratio, bounds[0], bounds[1]))
+    return {
+        "factor": round(factor, 4),
+        "raw_ratio": round(raw_ratio, 4),
+        "rows": int(actual.size),
+        "status": "ok" if factor == raw_ratio else "clipped",
+    }
+
+
+def resolve_target_mean_correction(strategy, target_name):
+    """Facteur a appliquer aux predictions MODELE de la cible (1.0 si absent/invalide)."""
+    targets = strategy.get("targets") if isinstance(strategy, dict) else {}
+    target_entry = targets.get(target_name) if isinstance(targets, dict) else {}
+    if not isinstance(target_entry, dict):
+        return 1.0
+    try:
+        value = float(target_entry.get("mean_correction_factor"))
+    except (TypeError, ValueError):
+        return 1.0
+    if not np.isfinite(value) or value <= 0:
+        return 1.0
+    return float(np.clip(value, MEAN_CORRECTION_BOUNDS[0], MEAN_CORRECTION_BOUNDS[1]))
 
 
 def save_strategy(base_dir, strategy_payload):

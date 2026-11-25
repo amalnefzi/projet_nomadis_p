@@ -14,10 +14,14 @@ test('validation lab activation is disabled by default for production-like envs'
   assert.equal(resolveValidationLabEnabled({ VITE_ENABLE_V2_VALIDATION_LAB: 'false' }), false)
 })
 
-test('validation lab activation is enabled in development or by explicit flag', () => {
-  assert.equal(resolveValidationLabEnabled({ NODE_ENV: 'development' }), true)
-  assert.equal(resolveValidationLabEnabled({ MODE: 'development' }), true)
+test('validation lab stays hidden in development without the explicit flag', () => {
+  assert.equal(resolveValidationLabEnabled({ NODE_ENV: 'development' }), false)
+  assert.equal(resolveValidationLabEnabled({ MODE: 'development' }), false)
+})
+
+test('validation lab activation requires the explicit flag', () => {
   assert.equal(resolveValidationLabEnabled({ VITE_ENABLE_V2_VALIDATION_LAB: 'true' }), true)
+  assert.equal(resolveValidationLabEnabled({ MODE: 'development', ENABLE_V2_VALIDATION_LAB: 'true' }), true)
 })
 
 test('planner modules include validation lab only when enabled', () => {

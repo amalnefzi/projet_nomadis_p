@@ -9,8 +9,10 @@ import { savedPlanRows, draftRowModel } from './planDraftRows.js'
 const styles = {
   field: { display: 'grid', gap: 5 },
   input: { padding: 8, border: '1px solid #cbd5e1', borderRadius: 8 },
-  card: { background: '#fff', border: '1px solid #d7e0ea', borderRadius: 16, padding: 20, display: 'grid', gap: 16 },
-  cell: { padding: 10, textAlign: 'left', borderBottom: '1px solid #e2e8f0' }
+  card: { background: '#fff', border: '1px solid #e6eaf2', borderRadius: 14, padding: 20, display: 'grid', gap: 16, boxShadow: '0 4px 16px rgba(31, 42, 68, .07)' },
+  cell: { padding: 10, textAlign: 'left', borderBottom: '1px solid #e2e8f0' },
+  help: { margin: '-8px 0 0', fontSize: 12, color: '#66708a' },
+  action: { justifySelf: 'start' }
 }
 const dateLabel = value => String(value || '').slice(0, 10)
 
@@ -48,7 +50,8 @@ function SavedPlanSearch({ mode, commerciaux, historical = false, onOpenSalesDra
   }
   const rows = detail ? savedPlanRows(detail.snapshot).map(draftRowModel) : []
   return <section style={styles.card}>
-    <p>{historical ? 'Ventes reelles enregistrees sur la date ou la periode choisie.' : 'Plans sauvegardes automatiquement apres generation. Le brouillon conserve les clients, l ordre et les previsions de ce calcul.'}</p>
+    <h2 className="dash-list-title">{historical ? 'Ventes réelles' : 'Brouillons de plans'}</h2>
+    <p style={styles.help}>{historical ? 'Ventes reelles enregistrees sur la date ou la periode choisie.' : 'Plans sauvegardes automatiquement apres generation. Le brouillon conserve les clients, l ordre et les previsions de ce calcul.'}</p>
     <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 12 }}>
       <TourConsultationDateFields filters={filters} onChange={onChange} styles={styles} />
       <label style={styles.field}>Commercial
@@ -58,17 +61,17 @@ function SavedPlanSearch({ mode, commerciaux, historical = false, onOpenSalesDra
         </select>
       </label>
     </div>
-    <button type="button" onClick={() => search()} disabled={state.loading}>{state.loading ? 'Recherche...' : 'Rechercher'}</button>
+    <button type="button" className="nm-btn nm-btn-primary" style={styles.action} onClick={() => search()} disabled={state.loading}>{state.loading ? 'Recherche...' : 'Rechercher'}</button>
     {state.error ? <p role="alert">{state.error}</p> : null}
     {!historical && state.searched && !state.loading && !state.error && !state.items.length ? <p>Aucun brouillon enregistre pour ces filtres.</p> : null}
-    {state.items.map(draft => <button type="button" key={draft.draft_code} onClick={() => open(draft.draft_code)}>
+    {state.items.map(draft => <button type="button" className="nm-btn nm-btn-secondary" style={styles.action} key={draft.draft_code} onClick={() => open(draft.draft_code)}>
       Brouillon : {dateLabel(draft.date_from)} au {dateLabel(draft.date_to)} — {draft.draft_code}
     </button>)}
     {!historical && state.searched && !state.error ? <TourPaginationControls pagination={pagination} loading={state.loading} onPage={page => search(page, pagination.params)} /> : null}
     {detailError ? <p role="alert">{detailError}</p> : null}
     {detail ? <>
       <h3>Brouillon du {dateLabel(detail.created_at)} — {rows.length} visites</h3>
-      {detail.source_engine === 'sales_v2' && onOpenSalesDraft ? <button type="button" onClick={() => onOpenSalesDraft(detail)}>Ouvrir pour ajuster et valider</button> : null}
+      {detail.source_engine === 'sales_v2' && onOpenSalesDraft ? <button type="button" className="nm-btn nm-btn-primary" style={styles.action} onClick={() => onOpenSalesDraft(detail)}>Ouvrir pour ajuster et valider</button> : null}
       {(detail.snapshot?.manual_adjustments || []).map((edit, index) => <p key={index}>
         {edit.client_code} : {edit.from_commercial} → {edit.to_commercial} le {edit.date} — {edit.reason} ({edit.actor})
       </p>)}

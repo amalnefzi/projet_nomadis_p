@@ -1,0 +1,73 @@
+.nomadis-app-shell { --shell-sidebar-width: 220px; --clediss-purple: #453dd3; --clediss-gradient-flat: linear-gradient(100deg, #4239e6, #726be9, #efb340); display: grid; grid-template-columns: var(--shell-sidebar-width) minmax(0, 1fr); min-height: calc(100vh / var(--ui-zoom, 1)); color: #34384c; background: #eef0f5; font-family: "Segoe UI", Roboto, Arial, sans-serif; }
+.nomadis-app-shell *, .nomadis-app-shell *::before, .nomadis-app-shell *::after { box-sizing: border-box; }
+.shell-sidebar { position: sticky; top: 0; display: flex; flex-direction: column; height: calc(100dvh / var(--ui-zoom, 1)); padding: 18px 0 12px; background: linear-gradient(180deg, #1a1b2e, #12142b); color: #c1c3d1; z-index: 30; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #555366 #252631; }
+.shell-brand { display: flex; align-items: center; gap: 9px; padding: 0 16px 22px; min-height: 62px; }
+.shell-brand img { width: 34px; height: 34px; flex: 0 0 34px; border-radius: 11px; box-shadow: 0 0 0 4px #ffffff08; object-fit: cover; }
+.shell-brand strong { display: block; font-size: 13px; letter-spacing: .04em; color: white; }
+.shell-brand div > span { display: block; font-size: 11.5px; color: #a7a3bc; letter-spacing: .08em; margin-top: 4px; white-space: nowrap; }
+.shell-nav-group { padding: 0 12px; margin-bottom: 18px; }
+.shell-group-label { display: block; font-size: 11.5px; letter-spacing: .12em; color: #9492a7; padding: 4px 10px 8px; font-weight: 650; }
+.shell-nav-item { width: 100%; position: relative; display: flex; align-items: center; gap: 10px; color: #c5c3d1; background: transparent; border: 0; padding: 11px 10px; border-radius: 10px; text-align: left; cursor: pointer; font: 500 13px/1.4 "Segoe UI", sans-serif; margin-bottom: 3px; transition: background-color .15s, color .15s; }
+.shell-nav-item svg, .shell-logout svg, .shell-collapse svg, .shell-avatar svg, .shell-role svg, .shell-mobile-toggle svg { width: 19px; height: 19px; flex: 0 0 19px; }
+.shell-nav-item > span { flex: 1; }
+.shell-nav-item > i { font-style: normal; font-size: 15px; color: #c0bfe3; visibility: hidden; }
+.shell-nav-item:hover { background: #ffffff07; color: white; }
+.shell-nav-item.is-active { background: linear-gradient(90deg, #7c3aed30, #d6249f1f); color: white; }
+.shell-nav-item.is-active svg { color: #8882f3; }
+.shell-nav-item.is-active i { visibility: visible; }
+.shell-nav-item.is-active::before { content: ''; position: absolute; left: -12px; top: 10px; bottom: 10px; width: 3px; background: #5a52ef; border-radius: 0 3px 3px 0; }
+.shell-sidebar-footer { margin-top: auto; padding: 16px 16px 0; }
+.shell-user { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid #ffffff0d; }
+.shell-avatar { display: flex; align-items: center; justify-content: center; width: 34px; height: 34px; flex: 0 0 34px; border-radius: 50%; background: #403544; color: #aca9e9; }
+.shell-user strong { display: block; font-size: 12px; color: #dcdce8; font-weight: 600; max-width: 120px; overflow-wrap: anywhere; }
+.shell-user div > span { display: block; font-size: 11.5px; color: #9994aa; margin-top: 2px; }
+.shell-logout, .shell-collapse { display: flex; align-items: center; gap: 10px; width: 100%; padding: 10px 0; background: none; border: 0; border-radius: 0; color: #b3b2c8; font: 12px "Segoe UI", sans-serif; cursor: pointer; text-align: left; }
+.shell-logout:hover { color: #afabfb; }
+.shell-collapse { border-top: 1px solid #ffffff0d; margin-top: 8px; padding-top: 10px; color: #8f889f; font-size: 11.5px; }
+.shell-collapse svg { width: 15px; height: 15px; flex-basis: 15px; }
+.shell-workspace { min-width: 0; }
+.shell-topbar { position: sticky; top: 0; z-index: 20; display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 72px; padding: 12px 24px; background: #ffffffee; backdrop-filter: saturate(1.4) blur(10px); color: #1e1b2e; border-bottom: 1px solid #e4e6ef; box-shadow: 0 1px 0 #ffffff, 0 6px 20px #29273a0a; }
+.shell-topbar::after { content: ""; position: absolute; left: 0; right: 0; bottom: -1px; height: 3px; background: linear-gradient(90deg, #4941e6, #332bcf 60%, #f59e0b); opacity: .9; }
+.shell-heading { display: flex; align-items: center; gap: 13px; }
+.shell-breadcrumb { font-size: 11.5px; font-weight: 700; letter-spacing: .09em; color: #6661d1; }
+.shell-breadcrumb > span { padding: 0 7px; opacity: .65; }
+.shell-topbar h1 { font-size: 17px; font-weight: 700; margin: 2px 0; line-height: 1.25; letter-spacing: -.02em; color: #1e1b2e; outline: none; }
+.shell-topbar p { font-size: 12px; color: #6c6a80; margin: 0; }
+.shell-topbar-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+.shell-role { display: flex; align-items: center; gap: 9px; color: #3a3552; background: #f2f1fb; border: 1px solid #e0dfef; border-radius: 999px; padding: 6px 14px 6px 10px; font-size: 12px; font-weight: 600; flex-shrink: 0; }
+.shell-role svg { color: #4941e6; }
+.shell-role small { display: block; font-size: 11.5px; font-weight: 500; color: #6c6a80; max-width: 130px; overflow-wrap: anywhere; }
+.shell-content { padding: 22px 24px; min-width: 0; }
+.nomadis-module-content { width: 100%; max-width: 1700px; margin: 0 auto; min-width: 0; container-type: inline-size; }
+.shell-mobile-toggle, .shell-backdrop { display: none; }
+.shell-skip-link { position: fixed; top: -80px; left: 20px; background: white; color: #39348f; padding: 12px 18px; border-radius: 6px; z-index: 9999; }
+.shell-skip-link:focus { top: 10px; }
+.shell-sidebar button:focus-visible, .shell-mobile-toggle:focus-visible { outline: 2px solid #9f9bf2; outline-offset: 2px; }
+.shell-collapsed { --shell-sidebar-width: 64px; }
+.shell-collapsed .shell-brand { padding: 0 15px 22px; }
+.shell-collapsed .shell-brand > div, .shell-collapsed .shell-group-label, .shell-collapsed .shell-nav-item > span, .shell-collapsed .shell-nav-item > i, .shell-collapsed .shell-user > div, .shell-collapsed .shell-logout > span, .shell-collapsed .shell-collapse > span { display: none; }
+.shell-collapsed .shell-nav-group { padding: 0 10px; margin-bottom: 22px; }
+.shell-collapsed .shell-nav-item { justify-content: center; padding: 11px 0; }
+.shell-collapsed .shell-nav-item.is-active::before { left: -10px; }
+.shell-collapsed .shell-sidebar-footer { padding: 16px 15px 0; }
+.shell-collapsed .shell-user, .shell-collapsed .shell-logout, .shell-collapsed .shell-collapse { justify-content: center; }
+.shell-collapsed .shell-collapse svg { transform: rotate(180deg); }
+.nomadis-module-content :is(.sales-coverage-card, .coverage-tour-detail, .nomadis-stat-card) { border-color: #e4e6ef; box-shadow: 0 3px 10px #29273a04; border-radius: 12px; }
+.nomadis-module-content .nomadis-segmented { border: 1px solid #e4e6ef; background: #e9eaf1; border-radius: 9px; padding: 4px; }
+.nomadis-module-content .nomadis-segmented button.active { color: #423bc4; border-radius: 6px; }
+.nomadis-module-content .nomadis-filter-input:focus { border-color: #847fe0; box-shadow: 0 0 0 3px #f5c4dc40; }
+.nomadis-module-content :is(.sales-coverage-card, .sales-tour-detail, .coverage-tour-detail, .sales-detail-grid, .coverage-detail-grid, .sales-side-panels, .coverage-client-table-shell, .sales-coverage-table-shell) { min-width: 0; }
+.nomadis-module-content .sales-coverage-card h2 { font-size: 15px; }
+.nomadis-module-content .sales-coverage-card h3 { font-size: 13.5px; }
+.nomadis-module-content :is(.sales-coverage-field input, .sales-coverage-field select, .sales-commercial-trigger) { min-width: 0; width: 100%; font-size: 12px; }
+@container (max-width: 1050px) {
+  .sales-detail-grid, .coverage-detail-grid { grid-template-columns: minmax(0, 1fr); }
+}
+@container (max-width: 760px) {
+  .sales-coverage-result-layout, .coverage-result-layout, .sales-route-columns, .coverage-route-columns { grid-template-columns: minmax(0, 1fr); }
+  .sales-coverage-sidebar, .coverage-tour-sidebar { min-height: 0; max-height: 260px; }
+}
+@media (max-width: 900px) { .nomadis-app-shell { --shell-sidebar-width: 184px; } .shell-collapsed { --shell-sidebar-width: 64px; } .shell-brand { padding-left: 17px; gap: 8px; } .shell-brand strong { font-size: 13px; } .shell-nav-item { gap: 9px; font-size: 12px; } .shell-topbar { padding: 12px 18px; } .shell-content { padding: 14px; } }
+@media (max-width: 645px) { .nomadis-app-shell, .nomadis-app-shell.shell-collapsed { display: block; } .shell-sidebar { display: none; position: fixed; width: 224px; left: 0; top: 0; bottom: 0; z-index: 70; box-shadow: 15px 0 40px #16142040; } .shell-mobile-open .shell-sidebar { display: flex; } .shell-mobile-open .shell-backdrop { display: block; position: fixed; inset: 0; background: #17172480; border: 0; border-radius: 0; z-index: 60; } .shell-mobile-toggle { display: inline-flex; align-items: center; justify-content: center; background: #f2f1fb; color: #4941e6; border: 1px solid #e0dfef; padding: 8px; border-radius: 9px; cursor: pointer; } .shell-topbar { min-height: 66px; padding: 11px 16px; } .shell-topbar h1 { font-size: 16px; } .shell-topbar p { display: none; } .shell-role { padding: 8px 10px; } .shell-content { padding: 16px; } .shell-collapse { display: none; } .shell-collapsed .shell-brand { padding: 0 16px 22px; } .shell-collapsed .shell-brand > div, .shell-collapsed .shell-group-label, .shell-collapsed .shell-user > div, .shell-collapsed .shell-logout > span { display: block; } .shell-collapsed .shell-nav-item > span { display: inline; } .shell-collapsed .shell-nav-item > i { display: inline; } .shell-collapsed .shell-nav-group { padding: 0 12px; margin-bottom: 18px; } .shell-collapsed .shell-nav-item { justify-content: flex-start; padding: 10px; } .shell-collapsed .shell-sidebar-footer { padding: 16px 16px 0; } .shell-collapsed .shell-user, .shell-collapsed .shell-logout { justify-content: flex-start; } }
+@media (max-width: 390px) { .shell-role { background: none; padding: 0; border: 0; } .shell-role > svg { display: none; } .shell-role small { max-width: 68px; } .shell-role > span { font-size: 11.5px; } .shell-topbar { padding: 10px 12px; gap: 10px; } .shell-topbar h1 { font-size: 15px; } .shell-breadcrumb { font-size: 11.5px; letter-spacing: .02em; } .shell-content { padding: 12px; } .shell-heading { gap: 9px; } }
+@media (prefers-reduced-motion: reduce) { .shell-sidebar, .shell-nav-item { transition: none; } }

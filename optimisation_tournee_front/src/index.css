@@ -20,7 +20,7 @@ a {
 body {
   margin: 0;
   min-width: 320px;
-  min-height: 100vh;
+  min-height: calc(100vh / var(--ui-zoom, 1));
   background-color: #f4f7fa;
 }
 

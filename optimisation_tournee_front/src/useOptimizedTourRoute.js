@@ -24,7 +24,13 @@ export default function useOptimizedTourRoute({
   httpClient = axios
 } = {}) {
   const normalizedStops = useMemo(() => buildRouteStops(stops), [stops])
-  const normalizedOrigin = useMemo(() => buildRouteOrigin(origin), [origin])
+  const builtOrigin = useMemo(() => buildRouteOrigin(origin), [origin])
+  // Depot sans coordonnees reelles : la position de secours (centre de Tunis) n'est PAS le
+  // depot. Partir de la et y revenir tracait un faux trajet de centaines de km (clients de
+  // Sfax -> Tunis) et faussait les km/durees. L'itineraire commence donc au premier client ;
+  // depotMissing garde l'avertissement affiche.
+  const depotMissing = Boolean(builtOrigin?.isFallbackPosition)
+  const normalizedOrigin = depotMissing ? null : builtOrigin
   const cacheKey = useMemo(
     () => buildTourRouteCacheKey({
       commercialCode,
@@ -117,6 +123,7 @@ export default function useOptimizedTourRoute({
 
   return {
     ...routePlan,
+    depotMissing,
     cacheKey
   }
 }

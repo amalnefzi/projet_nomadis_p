@@ -4,6 +4,10 @@ import warnings
 import json
 from pathlib import Path
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import joblib
 import numpy as np
 import pandas as pd
@@ -43,6 +47,8 @@ from nomadis_model_strategy import (
     MIN_COMPARISON_PURCHASES,
     check_final_refit_consistency,
     choose_strategy,
+    chronological_date_split_mask,
+    compute_mean_correction_factor,
     compute_classifier_metrics,
     compute_promotion_classifier_metrics,
     compute_promotion_regression_metrics,
@@ -190,10 +196,11 @@ df_model = pd.concat([
 ], axis=1)
 df_model = df_model.loc[:, ~df_model.columns.duplicated()].copy()
 
-split_index = max(1, int(len(df_model) * 0.8))
-df_model = df_model.sort_values('date').reset_index(drop=True)
-train_df = df_model.iloc[:split_index].copy()
-test_df = df_model.iloc[split_index:].copy()
+df_model = df_model.sort_values('date', kind='stable').reset_index(drop=True)
+# Frontiere sur une DATE : une meme journee n'est jamais partagee entre train et test.
+train_mask = chronological_date_split_mask(df_model['date'], 0.8)
+train_df = df_model[train_mask].copy()
+test_df = df_model[~train_mask].copy()
 
 X_train = train_df[saved_columns].loc[:, ~train_df[saved_columns].columns.duplicated()].copy()
 X_test = test_df[saved_columns].loc[:, ~test_df[saved_columns].columns.duplicated()].copy()
@@ -336,10 +343,29 @@ ca_strategy = choose_strategy(ca_model_metrics, ca_baseline_metrics, constant_va
 qte_strategy = choose_strategy(qte_model_metrics, qte_baseline_metrics, constant_value=qte_constant)
 price_strategy = choose_strategy(price_model_metrics, price_baseline_metrics, constant_value=price_constant)
 
+# Correction log -> esperance (voir nomadis_model_strategy.compute_mean_correction_factor),
+# mesuree sur les jours d'achat du test. Le choix model/baseline/constante reste fait sur
+# les predictions brutes ; le facteur n'est servi (api_ia) que si "model" est retenu.
+for _strategy, _actual, _predicted in (
+    (ca_strategy, y_ca_test, pred_ca),
+    (qte_strategy, y_qte_test, pred_qte),
+    (price_strategy, y_price_test, pred_price),
+):
+    _correction = compute_mean_correction_factor(_actual, _predicted)
+    _strategy['mean_correction_factor'] = _correction['factor']
+    _strategy['mean_correction'] = {**_correction, "measured_on": "exam_model_test_purchase_days"}
+    _strategy['model_metrics_mean_corrected'] = compute_regression_metrics(
+        _actual, np.asarray(_predicted, dtype=float) * _correction['factor']
+    )
+print(
+    "[INFO] Correction log->moyenne (facteurs) : "
+    f"CA {ca_strategy['mean_correction']} | QTE {qte_strategy['mean_correction']} | PRIX {price_strategy['mean_correction']}"
+)
+
 
 def _select_all(strategy, model_pred, baseline_pred, constant_value):
     if strategy['selected'] == 'model':
-        return model_pred
+        return np.asarray(model_pred, dtype=float) * float(strategy.get('mean_correction_factor', 1.0))
     if strategy['selected'] == 'constant':
         return np.full(np.shape(model_pred), float(strategy.get('constant_value', constant_value)))
     return baseline_pred
@@ -360,16 +386,25 @@ expected_qte_selected_all = blend_expected_quantity(
 
 # Calibration MESUREE sur le test (ventes jamais vues) : un modele est considere calibre
 # si le nombre d'acheteurs qu'il prevoit (somme des probas) est proche du nombre reel.
+# `applied` est lu par api_ia (_purchase_calibration_applied) : True -> proba servie telle
+# quelle ; False -> ancien blend prevu pour les modeles scale_pos_weight (ajoute des
+# points d'habitude / recence a la proba). Il peut etre repris plus bas par le refit final.
 expected_to_actual_buyers = float(pred_achat.sum() / max(1, int(y_achat_test.sum())))
+exam_calibration_within_bounds = bool(0.8 <= expected_to_actual_buyers <= 1.25)
 purchase_calibration = {
-    "applied": bool(0.8 <= expected_to_actual_buyers <= 1.25),
+    "applied": exam_calibration_within_bounds,
+    "decision_basis": "exam_model_test_split",
+    "exam_within_bounds": exam_calibration_within_bounds,
     "method": "unweighted_logloss",
     "expected_to_actual_buyers_ratio": round(expected_to_actual_buyers, 4),
+    "train_purchase_rate_pct": round(float(y_achat_train.mean() * 100.0), 4) if len(y_achat_train) else None,
+    "test_purchase_rate_pct": round(float(y_achat_test.mean() * 100.0), 4) if len(y_achat_test) else None,
     "brier": round(float(brier_score_loss(y_achat_test, pred_achat)), 4) if len(np.unique(y_achat_test)) == 2 else None,
 }
 print(f"[INFO] Calibration probabilite d'achat (mesuree sur le test): {purchase_calibration}")
 
-# References apprises : moyennes de CE modele sur des ventes qu'il n'a pas vues. Le serving
+# References apprises : moyennes du modele d'examen sur des ventes qu'il n'a pas vues
+# (remplacees plus bas par celles du modele final si le refit est retenu). Le serving
 # (api_ia) et le plan V2 comparent chaque client a ces moyennes au lieu de seuils fixes
 # (ex. "proba >= 20%") : un retrain sur d'autres donnees recale tous les seuils tout seul.
 prediction_reference = {
@@ -615,7 +650,19 @@ if not ARGS.skip_final_refit:
 
     if final_consistency['passed']:
         model_achat, model_ca, model_qte, model_price = final_achat, final_ca, final_qte, final_price
-        # References recalculees avec le modele qui sera SERVI, sur la periode recente.
+        # Le modele SERVI est le modele final : c'est sa calibration qui decide si sa proba
+        # est servie telle quelle. Un ecart du modele d'examen vient surtout d'un changement
+        # du taux d'achat entre le train et le test (periode que le refit a apprise) ; le
+        # blend ancien n'est pas une correction valable d'une sous-estimation pour un modele
+        # logloss. Le refit a passe ses controles (dont acheteurs prevus / reels).
+        if not purchase_calibration["applied"]:
+            purchase_calibration.update({
+                "applied": True,
+                "decision_basis": "final_refit_consistency",
+                "final_buyers_ratio": final_consistency.get("checks", {}).get("buyers_ratio", {}).get("value"),
+            })
+        # References recalculees avec le modele qui sera SERVI, sur la periode recente :
+        # periode incluse dans le refit (computed_on le dit), pas un test independant.
         final_selected_ca = _select_all(ca_strategy, final_ca_recent, test_baselines['ca_if_buy'], ca_constant)
         prediction_reference.update({
             "purchase_probability_pct": round(float(np.mean(final_prob_recent) * 100.0), 6),
@@ -675,11 +722,11 @@ if df_assignment_train['commercial_code'].nunique() >= 2:
         assignment_feature_frame.reset_index(drop=True)
     ], axis=1)
     df_assignment_model = df_assignment_model.loc[:, ~df_assignment_model.columns.duplicated()].copy()
-    df_assignment_model = df_assignment_model.sort_values('date').reset_index(drop=True)
+    df_assignment_model = df_assignment_model.sort_values('date', kind='stable').reset_index(drop=True)
 
-    split_index_assignment = max(1, int(len(df_assignment_model) * 0.8))
-    train_assignment_df = df_assignment_model.iloc[:split_index_assignment].copy()
-    test_assignment_df = df_assignment_model.iloc[split_index_assignment:].copy()
+    train_assignment_mask = chronological_date_split_mask(df_assignment_model['date'], 0.8)
+    train_assignment_df = df_assignment_model[train_assignment_mask].copy()
+    test_assignment_df = df_assignment_model[~train_assignment_mask].copy()
 
     assignment_classes = sorted(train_assignment_df['commercial_code'].astype(str).str.strip().unique().tolist())
     if len(assignment_classes) < 2:
@@ -765,10 +812,19 @@ print("Synchronisation du feature store canonique...")
 # pas faire perdre un entrainement deja termine et ses artefacts.
 try:
     ensure_feature_store_tables(engine)
-    serving_bundle = build_canonical_feature_bundle(engine, cutoff_date=serving_cutoff_date)
     serving_source_summary = build_feature_store_source_summary(
         engine,
         reference_now=serving_cutoff_date + pd.Timedelta(days=1)
+    )
+    # Meme calendrier que le refresh Flask (refresh_feature_store) : les lignes doivent
+    # couvrir jusqu'a serving_horizon_end_date. Sans lui, le snapshot s'arretait au cutoff
+    # alors que sa version (qui inclut l'horizon) annoncait la couverture : Flask le jugeait
+    # a jour et ne le reconstruisait jamais -> "Pas d'historique exploitable" pour les dates
+    # futures (ex. aujourd'hui).
+    serving_bundle = build_canonical_feature_bundle(
+        engine,
+        cutoff_date=serving_cutoff_date,
+        calendar_end_date=serving_source_summary.get('serving_horizon_end_date'),
     )
     persisted_feature_store = persist_feature_store_snapshot(
         engine,

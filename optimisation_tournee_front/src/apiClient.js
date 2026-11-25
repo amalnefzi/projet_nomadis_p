@@ -4,30 +4,50 @@ import { AUTH_SESSION_EVENT, isSessionExpired } from './authSession.js'
 
 const AUTH_STORAGE_KEY = 'nomadis_auth'
 
-export function loadStoredAuth() {
+// Session "Se souvenir de moi" : localStorage (survit a la fermeture du navigateur), sinon
+// sessionStorage (s'arrete avec l'onglet). La lecture regarde les deux. Un stockage absent ou
+// bloque (navigation privee, tests) est simplement ignore.
+function storage(name) {
   try {
-    const raw = localStorage.getItem(AUTH_STORAGE_KEY)
-    const auth = raw ? JSON.parse(raw) : null
-    if (auth && isSessionExpired(auth)) {
-      saveStoredAuth(null)
-      return null
-    }
-    return auth
+    return globalThis[name] || null
   } catch {
     return null
   }
 }
 
-export function saveStoredAuth(auth) {
+function readAuth(name) {
   try {
-    if (auth) {
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth))
-    } else {
-      localStorage.removeItem(AUTH_STORAGE_KEY)
-    }
+    const raw = storage(name)?.getItem(AUTH_STORAGE_KEY)
+    return raw ? JSON.parse(raw) : null
   } catch {
-    // localStorage indisponible (navigation privee, etc.) : l'auth ne survivra pas a un
-    // refresh mais l'appli reste utilisable pour la session en cours.
+    return null
+  }
+}
+
+export function loadStoredAuth() {
+  const auth = readAuth('localStorage') || readAuth('sessionStorage')
+  if (auth && isSessionExpired(auth)) {
+    saveStoredAuth(null)
+    return null
+  }
+  return auth
+}
+
+export function saveStoredAuth(auth, { remember = true } = {}) {
+  for (const name of ['localStorage', 'sessionStorage']) {
+    try {
+      storage(name)?.removeItem(AUTH_STORAGE_KEY)
+    } catch {
+      // Stockage bloque : rien a effacer.
+    }
+  }
+  if (auth) {
+    try {
+      storage(remember ? 'localStorage' : 'sessionStorage')?.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth))
+    } catch {
+      // Stockage indisponible : l'auth ne survivra pas a un refresh mais l'appli reste
+      // utilisable pour la session en cours.
+    }
   }
   window.dispatchEvent(new CustomEvent(AUTH_SESSION_EVENT, { detail: auth }))
 }

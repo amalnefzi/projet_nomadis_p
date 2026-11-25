@@ -1,4 +1,5 @@
 import SavedPlansPanel from './SavedPlansPanel.jsx'
+import { useDataQualityGuard } from './insights/dataQuality.js'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import apiClient from './apiClient'
 import { API_URL } from './apiConfig'
@@ -127,6 +128,7 @@ function describeExecutionFeasibility(executionSummary) {
 }
 
 export default function SalesCoveragePlanner() {
+  const confirmBeforeGenerate = useDataQualityGuard()
   const [optionsState, setOptionsState] = useState({
     loading: true,
     error: null,
@@ -458,6 +460,8 @@ export default function SalesCoveragePlanner() {
       return
     }
 
+    if (!await confirmBeforeGenerate({ mode: 'vente', commercials: selectedCommercialCodes })) return
+
     const nextRequest = startSalesCoveragePlannerRequest(
       generationRequestSequenceRef.current
     )
@@ -501,11 +505,13 @@ export default function SalesCoveragePlanner() {
     }
   }, [
     applyGenerationViewState,
+    confirmBeforeGenerate,
     currentRequestPayload,
     filters,
     invalidateGeneratedPlan,
     loadReadiness,
-    optionsState.commerciaux
+    optionsState.commerciaux,
+    selectedCommercialCodes
   ])
 
   const selectedBlock = useMemo(

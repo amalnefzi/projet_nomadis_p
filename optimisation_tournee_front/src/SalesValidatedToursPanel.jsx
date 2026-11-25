@@ -45,42 +45,42 @@ const EXECUTION_STATUS_OPTIONS = [
 // (Dashboard actuel / Plan de tournees ventes) doivent presenter la meme experience,
 // meme si les moteurs de prediction restent separes.
 const S = {
-  card: { background: '#ffffff', border: '1px solid #d7e0ea', borderRadius: 16, padding: 20, display: 'grid', gap: 16 },
-  title: { margin: 0, fontSize: 18, fontWeight: 700, color: '#16324f' },
-  help: { margin: 0, fontSize: 13, color: '#5f7389' },
+  card: { background: '#ffffff', border: '1px solid #e6eaf2', borderRadius: 14, padding: 20, display: 'grid', gap: 16, boxShadow: '0 4px 16px rgba(31, 42, 68, .07)' },
+  title: { margin: 0, fontSize: 12.5, fontWeight: 750, color: '#26324d', textTransform: 'uppercase', letterSpacing: '.05em' },
+  help: { margin: 0, fontSize: 12, color: '#66708a' },
   filtersGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 12 },
-  field: { display: 'grid', gap: 4, fontSize: 13, color: '#516579' },
-  input: { padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 13 },
-  primaryBtn: { border: 'none', borderRadius: 10, padding: '9px 14px', background: '#0d6efd', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 13 },
-  ghostBtn: { border: '1px solid #cbd5e1', borderRadius: 10, padding: '8px 12px', background: '#fff', color: '#334155', fontWeight: 600, cursor: 'pointer', fontSize: 13 },
+  field: { display: 'grid', gap: 4, fontSize: 12, color: '#516579' },
+  input: { padding: '8px 10px', borderRadius: 8, border: '1px solid #cbd5e1', fontSize: 12 },
+  primaryBtn: { border: 'none', borderRadius: 10, padding: '9px 14px', background: 'var(--clediss-gradient-flat)', color: '#fff', fontWeight: 700, cursor: 'pointer', fontSize: 12 },
+  ghostBtn: { border: '1px solid #cbd5e1', borderRadius: 10, padding: '8px 12px', background: '#fff', color: '#334155', fontWeight: 600, cursor: 'pointer', fontSize: 12 },
   dangerBtn: { border: '1px solid #fecaca', borderRadius: 8, padding: '6px 10px', background: '#fef2f2', color: '#b91c1c', fontWeight: 600, cursor: 'pointer', fontSize: 12 },
-  disabledBtn: { background: '#94a3b8', cursor: 'not-allowed' },
+  disabledBtn: { background: '#9aa6bd', cursor: 'not-allowed' },
   layout: { display: 'grid', gridTemplateColumns: 'minmax(220px, 280px) 1fr', gap: 16, alignItems: 'start' },
   sidebar: { display: 'grid', gap: 10, maxHeight: 620, overflowY: 'auto' },
   sideItem: (selected) => ({
-    textAlign: 'left', border: `1px solid ${selected ? '#0d6efd' : '#d7e0ea'}`,
-    background: selected ? '#eef4ff' : '#fff', borderRadius: 12, padding: 12, cursor: 'pointer', display: 'grid', gap: 4
+    textAlign: 'left', border: `1px solid ${selected ? '#34476b' : '#e6eaf2'}`, boxShadow: selected ? '0 0 0 1px #34476b' : '0 2px 8px rgba(31, 42, 68, .05)',
+    background: selected ? '#eef1f6' : '#fff', borderRadius: 12, padding: 12, cursor: 'pointer', display: 'grid', gap: 4
   }),
   badge: (tone = 'muted') => ({
     display: 'inline-block', fontSize: 12, fontWeight: 600, borderRadius: 999, padding: '3px 10px',
-    background: tone === 'ok' ? '#dcfce7' : tone === 'warn' ? '#fef9c3' : tone === 'info' ? '#dbeafe' : '#eef2f7',
-    color: tone === 'ok' ? '#166534' : tone === 'warn' ? '#854d0e' : tone === 'info' ? '#1e40af' : '#475569'
+    background: tone === 'ok' ? '#e3f6ea' : tone === 'warn' ? '#fef3dc' : tone === 'info' ? '#e8f0fe' : '#eef1f6',
+    color: tone === 'ok' ? '#15803d' : tone === 'warn' ? '#b45309' : tone === 'info' ? '#1d4ed8' : '#475569'
   }),
-  panel: { border: '1px solid #d7e0ea', borderRadius: 14, padding: 16, display: 'grid', gap: 12, background: '#f8fafc' },
+  panel: { border: '1px solid #e6eaf2', borderRadius: 14, padding: 16, display: 'grid', gap: 12, background: '#f7f9fc' },
   tableWrap: { overflowX: 'auto', border: '1px solid #e2e8f0', borderRadius: 12 },
-  table: { width: '100%', borderCollapse: 'collapse', fontSize: 13 },
-  th: { textAlign: 'left', padding: '10px 12px', background: '#f1f5f9', color: '#334155', fontWeight: 700, whiteSpace: 'nowrap', borderBottom: '1px solid #e2e8f0' },
+  table: { width: '100%', borderCollapse: 'collapse', fontSize: 12 },
+  th: { textAlign: 'left', padding: '10px 12px', background: '#f4f6fa', color: '#26324d', fontWeight: 700, fontSize: 11, letterSpacing: '.04em', textTransform: 'uppercase', whiteSpace: 'nowrap', borderBottom: '1px solid #e2e8f0' },
   td: { padding: '10px 12px', borderBottom: '1px solid #eef2f7', verticalAlign: 'top' },
   muted: { fontSize: 12, color: '#64748b' },
-  note: { fontSize: 13, color: '#516579' },
-  errorNote: { fontSize: 13, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, padding: 10 },
-  okNote: { fontSize: 13, color: '#047857', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 10, padding: 10 },
+  note: { fontSize: 12, color: '#516579' },
+  errorNote: { fontSize: 12, color: '#b91c1c', background: '#fef2f2', border: '1px solid #fecaca', borderRadius: 10, padding: 10 },
+  okNote: { fontSize: 12, color: '#047857', background: '#ecfdf5', border: '1px solid #a7f3d0', borderRadius: 10, padding: 10 },
   editorGrid: { display: 'grid', gap: 6, minWidth: 220 },
   metricsGrid: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(160px, 1fr))', gap: 10 },
   metric: { border: '1px solid #e2e8f0', borderRadius: 10, padding: '10px 12px', background: '#fff', display: 'grid', gap: 4 },
   basketEditor: { display: 'grid', gap: 6, border: '1px dashed #cbd5e1', borderRadius: 8, padding: 8 },
   basketLineRow: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' },
-  basketLineLabel: { fontSize: 13, color: '#334155', minWidth: 90 }
+  basketLineLabel: { fontSize: 12, color: '#334155', minWidth: 90 }
 }
 
 function fmtAmount(value) {
@@ -230,7 +230,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
     commercialCode: header?.commercialCode || '',
     date: header?.date || '',
     stops: routeStops,
-    origin: null,
+    origin: detailState.tour?.depot_origin || null,
     preserveOrder: true
   })
   const routeUrl = buildGoogleMapsUrl(routePlan.origin, routePlan.orderedStops)
@@ -408,10 +408,10 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
             {tours.map(tour => (
               <button key={tour.tourneeCode} type="button" style={S.sideItem(selectedTourneeCode === tour.tourneeCode)} onClick={() => openTour(tour.tourneeCode)}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-                  <strong style={{ color: '#16324f' }}>{tour.date || 'Date inconnue'}</strong>
+                  <strong style={{ color: '#26324d' }}>{tour.date || 'Date inconnue'}</strong>
                   <span style={S.badge(statusTone(tour.status))}>{tour.statusLabel}</span>
                 </div>
-                <span style={{ fontSize: 13, color: '#475569' }}>{tour.commercialLabel}</span>
+                <span style={{ fontSize: 12, color: '#475569' }}>{tour.commercialLabel}</span>
                 <span style={S.muted}>{tour.clientsCount} client(s) · {tour.tourneeCode}</span>
               </button>
             ))}
@@ -425,7 +425,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
               <>
                 <div style={S.panel}>
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}>
-                    <strong style={{ color: '#16324f', fontSize: 15 }}>Tournee {header.tourneeCode}</strong>
+                    <strong style={{ color: '#26324d', fontSize: 13 }}>Tournee {header.tourneeCode}</strong>
                     <span style={S.badge('info')}>{header.date}</span>
                     <span style={S.badge('info')}>{header.commercialLabel}</span>
                     <span style={S.badge()}>{header.clientsCount} client(s)</span>
@@ -636,7 +636,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
                 </div>
 
                 <div style={S.panel}>
-                  <strong style={{ color: '#16324f' }}>Comparaison prevision / reel</strong>
+                  <strong style={{ color: '#26324d' }}>Comparaison prevision / reel</strong>
                   <p style={S.note}>
                     Compare le CA/quantite predits au moment de la validation avec le resultat
                     reellement saisi sur le terrain. Alimente l&apos;apprentissage de l&apos;IA.
@@ -679,7 +679,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
 
                       {comparisonState.data.basket_comparison?.comparable_visits > 0 ? (
                         <div style={{ display: 'grid', gap: 8 }}>
-                          <strong style={{ fontSize: 13, color: '#16324f' }}>Panier predit vs reel (par produit)</strong>
+                          <strong style={{ fontSize: 12, color: '#26324d' }}>Panier predit vs reel (par produit)</strong>
                           <div style={S.metricsGrid}>
                             <div style={S.metric}>
                               <span style={S.muted}>Panier correctement predit</span>
@@ -714,7 +714,7 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
                 </div>
 
                 <div style={S.panel}>
-                  <strong style={{ color: '#16324f' }}>Itineraire de la tournee</strong>
+                  <strong style={{ color: '#26324d' }}>Itineraire de la tournee</strong>
                   <div>
                     <span style={S.badge('info')}>
                       {routePlan.summary
@@ -722,6 +722,9 @@ export default function SalesValidatedToursPanel({ commerciaux = [], produits = 
                         : 'Trace simplifie'}
                     </span>
                   </div>
+                  {(routePlan.depotMissing || routePlan.origin?.isFallbackPosition) ? (
+                    <div style={S.note}>⚠️ Position du depot non configuree dans la base : la carte affiche un point par defaut, pas le vrai depot.</div>
+                  ) : null}
                   <TourRouteMap routePlan={routePlan} height={320} />
                   {routePlan.loading ? <div style={S.note}>Calcul de l&apos;itineraire en cours...</div> : null}
                   {routePlan.error ? <div style={S.note}>{routePlan.error}</div> : null}

@@ -119,15 +119,15 @@ export default function V2ValidationLab() {
   }
 
   return (
-    <div style={{ padding: '24px', background: 'linear-gradient(180deg, #f8fbff 0%, #eef6f3 100%)', minHeight: '100vh' }}>
-      <div style={{ maxWidth: '1320px', margin: '0 auto', display: 'grid', gap: '20px' }}>
-        <div style={{ backgroundColor: 'white', borderRadius: '20px', padding: '24px', boxShadow: '0 12px 30px rgba(15, 23, 42, 0.08)' }}>
+    <div style={{ minWidth: 0 }}>
+      <div style={{ maxWidth: '1320px', margin: '0 auto', display: 'grid', gap: '14px' }}>
+        <div style={{ backgroundColor: 'white', borderRadius: '12px', padding: '16px', boxShadow: '0 3px 10px rgba(15, 23, 42, 0.04)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', gap: '16px', flexWrap: 'wrap', alignItems: 'flex-start' }}>
             <div>
               <div style={{ fontSize: '12px', fontWeight: 800, color: '#0f766e', textTransform: 'uppercase', letterSpacing: '0.06em' }}>
                 Internal Validation
               </div>
-              <h1 style={{ margin: '10px 0 8px 0', fontSize: '30px', color: '#12314a' }}>V2 Intelligence Validation Lab</h1>
+              <h2 style={{ margin: '6px 0', fontSize: '16px', color: '#12314a' }}>V2 Intelligence Validation Lab</h2>
               <p style={{ margin: 0, color: '#52606d', maxWidth: '840px', lineHeight: 1.6 }}>
                 Fixtures synthétiques JSON vers le même moteur Next Best Visit V2 partagé avec la production, sans MySQL ni Python réel.
               </p>
@@ -138,14 +138,14 @@ export default function V2ValidationLab() {
               onClick={runAllScenarios}
               disabled={runningAll || loadingScenarios}
               style={{
-                padding: '14px 18px',
+                padding: '9px 14px',
                 border: 'none',
                 borderRadius: '12px',
                 backgroundColor: runningAll ? '#94a3b8' : '#0f766e',
                 color: 'white',
                 fontWeight: 800,
                 cursor: runningAll || loadingScenarios ? 'not-allowed' : 'pointer',
-                minWidth: '240px'
+                maxWidth: '100%'
               }}
             >
               {runningAll ? 'Execution complete en cours...' : 'Executer tous les scenarios'}
@@ -153,7 +153,7 @@ export default function V2ValidationLab() {
           </div>
         </div>
 
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '14px' }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 230px), 1fr))', gap: '16px' }}>
           {[
             ['Technical', statuses?.technical_validation_status || 'not_run'],
             ['Logical', statuses?.logical_validation_status || 'not_run'],
@@ -165,8 +165,8 @@ export default function V2ValidationLab() {
             ['Runtime', summary ? `${summary.total_runtime_ms} ms` : 'not_run']
           ].map(([label, value]) => (
             <div key={label} style={{ backgroundColor: 'white', borderRadius: '16px', padding: '18px', boxShadow: '0 10px 24px rgba(15, 23, 42, 0.06)' }}>
-              <div style={{ fontSize: '11px', color: '#667085', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
-              <div style={{ marginTop: '8px', fontSize: '20px', color: '#12314a', fontWeight: 800, wordBreak: 'break-word' }}>{value}</div>
+              <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: 800, textTransform: 'uppercase', letterSpacing: '0.05em' }}>{label}</div>
+              <div style={{ marginTop: '8px', fontSize: '14px', color: '#12314a', fontWeight: 700, overflowWrap: 'anywhere' }}>{value}</div>
             </div>
           ))}
         </div>
@@ -178,7 +178,7 @@ export default function V2ValidationLab() {
               {report.benchmarks.map(benchmark => (
                 <div key={`${benchmark.client_count}-${benchmark.planning_horizon_days}`} style={{ border: '1px solid #dbe4ea', borderRadius: '14px', padding: '14px 16px', backgroundColor: '#f8fbff' }}>
                   <div style={{ fontWeight: 800, color: '#12314a' }}>{benchmark.client_count} clients / {benchmark.planning_horizon_days} jours</div>
-                  <div style={{ marginTop: '6px', color: '#52606d', fontSize: '14px' }}>
+                  <div style={{ marginTop: '6px', color: '#52606d', fontSize: '13px' }}>
                     Runtime {benchmark.runtime_ms} ms, target {benchmark.target_ms} ms, sparsity {benchmark.sparsity_ratio}%,
                     opportunités {benchmark.sparse_opportunities_count}, max/client {benchmark.max_opportunities_per_client}
                   </div>
@@ -212,7 +212,7 @@ export default function V2ValidationLab() {
                   <div>
                     <div style={{ fontSize: '12px', color: '#0f766e', fontWeight: 800, textTransform: 'uppercase' }}>{scenario.objective || 'balanced'}</div>
                     <h3 style={{ margin: '8px 0 4px 0', color: '#12314a' }}>{scenario.scenario_id}</h3>
-                    <div style={{ color: '#667085', fontSize: '14px' }}>
+                    <div style={{ color: '#667085', fontSize: '13px' }}>
                       Début {scenario.planning_start_date}, horizon {scenario.planning_horizon_days} jour(s), critique {String(scenario.critical)}
                     </div>
                   </div>
@@ -259,8 +259,8 @@ export default function V2ValidationLab() {
                         ['Commercial', result.commercial_validation_status]
                       ].map(([label, value]) => (
                         <div key={label} style={{ backgroundColor: '#f8fbff', border: '1px solid #dbe4ea', borderRadius: '12px', padding: '12px' }}>
-                          <div style={{ fontSize: '11px', color: '#667085', fontWeight: 800, textTransform: 'uppercase' }}>{label}</div>
-                          <div style={{ marginTop: '6px', fontSize: '16px', color: '#12314a', fontWeight: 800 }}>{value}</div>
+                          <div style={{ fontSize: '11.5px', color: '#667085', fontWeight: 800, textTransform: 'uppercase' }}>{label}</div>
+                          <div style={{ marginTop: '6px', fontSize: '13.5px', color: '#12314a', fontWeight: 800 }}>{value}</div>
                         </div>
                       ))}
                     </div>
@@ -269,7 +269,7 @@ export default function V2ValidationLab() {
                       <div style={{ backgroundColor: '#fef3f2', borderRadius: '12px', padding: '14px 16px', color: '#b42318' }}>
                         <div style={{ fontWeight: 800, marginBottom: '6px' }}>Assertions échouées</div>
                         {result.failures.map(failure => (
-                          <div key={failure} style={{ fontSize: '14px', lineHeight: 1.5 }}>{failure}</div>
+                          <div key={failure} style={{ fontSize: '13px', lineHeight: 1.5 }}>{failure}</div>
                         ))}
                       </div>
                     )}
@@ -278,26 +278,26 @@ export default function V2ValidationLab() {
                       <div style={{ backgroundColor: '#f8fbff', border: '1px solid #dbe4ea', borderRadius: '12px', padding: '14px' }}>
                         <div style={{ fontWeight: 800, color: '#12314a', marginBottom: '8px' }}>Visites sélectionnées</div>
                         {selectedVisits.length ? selectedVisits.map(visit => (
-                          <div key={`${visit.client_code}-${visit.assigned_date}`} style={{ marginBottom: '10px', color: '#52606d', fontSize: '14px' }}>
+                          <div key={`${visit.client_code}-${visit.assigned_date}`} style={{ marginBottom: '10px', color: '#52606d', fontSize: '13px' }}>
                             <div style={{ fontWeight: 800, color: '#12314a' }}>{visit.client_code} - {visit.assigned_date}</div>
                             <div>Mode {visit.decision_mode}, confiance {visit.confidence}</div>
                             <div>Reason codes: {(visit.explanation_codes || []).join(', ') || 'aucun'}</div>
                           </div>
                         )) : (
-                          <div style={{ color: '#667085', fontSize: '14px' }}>Aucune visite sélectionnée.</div>
+                          <div style={{ color: '#667085', fontSize: '13px' }}>Aucune visite sélectionnée.</div>
                         )}
                       </div>
 
                       <div style={{ backgroundColor: '#f8fbff', border: '1px solid #dbe4ea', borderRadius: '12px', padding: '14px' }}>
                         <div style={{ fontWeight: 800, color: '#12314a', marginBottom: '8px' }}>Clients reportés</div>
                         {deferredClients.length ? deferredClients.map(client => (
-                          <div key={client.client_code} style={{ marginBottom: '10px', color: '#52606d', fontSize: '14px' }}>
+                          <div key={client.client_code} style={{ marginBottom: '10px', color: '#52606d', fontSize: '13px' }}>
                             <div style={{ fontWeight: 800, color: '#12314a' }}>{client.client_code}</div>
                             <div>Reason codes: {(client.explanation_codes || []).join(', ') || 'aucun'}</div>
                             <div>Meilleure date: {client.best_future_date || 'non fournie'}</div>
                           </div>
                         )) : (
-                          <div style={{ color: '#667085', fontSize: '14px' }}>Aucun client reporté.</div>
+                          <div style={{ color: '#667085', fontSize: '13px' }}>Aucun client reporté.</div>
                         )}
                       </div>
                     </div>
