@@ -538,6 +538,7 @@ function buildDeferredReasonPriority(reasonCodes = []) {
     LOW_CONFIDENCE: 400,
     CAPACITY_REACHED: 300,
     LOW_EFFECTIVE_SCORE: 250,
+    LOW_VISIT_VALUE: 225,
     LOW_PURCHASE_PROBABILITY: 200,
     RECENT_PURCHASE_DEPRIORITIZED: 100
   }
@@ -562,6 +563,8 @@ function assignVisitOpportunities({
     respectAvailability = 'flexible',
     minimumConfidence = 0,
     minimumVisitsPreference = 0,
+    // Valeur attendue minimale d'une visite (TND). 0 = pas de plancher.
+    minimumVisitValue = 0,
     // "proba faible" = sous la moyenne du modele (reference) au lieu de < 25%.
     predictionReference = null
   } = options
@@ -627,6 +630,21 @@ function assignVisitOpportunities({
 
     if (confidence < Number(minimumConfidence || 0)) {
       recordClientRejection(opportunity, ['LOW_CONFIDENCE'])
+      return
+    }
+
+    // L'urgence (en retard / du) passe avant la valeur dans le tri : sans plancher, un client
+    // en retard a 0,6 TND prenait la place d'un client a 100 TND et la charge cible remplissait
+    // la journee de visites qui ne paient pas la route. Seules les predictions CONNUES sont
+    // jugees (un client sans prediction reste une exploration), et un contact impose par
+    // "max jours sans contact" reste prioritaire.
+    if (
+      Number(minimumVisitValue || 0) > 0 &&
+      opportunity.purchase_prediction_known === true &&
+      !opportunity.max_days_without_contact_guardrail &&
+      (Number(opportunity.expected_order_value) || 0) < Number(minimumVisitValue)
+    ) {
+      recordClientRejection(opportunity, ['LOW_VISIT_VALUE'])
       return
     }
 

@@ -30,6 +30,9 @@ const {
 const DEFAULT_MAX_CANDIDATE_DATES_PER_CLIENT = 4
 const PREDICTION_DATE_CONCURRENCY = Math.max(1, Number.parseInt(process.env.NBV_PREDICTION_CONCURRENCY, 10) || 4)
 const DEFAULT_MINIMUM_CONFIDENCE = 0
+// Plan vente du 27/11/2026 (v1, 14 jours) : 119 visites sur 389 valaient moins de 10 TND
+// (jusqu'a 0,6 TND). En dessous, une visite ne couvre pas son temps de route.
+const DEFAULT_MIN_VISIT_VALUE = 10
 const DEFAULT_OBJECTIVE_MODE = 'balanced'
 const DEFAULT_DAILY_MAX_MODE = 'flexible'
 const HIGH_PROBABILITY_THRESHOLD_PERCENT = 50
@@ -118,6 +121,13 @@ function normalizeNextBestVisitRequest(rawBody = {}) {
   const minVisitsPerDayPreference = Math.max(0, Number.parseInt(rawBody.min_clients ?? rawBody.min_visits, 10) || 0)
   const maxVisitsPerDay = normalizeNullablePositiveInt(rawBody.max_clients ?? rawBody.max_visits)
   const minDailyCaPerCommercial = Number(rawBody.min_daily_ca_per_commercial ?? rawBody.min_daily_ca ?? 0) || 0
+  // Valeur minimale d'une visite (CA attendu = proba x CA si achat, en TND). Absente de la
+  // requete -> defaut ; 0 explicite -> desactive. Sans elle, un client "en retard" a 0,6 TND
+  // passait avant un client "a jour" a 100 TND et la charge cible remplissait la journee.
+  const rawMinVisitValue = rawBody.min_visit_value ?? rawBody.minimum_visit_value
+  const minVisitValue = rawMinVisitValue == null || String(rawMinVisitValue).trim() === ''
+    ? DEFAULT_MIN_VISIT_VALUE
+    : Math.max(0, Number(String(rawMinVisitValue).replace(',', '.')) || 0)
   const commercialCodes = [...new Set(
     (Array.isArray(rawBody.commercial_codes) ? rawBody.commercial_codes : Array.isArray(rawBody.commercials) ? rawBody.commercials : [])
       .map(value => String(value || '').trim())
@@ -131,6 +141,7 @@ function normalizeNextBestVisitRequest(rawBody = {}) {
     minVisitsPerDayPreference,
     maxVisitsPerDay,
     minDailyCaPerCommercial: minDailyCaPerCommercial > 0 ? minDailyCaPerCommercial : null,
+    minVisitValue,
     commercialCodes,
     objectiveMode: normalizeObjectiveMode(rawBody.objective_mode || rawBody.objective),
     maxDaysWithoutContact: normalizeNullablePositiveInt(rawBody.max_days_without_contact),
@@ -1327,6 +1338,7 @@ function resolveFinalClientStatus(rejectedOpportunities = []) {
   if (reasonCodes.has('CAPACITY_REACHED')) return 'deferred_capacity'
   if (
     reasonCodes.has('LOW_EFFECTIVE_SCORE') ||
+    reasonCodes.has('LOW_VISIT_VALUE') ||
     reasonCodes.has('LOW_PURCHASE_PROBABILITY') ||
     reasonCodes.has('RECENT_PURCHASE_DEPRIORITIZED') ||
     reasonCodes.has('DETOUR_TOO_LARGE')
@@ -1921,6 +1933,7 @@ async function generateNextBestVisitPlanFromData({
         respectAvailability: normalizedRequestContext.respectAvailability,
         minimumConfidence: normalizedRequestContext.minimumConfidence,
         minimumVisitsPreference: normalizedRequestContext.minVisitsPerDayPreference,
+        minimumVisitValue: normalizedRequestContext.minVisitValue,
         predictionReference
       }
     })
@@ -2118,6 +2131,7 @@ module.exports = {
   DEFAULT_DAILY_MAX_MODE,
   DEFAULT_MAX_CANDIDATE_DATES_PER_CLIENT,
   DEFAULT_MINIMUM_CONFIDENCE,
+  DEFAULT_MIN_VISIT_VALUE,
   DEFAULT_OBJECTIVE_MODE,
   HIGH_PROBABILITY_THRESHOLD_PERCENT,
   buildAvailabilitySignalMap,

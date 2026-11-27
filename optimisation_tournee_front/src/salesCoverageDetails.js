@@ -18,8 +18,12 @@ export const SALES_COVERAGE_FORM_FIELDS = [
   { id: 'min_clients', label: 'Charge cible / commercial / jour' },
   { id: 'max_clients', label: 'Maximum / commercial / jour' },
   { id: 'min_daily_ca_per_commercial', label: 'CA minimum journalier' },
-  { id: 'commercial_codes', label: 'Commerciaux' }
+  { id: 'commercial_codes', label: 'Commerciaux' },
+  { id: 'min_visit_value', label: 'Valeur minimale par visite (TND)' }
 ]
+
+// Meme defaut que le moteur (DEFAULT_MIN_VISIT_VALUE, next_best_visit_engine.js).
+export const SALES_COVERAGE_DEFAULT_MIN_VISIT_VALUE = '10'
 
 export const SALES_COVERAGE_ALL_COMMERCIALS = '__ALL_COMMERCIALS__'
 export const SALES_COVERAGE_ALL_COMMERCIALS_LABEL = 'Tous les commerciaux'
@@ -401,9 +405,15 @@ export function buildSalesCoveragePayload(
     ? null
     : Math.max(1, Number.parseInt(filters.max_days_without_contact, 10) || 0)
   const minimumConfidence = Math.max(0, Math.min(100, Number.parseFloat(filters.minimum_confidence) || 0))
+  // Vide -> defaut du moteur ; 0 -> plancher desactive.
+  const minVisitValueRaw = String(filters.min_visit_value ?? '').replace(',', '.').trim()
+  const minVisitValue = minVisitValueRaw === ''
+    ? null
+    : Math.max(0, Number(minVisitValueRaw) || 0)
 
   return {
     planning_mode: 'sales_coverage',
+    min_visit_value: minVisitValue,
     start_date: startDate,
     planning_horizon_days: periodDays,
     period_days: periodDays,

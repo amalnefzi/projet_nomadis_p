@@ -102,6 +102,7 @@ function buildDeferredClientExplanation({
 
   if (codes.includes('RECENT_PURCHASE_DEPRIORITIZED')) reasons.push('achat trop recent')
   if (codes.includes('LOW_PURCHASE_PROBABILITY')) reasons.push('probabilite d achat trop faible')
+  if (codes.includes('LOW_VISIT_VALUE')) reasons.push('valeur attendue de la visite sous le minimum')
   if (codes.includes('EXPLICIT_UNAVAILABLE')) reasons.push('indisponibilite explicite')
   if (codes.includes('DETOUR_TOO_LARGE')) reasons.push('detour trop important')
   if (codes.includes('CAPACITY_REACHED')) reasons.push('capacite journaliere atteinte')

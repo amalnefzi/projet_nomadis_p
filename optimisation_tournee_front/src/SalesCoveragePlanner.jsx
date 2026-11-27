@@ -31,6 +31,7 @@ import {
 } from './salesCoverageValidation.js'
 import {
   SALES_COVERAGE_FORM_FIELDS,
+  SALES_COVERAGE_DEFAULT_MIN_VISIT_VALUE,
   aggregateSalesLoadingPrediction,
   buildHighProbabilityMetric,
   buildSalesClientRows,
@@ -148,6 +149,7 @@ export default function SalesCoveragePlanner() {
     min_clients: '20',
     max_clients: '30',
     min_daily_ca_per_commercial: '',
+    min_visit_value: SALES_COVERAGE_DEFAULT_MIN_VISIT_VALUE,
     commercial_codes: [],
     objective_mode: 'balanced',
     max_days_without_contact: '',
@@ -661,6 +663,19 @@ export default function SalesCoveragePlanner() {
               value={filters.min_daily_ca_per_commercial}
               onChange={event => handleFilterChange('min_daily_ca_per_commercial', event.target.value)}
               placeholder="Optionnel"
+            />
+          </div>
+
+          <div className="sales-coverage-field">
+            <label htmlFor="sales-min-visit-value">{SALES_COVERAGE_FORM_FIELDS[6].label}</label>
+            <input
+              id="sales-min-visit-value"
+              type="number"
+              min={0}
+              step="1"
+              value={filters.min_visit_value}
+              onChange={event => handleFilterChange('min_visit_value', event.target.value)}
+              title="Une visite dont la valeur attendue est plus basse n'est pas planifiee. 0 = aucun minimum."
             />
           </div>
 

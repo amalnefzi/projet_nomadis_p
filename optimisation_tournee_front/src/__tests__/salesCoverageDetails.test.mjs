@@ -51,7 +51,7 @@ test('navigation exposes the three independent interfaces', () => {
   )
 })
 
-test('sales planner form exposes exactly the six required inputs', () => {
+test('sales planner form exposes exactly the seven required inputs', () => {
   assert.deepEqual(
     SALES_COVERAGE_FORM_FIELDS.map(field => field.label),
     [
@@ -60,10 +60,18 @@ test('sales planner form exposes exactly the six required inputs', () => {
       'Charge cible / commercial / jour',
       'Maximum / commercial / jour',
       'CA minimum journalier',
-      'Commerciaux'
+      'Commerciaux',
+      'Valeur minimale par visite (TND)'
     ]
   )
-  assert.equal(SALES_COVERAGE_FORM_FIELDS.length, 6)
+  assert.equal(SALES_COVERAGE_FORM_FIELDS.length, 7)
+})
+
+test('sales planner payload sends the minimum visit value, empty means engine default', () => {
+  assert.equal(buildSalesCoveragePayload({ min_visit_value: '15' }).min_visit_value, 15)
+  assert.equal(buildSalesCoveragePayload({ min_visit_value: '0' }).min_visit_value, 0)
+  assert.equal(buildSalesCoveragePayload({ min_visit_value: '' }).min_visit_value, null)
+  assert.equal(buildSalesCoveragePayload({}).min_visit_value, null)
 })
 
 test('sales planner payload sends planning_mode sales_coverage and all commercials by default', () => {

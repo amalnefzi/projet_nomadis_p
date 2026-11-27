@@ -1556,6 +1556,7 @@ async function generateNextBestVisitPlan(rawBody = {}, dependencies = {}) {
       max_visits_per_day: requestContext.maxVisitsPerDay,
       min_visits_per_day_preference: requestContext.minVisitsPerDayPreference,
       min_daily_ca_per_commercial: requestContext.minDailyCaPerCommercial,
+      min_visit_value: requestContext.minVisitValue,
       max_days_without_contact: requestContext.maxDaysWithoutContact,
       minimum_confidence: requestContext.minimumConfidence,
       historical_cutoff_date: requestContext.historicalCutoffDate,
